@@ -1,6 +1,6 @@
 # ewokos-desktop
 
-A native desktop environment for **EwokOS** (AArch64), built around **Desk Protocol v1.0**.
+A native desktop environment for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
 
 It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app Native Shell runtime (**`/bin/nsh`**), and seven pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
 
@@ -130,7 +130,7 @@ rustup target add aarch64-unknown-linux-musl
 
 ```text
 workspace/
-├── ewokos/           # Pre-built EwokOS AArch64 virt checkout (read-only)
+├── ewokos/           # Pre-built EwokOS AArch64 virt checkout (https://github.com/MisaZhu/ewokos)
 ├── ewokos-nsh/       # NSH core Rust workspace (crates/nsh-{core,base,engine,bundler})
 └── ewokos-desktop/   # This repository
 ```
@@ -139,7 +139,7 @@ You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to i
 
 | Dependency | Default Location | How to Override |
 |---|---|---|
-| **EwokOS** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | `../ewokos` | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
+| **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | `../ewokos` | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
 | **ewokos-nsh** (NSH core Rust crates) | `../ewokos-nsh` | Update `[workspace.dependencies]` and `[patch.crates-io]` paths in `Cargo.toml` |
 
 Your EwokOS checkout (`$EWOKOS_DIR`) must already be built for **`aarch64/virt`** so these three read-only artifacts exist:
