@@ -1,0 +1,21 @@
+{
+  "id": "com.ewokos.studio3d",
+  "name": "Studio 3D",
+  "window": {
+    "title": "Studio 3D — GPU Subsurface",
+    "width": 1080,
+    "height": 720,
+    "minWidth": 980,
+    "minHeight": 660
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.gpu.info",
+      "ewok.subsurface.attach",
+      "ewok.subsurface.cmd",
+      "ewok.subsurface.status",
+      "ewok.subsurface.detach"
+    ]
+  }
+}

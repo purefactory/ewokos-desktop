@@ -1,0 +1,110 @@
+// The EwokOS desktop shell, an NSH app like any other: deskd knows nothing
+// of it. init starts `/bin/nsh --daemon --app-id desktop /apps/desktop` at boot
+// and this app opens its windows: the desktop (wallpaper), the menu bar,
+// the Dock, and their menus. Another shell (a watch face, a phone home
+// screen) is another app in apps/ started the same way.
+//
+// The windows open once the runtime publishes the display geometry; Dock
+// items come from /etc/desk/shell.json.
+
+import { effect, mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+import { About } from "./About";
+import { type DockItem, loadConfig, matches, type ShellConfig } from "./config";
+import { Desktop, DESKTOP_WINDOW } from "./Desktop";
+import { Dock, windowOf } from "./Dock";
+import { MenuBar } from "./MenuBar";
+import { connect, display, mergePrefs, prefs, readText, type Rect, launch, setBackground, windows, wm } from "./system";
+
+connect();
+
+const config = signal<ShellConfig | null>(null);
+const about = signal(false);
+let loading = false;
+
+effect(() => {
+  if (display() === null || config() !== null || loading) return;
+  loading = true;
+  Promise.all([loadConfig(), readText("/etc/desk/settings.json").catch(() => null), readText("/etc/desk/theme.json").catch(() => null)]).then(
+    ([c, saved, themeFile]) => {
+      config.set(c);
+      const base: Record<string, unknown> = {
+        desktopTitle: c.desktop.title,
+        desktopSubtitle: c.desktop.subtitle,
+        wallpaperFit: c.wallpaper?.fit ?? "cover",
+        wallpaperPreset: c.wallpaper ? "starwars" : "deep-space",
+      };
+      if (themeFile?.ok && themeFile.text) {
+        try {
+          const tj = JSON.parse(themeFile.text) as { theme?: string };
+          if (typeof tj.theme === "string" && tj.theme) base.theme = tj.theme;
+        } catch {}
+      }
+      if (saved?.ok && saved.text) {
+        try {
+          Object.assign(base, JSON.parse(saved.text));
+        } catch {}
+      }
+      mergePrefs(base);
+    },
+  );
+});
+
+effect(() => {
+  const c = config();
+  if (!c) return;
+  const p = prefs();
+  if (p.wallpaperPreset === "starwars") {
+    const img = c.wallpaper?.image ?? "/usr/system/wallpapers/starwars.jpg";
+    setBackground(DESKTOP_WINDOW, img, p.wallpaperFit);
+  } else {
+    setBackground(DESKTOP_WINDOW, null, p.wallpaperFit);
+  }
+});
+
+function launchItem(item: DockItem) {
+  return launch(item.app, item.args).catch((error: Error) => {
+    console.warn(`shell: launching ${item.app}: ${error.message}`);
+    throw error;
+  });
+}
+
+function openItem(item: DockItem) {
+  const existing = windowOf(item, windows());
+  if (existing !== null) {
+    const action = existing.state === "minimized" ? wm.restore(existing.id) : wm.activate(existing.id);
+    action.then((ok) => {
+      if (!ok && !windows().some((w) => matches(item, w))) launchItem(item);
+    });
+    return;
+  }
+  launchItem(item);
+}
+
+function openAbout() {
+  if (about()) {
+    Window.get("about")?.focus();
+  } else {
+    about.set(true);
+  }
+}
+
+/** The display minus what nothing should cover (a cutout, a round edge). */
+const area = (): Rect => display()!.safe;
+
+// The root declares a window from the first render (About, closed), so the
+// app has no implicit main window: every window is one of these.
+function Shell() {
+  return (
+    <>
+      <About open={about()} onOpenChange={about.set} />
+      <If when={display() !== null && config() !== null}>
+        <Desktop display={display()!} config={config()!} />
+        <MenuBar area={area()} dock={config()!.dock} onLaunch={openItem} onAbout={openAbout} />
+        <Dock area={area()} items={config()!.dock} onLaunch={launchItem} />
+      </If>
+    </>
+  );
+}
+
+mount(Shell);

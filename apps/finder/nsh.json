@@ -1,0 +1,13 @@
+{
+  "id": "com.ewokos.finder",
+  "name": "Finder",
+  "window": {
+    "title": "Finder",
+    "width": 1210,
+    "height": 860
+  },
+  "capabilities": {
+    "windows": true,
+    "host": ["ewok.fs.list", "ewok.fs.read", "ewok.sys.launch"]
+  }
+}

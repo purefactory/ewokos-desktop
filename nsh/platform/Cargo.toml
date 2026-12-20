@@ -1,0 +1,32 @@
+[package]
+name = "nsh-platform-ewokos"
+description = "EwokOS native GUI platform library for Native Shell (Taffy pixel layout, MountSink, TrueType TextEngine, display-list painter, and input controller)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["js", "bundle-app", "svg"]
+# The JS runtime (QuickJS): TSX/JS apps run; without it only Rust roots do.
+js = ["nsh-engine/js"]
+# Bundler support used by host-side GUI pipeline integration tests.
+bundle-app = ["dep:nsh-bundler"]
+# SVG rasterization for `<Image>` via `nsh-core`'s resvg pipeline.
+svg = ["nsh-core/svg"]
+
+[dependencies]
+nsh-core.workspace = true
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
+nsh-engine.workspace = true
+nsh-bundler = { workspace = true, optional = true, features = ["bundle"] }
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+skrifa.workspace = true
+unicode-linebreak.workspace = true
+unicode-width.workspace = true
+image = { workspace = true, features = ["gif", "jpeg", "webp"] }

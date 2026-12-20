@@ -1,0 +1,315 @@
+// The menu bar: a transparent panel along the top of the display, the
+// Apple menu, the front app's name and its menus on the left, status
+// glyphs and the clock on the right. It never takes the focus, so the
+// front app stays the one its menus act on.
+
+import { cleanup, Image, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import type { DockItem } from "./config";
+import { GLYPHS, GLYPHS_DARK } from "./icons";
+import { type MenuItem, type MenuSpec, menuSize, MenuWindow } from "./Menu";
+import { type Rect, prefs, type WinInfo, windows, wm } from "./system";
+import { theme } from "./theme";
+
+const b = theme.menuBar;
+export const SHELL_APP_ID = "desktop";
+
+/** The focused window of another app (the shell's own are never listed focused). */
+export function frontWindow(list: WinInfo[]): WinInfo | null {
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].focused && list[i].app !== SHELL_APP_ID) return list[i];
+  return null;
+}
+
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const two = (n: number) => String(n).padStart(2, "0");
+const clockText = (d: Date) =>
+  `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}  ${two(d.getHours())}:${two(d.getMinutes())}`;
+
+function useClock() {
+  const now = signal(clockText(new Date()));
+  const timer = setInterval(() => {
+    const text = clockText(new Date());
+    if (text !== now()) now.set(text);
+  }, 1000);
+  cleanup(() => clearInterval(timer));
+  return now;
+}
+
+export function MenuBar(props: {
+  area: Rect;
+  dock: DockItem[];
+  onLaunch: (item: DockItem) => void;
+  onAbout: () => void;
+}) {
+  const clock = useClock();
+  const opened = signal<string | null>(null);
+  // A press on the open menu's own title dismisses it first; that press
+  // must not open it again.
+  let dismissed: { id: string; at: number } | null = null;
+  const titleX: Record<string, number> = {};
+
+  const front = () => frontWindow(windows());
+  const appName = () => {
+    const w = front();
+    if (w === null) return "EwokOS";
+    const item = props.dock.find((i) => i.appId === w.app && (i.title === undefined || i.title === w.title));
+    return item?.label ?? w.title ?? w.app;
+  };
+  const onFront = (f: (id: number) => unknown) => () => {
+    const w = front();
+    if (w !== null) f(w.id);
+  };
+  const ofFrontApp = () => {
+    const w = front();
+    return w === null ? [] : windows().filter((x) => x.app === w.app);
+  };
+  const settingsItem = props.dock.find((i) => i.id === "settings");
+  const taskmgr = props.dock.find((i) => i.id === "taskmgr");
+  const finder = props.dock.find((i) => i.id === "finder");
+
+  const barColors = () => {
+    const p = prefs();
+    const isLight =
+      p.menuBarStyle === "light" || (p.menuBarStyle === "auto" && p.theme === "apple-light");
+    if (isLight) {
+      return {
+        isLight: true,
+        bg: "#F4F5F8E8",
+        border: "#00000018",
+        text: "#1D1D1F",
+        titleOpen: "#0000001A",
+      };
+    }
+    if (p.menuBarStyle === "auto" && p.theme === "midnight-ocean") {
+      return {
+        isLight: false,
+        bg: "#0C1526DC",
+        border: "#7DD3FC22",
+        text: "#FFFFFF",
+        titleOpen: "#FFFFFF2A",
+      };
+    }
+    if (p.menuBarStyle === "auto" && p.theme === "emerald-noir") {
+      return {
+        isLight: false,
+        bg: "#0A1714DC",
+        border: "#6EE7B722",
+        text: "#FFFFFF",
+        titleOpen: "#FFFFFF2A",
+      };
+    }
+    return {
+      isLight: false,
+      bg: b.background,
+      border: b.border,
+      text: b.text,
+      titleOpen: b.titleOpen,
+    };
+  };
+
+  const menus: MenuSpec[] = [
+    {
+      id: "system",
+      label: null,
+      items: () => [
+        { label: "About EwokOS", onSelect: props.onAbout },
+        { type: "separator" },
+        {
+          label: "System Settings…",
+          disabled: !settingsItem,
+          onSelect: () => settingsItem && props.onLaunch(settingsItem),
+        },
+        { label: "Task Manager…", disabled: !taskmgr, onSelect: () => taskmgr && props.onLaunch(taskmgr) },
+        { type: "separator" },
+        { label: "Force Quit", disabled: front() === null, onSelect: onFront(wm.close) },
+      ],
+    },
+    {
+      id: "app",
+      label: null,
+      bold: true,
+      items: () => [
+        {
+          label: `Hide ${appName()}`,
+          shortcut: "⌘H",
+          disabled: front() === null,
+          onSelect: () => ofFrontApp().filter((w) => w.state !== "minimized").forEach((w) => wm.minimize(w.id)),
+        },
+        { type: "separator" },
+        { label: `Quit ${appName()}`, shortcut: "⌘Q", disabled: front() === null, onSelect: () => ofFrontApp().forEach((w) => wm.close(w.id)) },
+      ],
+    },
+    {
+      id: "file",
+      label: "File",
+      items: () => [
+        { label: "New Finder Window", shortcut: "⌘N", disabled: !finder, onSelect: () => finder && props.onLaunch(finder) },
+        { type: "separator" },
+        { label: "Close Window", shortcut: "⌘W", disabled: front() === null, onSelect: onFront(wm.close) },
+      ],
+    },
+    {
+      id: "edit",
+      label: "Edit",
+      items: () => [
+        { label: "Undo", shortcut: "⌘Z", disabled: true },
+        { label: "Redo", shortcut: "⇧⌘Z", disabled: true },
+        { type: "separator" },
+        { label: "Cut", shortcut: "⌘X", disabled: true },
+        { label: "Copy", shortcut: "⌘C", disabled: true },
+        { label: "Paste", shortcut: "⌘V", disabled: true },
+        { label: "Select All", shortcut: "⌘A", disabled: true },
+      ],
+    },
+    {
+      id: "view",
+      label: "View",
+      items: () => [
+        {
+          label: front()?.state === "maximized" ? "Exit Full Size" : "Enter Full Size",
+          disabled: front() === null,
+          onSelect: onFront((id) => (front()?.state === "maximized" ? wm.restore(id) : wm.maximize(id))),
+        },
+      ],
+    },
+    {
+      id: "window",
+      label: "Window",
+      items: () => {
+        const others = windows().filter((w) => w.app !== SHELL_APP_ID);
+        const list: MenuItem[] = others.map((w) => {
+          const name = w.title || w.app;
+          return {
+            label: w.state === "minimized" ? `◇ ${name}` : name,
+            checked: w.focused,
+            onSelect: () => (w.state === "minimized" ? wm.restore(w.id) : wm.activate(w.id)),
+          };
+        });
+        return [
+          { label: "Minimize", shortcut: "⌘M", disabled: front() === null, onSelect: onFront(wm.minimize) },
+          {
+            label: front()?.state === "maximized" ? "Restore Size" : "Zoom",
+            disabled: front() === null,
+            onSelect: onFront((id) => (front()?.state === "maximized" ? wm.restore(id) : wm.maximize(id))),
+          },
+          ...(list.length > 0 ? [{ type: "separator" } as const, ...list] : []),
+        ];
+      },
+    },
+    {
+      id: "help",
+      label: "Help",
+      items: () => [
+        { label: "About EwokOS", onSelect: props.onAbout },
+        { type: "separator" },
+        { label: "EwokOS Help", disabled: true },
+      ],
+    },
+  ];
+
+  const toggle = (id: string) => {
+    if (dismissed?.id === id && Date.now() - dismissed.at < 400) {
+      dismissed = null;
+      return;
+    }
+    dismissed = null;
+    opened.set(opened() === id ? null : id);
+  };
+  const hoverSwitch = (id: string) => {
+    if (opened() !== null && opened() !== id) {
+      dismissed = null;
+      opened.set(id);
+    }
+  };
+  const close = (id: string, byDismiss = true) => {
+    if (opened() !== id) return;
+    dismissed = byDismiss ? { id, at: Date.now() } : null;
+    opened.set(null);
+  };
+  const popupPos = (spec: MenuSpec) => {
+    const rawX = props.area.x + (titleX[spec.id] ?? 0);
+    const { width } = menuSize(spec.items());
+    const maxX = Math.max(props.area.x + 6, props.area.x + props.area.width - width - 6);
+    return { x: Math.min(rawX, maxX), y: props.area.y + b.height };
+  };
+
+  const title = (spec: MenuSpec) => (
+    <View
+      onLayout={(e: { bounds: { origin: { x: number } } }) => (titleX[spec.id] = e.bounds.origin.x)}
+      onPressDown={() => toggle(spec.id)}
+      onMouseEnter={() => hoverSwitch(spec.id)}
+      role="menu"
+      accessibilityLabel={spec.label ?? (spec.id === "system" ? "EwokOS" : appName())}
+      class={opened() === spec.id ? "" : "hover:bg-[#FFFFFF1A]"}
+      style={{
+        height: b.height - 6,
+        paddingHorizontal: b.titlePadX,
+        borderRadius: b.titleRadius,
+        flexDirection: "row",
+        alignItems: "center",
+        backgroundColor: opened() === spec.id ? barColors().titleOpen : "transparent",
+      }}
+    >
+      {spec.id === "system" ? (
+        <Image src={barColors().isLight ? GLYPHS_DARK.ewok : GLYPHS.ewok} style={{ width: b.glyph, height: b.glyph }} />
+      ) : (
+        <Text style={{ fontSize: b.fontSize, fontWeight: spec.bold ? "bold" : "normal", color: barColors().text }}>
+          {spec.id === "app" ? appName() : spec.label}
+        </Text>
+      )}
+    </View>
+  );
+
+  return (
+    <>
+      <Window
+        id="menubar"
+        kind="panel"
+        frame="none"
+        defaultPosition={{ x: props.area.x, y: props.area.y }}
+        defaultSize={{ width: props.area.width, height: b.height }}
+        transparent
+        focusable={false}
+        movable={false}
+        resizable={false}
+        taskbar={false}
+        closable={false}
+      >
+        <View
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: b.padX - b.titlePadX,
+            gap: b.gap,
+            backgroundColor: barColors().bg,
+            borderBottomWidth: 1,
+            borderColor: barColors().border,
+          }}
+        >
+          <Each of={menus}>{(spec) => title(spec())}</Each>
+          <View style={{ flex: 1 }} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingRight: b.titlePadX }}>
+            <Image src={barColors().isLight ? GLYPHS_DARK.battery : GLYPHS.battery} style={{ width: b.glyph + 6, height: b.glyph + 6 }} />
+            <Image src={barColors().isLight ? GLYPHS_DARK.wifi : GLYPHS.wifi} style={{ width: b.glyph, height: b.glyph }} />
+            <Image src={barColors().isLight ? GLYPHS_DARK.search : GLYPHS.search} style={{ width: b.glyph, height: b.glyph }} />
+            <Image src={barColors().isLight ? GLYPHS_DARK.controls : GLYPHS.controls} style={{ width: b.glyph, height: b.glyph }} />
+            <Text style={{ fontSize: b.fontSize, color: barColors().text }}>{clock()}</Text>
+          </View>
+        </View>
+      </Window>
+      <Each of={menus}>
+        {(spec) => (
+          <If when={opened() === spec().id}>
+            <MenuWindow
+              spec={spec()}
+              at={popupPos(spec())}
+              onClose={(byDismiss) => close(spec().id, byDismiss)}
+            />
+          </If>
+        )}
+      </Each>
+    </>
+  );
+}

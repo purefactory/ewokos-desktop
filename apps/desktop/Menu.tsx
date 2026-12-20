@@ -1,0 +1,116 @@
+// A pull-down menu: a popup window of its own under its menu bar title.
+// deskd grabs the pointer for it; a press anywhere else dismisses it.
+
+import { Image, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { GLYPHS } from "./icons";
+import { theme } from "./theme";
+
+export type MenuItem =
+  | { type: "separator" }
+  | { label: string; shortcut?: string; checked?: boolean; disabled?: boolean; onSelect?: () => void };
+
+export interface MenuSpec {
+  /** Unique among the bar's menus: its window id is `menu-<id>`. */
+  id: string;
+  /** The title in the bar (`null`: the bar draws it, the EwokOS emblem). */
+  label: string | null;
+  bold?: boolean;
+  items: () => MenuItem[];
+}
+
+const m = theme.menu;
+
+/** The menu's content size, for its window (it does not follow layout). */
+export function menuSize(items: MenuItem[]): { width: number; height: number } {
+  let height = m.padding * 2;
+  let chars = 0;
+  for (const item of items) {
+    if ("type" in item) height += m.separatorHeight;
+    else {
+      height += m.itemHeight;
+      chars = Math.max(chars, item.label.length + (item.shortcut ? item.shortcut.length + 4 : 0));
+    }
+  }
+  const width = Math.max(m.minWidth, Math.ceil(chars * m.charWidth) + m.itemPadX * 2 + m.checkWidth + 16);
+  return { width, height };
+}
+
+/** Open while it is mounted: the bar mounts it when its title is pressed,
+ * at the title's place then. */
+export function MenuWindow(props: {
+  spec: MenuSpec;
+  at: { x: number; y: number };
+  onClose: (byDismiss?: boolean) => void;
+}) {
+  const items = () => props.spec.items();
+  const select = (item: MenuItem) => {
+    if ("type" in item || item.disabled) return;
+    props.onClose(false);
+    item.onSelect?.();
+  };
+  return (
+    <Window
+      id={`menu-${props.spec.id}`}
+      kind="popup"
+      onOpenChange={({ open }: { open: boolean }) => {
+        if (!open) props.onClose(true);
+      }}
+      defaultPosition={props.at}
+      defaultSize={menuSize(items())}
+      transparent
+      focusable={false}
+      taskbar={false}
+    >
+      <View
+        style={{
+          flex: 1,
+          padding: m.padding,
+          borderRadius: m.radius,
+          borderWidth: 1,
+          borderColor: m.border,
+          backgroundColor: m.background,
+        }}
+      >
+        <Each of={items()}>
+          {(item) =>
+            "type" in item() ? (
+              <View style={{ height: m.separatorHeight, justifyContent: "center", paddingHorizontal: m.itemPadX }}>
+                <View style={{ height: 1, backgroundColor: m.separator }} />
+              </View>
+            ) : (
+              <MenuRow item={item() as Exclude<MenuItem, { type: "separator" }>} onPress={() => select(item())} />
+            )
+          }
+        </Each>
+      </View>
+    </Window>
+  );
+}
+
+function MenuRow(props: { item: Exclude<MenuItem, { type: "separator" }>; onPress: () => void }) {
+  const item = () => props.item;
+  return (
+    <View
+      onPress={props.onPress}
+      role="menuitem"
+      accessibilityLabel={item().label}
+      class={item().disabled ? "" : "hover:bg-[#0A64D8] active:bg-[#0A5AC4]"}
+      style={{
+        height: m.itemHeight,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: m.itemPadX,
+        borderRadius: m.itemRadius,
+      }}
+    >
+      <View style={{ width: m.checkWidth, alignItems: "center", justifyContent: "center" }}>
+        {item().checked ? <Image src={GLYPHS.check} style={{ width: 16, height: 16 }} /> : null}
+      </View>
+      <Text style={{ flex: 1, fontSize: m.fontSize, color: item().disabled ? m.disabled : m.text }}>{item().label}</Text>
+      {item().shortcut ? (
+        <Text style={{ fontSize: m.fontSize, color: item().disabled ? m.disabled : m.shortcut }}>{item().shortcut}</Text>
+      ) : null}
+    </View>
+  );
+}

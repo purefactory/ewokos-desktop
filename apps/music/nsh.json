@@ -1,0 +1,22 @@
+{
+  "id": "com.ewokos.music",
+  "name": "Music",
+  "window": {
+    "title": "Music — EwokOS Audio",
+    "width": 980,
+    "height": 680,
+    "minWidth": 900,
+    "minHeight": 620
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.fs.list",
+      "ewok.gpu.info",
+      "ewok.subsurface.attach",
+      "ewok.subsurface.cmd",
+      "ewok.subsurface.status",
+      "ewok.subsurface.detach"
+    ]
+  }
+}

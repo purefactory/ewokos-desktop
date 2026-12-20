@@ -1,0 +1,11 @@
+{
+  "id": "com.ewokos.desktop",
+  "name": "EwokOS Desktop",
+  "window": {
+    "title": "EwokOS"
+  },
+  "capabilities": {
+    "windows": true,
+    "host": ["ewok.*"]
+  }
+}

@@ -1,0 +1,35 @@
+{
+    "version": 1,
+    "default": "sarasa-mono-sc",
+    "roles": {
+        "default": "sarasa-mono-sc",
+        "ui": "sarasa-mono-sc",
+        "mono": "sarasa-mono-sc",
+        "title": "sarasa-mono-sc"
+    },
+    "families": [
+        {
+            "name": "sarasa-mono-sc",
+            "label": "Sarasa Mono SC",
+            "file": "/usr/system/fonts/SarasaMonoSC-Regular.ttf",
+            "fallback": ["system-cn", "Hack-Regular", "system"]
+        },
+        {
+            "name": "system-cn",
+            "label": "EwokOS System CN",
+            "file": "/usr/system/fonts/system-cn.ttf",
+            "fallback": ["Hack-Regular", "system"]
+        },
+        {
+            "name": "Hack-Regular",
+            "label": "Hack",
+            "file": "/usr/system/fonts/Hack-Regular.ttf",
+            "fallback": ["system"]
+        },
+        {
+            "name": "system",
+            "label": "EwokOS System",
+            "file": "/usr/system/fonts/system.ttf"
+        }
+    ]
+}

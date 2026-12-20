@@ -1,0 +1,373 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 856" width="1280" height="856" role="img" aria-labelledby="title desc">
+  <title id="title">EwokOS Desktop System Architecture</title>
+  <desc id="desc">Layered architecture diagram of ewokos-desktop showing Legacy X apps, Native C clients, Pure-NSH TSX apps, xdeskd bridge, resident multi-app /bin/nsh runtime, native Subsurface engines, Desk Protocol v1.0, deskd compositor, audiod mixer, and EwokOS microkernel drivers.</desc>
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+      .title { font-size: 22px; font-weight: 700; fill: #0F172A; letter-spacing: -0.3px; }
+      .subtitle { font-size: 13px; font-weight: 500; fill: #475569; }
+      .rail-label { font-size: 10px; font-weight: 700; fill: #475569; letter-spacing: 1.1px; }
+      .box-title { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .box-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .pill-title { font-size: 12px; font-weight: 700; fill: #0F172A; }
+      .pill-sub { font-size: 10.5px; font-weight: 500; fill: #475569; }
+      .proto-title { font-size: 14.5px; font-weight: 700; fill: #FFFFFF; }
+      .proto-sub { font-size: 10.5px; font-weight: 500; fill: #DBEAFE; }
+      .proto-tag { font-size: 11px; font-weight: 600; fill: #EFF6FF; }
+      .arrow-lbl { font-size: 10.5px; font-weight: 600; fill: #334155; }
+      .arrow-lbl-teal { font-size: 10.5px; font-weight: 600; fill: #0F766E; }
+      .arrow-lbl-purple { font-size: 10.5px; font-weight: 600; fill: #6D28D9; }
+      .legend-text { font-size: 11.5px; font-weight: 500; fill: #475569; }
+    </style>
+
+    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <linearGradient id="protoGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+
+    <linearGradient id="kernelGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+  </defs>
+
+  <!-- Background canvas -->
+  <rect x="0" y="0" width="1280" height="856" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="54" y="40" class="font-sans title">EwokOS Desktop — System Architecture</text>
+  <text x="54" y="61" class="font-sans subtitle">Native AArch64 Desktop Environment · Desk Protocol v1.0 · Single-Process Multi-App NSH Runtime</text>
+  <line x1="54" y1="74" x2="1248" y2="74" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ===================================================================== -->
+  <!-- LEFT VERTICAL LAYER RAIL (never crossed by any connector)             -->
+  <!-- ===================================================================== -->
+  <g>
+    <rect x="18" y="92" width="24" height="100" rx="6" fill="#E2E8F0"/>
+    <text x="30" y="142" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 30 142)" class="font-sans rail-label">APPS</text>
+
+    <rect x="18" y="234" width="24" height="190" rx="6" fill="#E2E8F0"/>
+    <text x="30" y="329" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 30 329)" class="font-sans rail-label">RUNTIME</text>
+
+    <rect x="18" y="468" width="24" height="52" rx="6" fill="#DBEAFE"/>
+    <text x="30" y="494" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 30 494)" class="font-sans rail-label" fill="#1D4ED8">IPC</text>
+
+    <rect x="18" y="562" width="24" height="110" rx="6" fill="#E2E8F0"/>
+    <text x="30" y="617" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 30 617)" class="font-sans rail-label">SERVERS</text>
+
+    <rect x="18" y="712" width="24" height="86" rx="6" fill="#CBD5E1"/>
+    <text x="30" y="755" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 30 755)" class="font-sans rail-label" fill="#0F172A">KERNEL</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 1: APPLICATIONS (y = 92..192)                                     -->
+  <!-- ===================================================================== -->
+
+  <!-- Legacy X Apps -->
+  <rect x="54" y="92" width="152" height="100" rx="10" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="54" y="92" width="152" height="28" rx="10" fill="#FFFBEB"/>
+  <rect x="54" y="110" width="152" height="10" fill="#FFFBEB"/>
+  <line x1="54" y1="120" x2="206" y2="120" stroke="#FDE68A" stroke-width="1"/>
+  <text x="130" y="111" text-anchor="middle" class="font-sans box-title">Legacy X Apps</text>
+  <text x="130" y="143" text-anchor="middle" class="font-sans pill-title">Unmodified X GUI</text>
+  <text x="130" y="161" text-anchor="middle" class="font-mono pill-sub">/dev/x clients</text>
+  <text x="130" y="178" text-anchor="middle" class="font-sans pill-sub">Zero source changes</text>
+
+  <!-- Native C Clients -->
+  <rect x="220" y="92" width="136" height="100" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="220" y="92" width="136" height="28" rx="10" fill="#F1F5F9"/>
+  <rect x="220" y="110" width="136" height="10" fill="#F1F5F9"/>
+  <line x1="220" y1="120" x2="356" y2="120" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="288" y="111" text-anchor="middle" class="font-sans box-title">Native C Apps</text>
+  <text x="288" y="143" text-anchor="middle" class="font-mono pill-title">/bin/taskmgr</text>
+  <text x="288" y="161" text-anchor="middle" class="font-sans pill-sub">OS + NSH monitor</text>
+  <text x="288" y="178" text-anchor="middle" class="font-sans pill-sub">Direct libdesk</text>
+
+  <!-- Pure-NSH TSX Applications -->
+  <rect x="374" y="92" width="874" height="100" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="374" y="92" width="874" height="28" rx="10" fill="#EFF6FF"/>
+  <rect x="374" y="110" width="874" height="10" fill="#EFF6FF"/>
+  <line x1="374" y1="120" x2="1248" y2="120" stroke="#DBEAFE" stroke-width="1"/>
+  <text x="390" y="111" class="font-sans box-title">Pure-NSH TSX Applications</text>
+  <text x="596" y="111" class="font-mono box-sub">/apps/&lt;name&gt;/App.tsx + nsh.json</text>
+  <text x="1232" y="111" text-anchor="end" class="font-sans box-sub" fill="#2563EB">Declarative UI · Live Theme Sync</text>
+
+  <!-- 7 app pills -->
+  <g transform="translate(388, 132)">
+    <rect x="0" y="0" width="126" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="63" y="20" text-anchor="middle" class="font-mono pill-title">desktop</text>
+    <text x="63" y="37" text-anchor="middle" class="font-sans pill-sub">MenuBar · Dock</text>
+
+    <rect x="136" y="0" width="114" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="193" y="20" text-anchor="middle" class="font-mono pill-title">finder</text>
+    <text x="193" y="37" text-anchor="middle" class="font-sans pill-sub">VFS · Launcher</text>
+
+    <rect x="260" y="0" width="122" height="48" rx="7" fill="#FAF5FF" stroke="#DDD6FE"/>
+    <text x="321" y="20" text-anchor="middle" class="font-mono pill-title">settings</text>
+    <text x="321" y="37" text-anchor="middle" class="font-sans pill-sub">Themes · Display</text>
+
+    <rect x="392" y="0" width="94" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="439" y="20" text-anchor="middle" class="font-mono pill-title">hello</text>
+    <text x="439" y="37" text-anchor="middle" class="font-sans pill-sub">HIG Demo</text>
+
+    <rect x="496" y="0" width="112" height="48" rx="7" fill="#F0FDFA" stroke="#99F6E4"/>
+    <text x="552" y="20" text-anchor="middle" class="font-mono pill-title">music</text>
+    <text x="552" y="37" text-anchor="middle" class="font-sans pill-sub">Audio + Viz</text>
+
+    <rect x="618" y="0" width="106" height="48" rx="7" fill="#F0FDFA" stroke="#99F6E4"/>
+    <text x="671" y="20" text-anchor="middle" class="font-mono pill-title">video</text>
+    <text x="671" y="37" text-anchor="middle" class="font-sans pill-sub">60–120fps</text>
+
+    <rect x="734" y="0" width="112" height="48" rx="7" fill="#F0FDFA" stroke="#99F6E4"/>
+    <text x="790" y="20" text-anchor="middle" class="font-mono pill-title">studio3d</text>
+    <text x="790" y="37" text-anchor="middle" class="font-sans pill-sub">3D Engine UI</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 2: RUNTIME, SUBSURFACE ENGINES & COMPATIBILITY (y = 234..424)     -->
+  <!-- ===================================================================== -->
+
+  <!-- xdeskd Bridge -->
+  <rect x="54" y="234" width="152" height="190" rx="10" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="54" y="234" width="152" height="32" rx="10" fill="#FEF3C7"/>
+  <rect x="54" y="256" width="152" height="10" fill="#FEF3C7"/>
+  <line x1="54" y1="266" x2="206" y2="266" stroke="#FDE68A" stroke-width="1"/>
+  <text x="130" y="255" text-anchor="middle" class="font-sans box-title">xdeskd Bridge</text>
+
+  <text x="130" y="294" text-anchor="middle" class="font-mono pill-title">/drivers/xdeskd</text>
+  <text x="130" y="313" text-anchor="middle" class="font-mono pill-sub">mounts /dev/x</text>
+
+  <rect x="66" y="328" width="128" height="54" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="130" y="349" text-anchor="middle" class="font-sans pill-title">Zero-Copy SHM</text>
+  <text x="130" y="368" text-anchor="middle" class="font-mono pill-sub">shm_id → ws_g</text>
+
+  <text x="130" y="406" text-anchor="middle" class="font-sans pill-sub">Isolated from deskd</text>
+
+  <!-- Resident Multi-App Runtime (/bin/nsh) -->
+  <rect x="374" y="234" width="530" height="190" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="374" y="234" width="530" height="32" rx="10" fill="#DBEAFE"/>
+  <rect x="374" y="256" width="530" height="10" fill="#DBEAFE"/>
+  <line x1="374" y1="266" x2="904" y2="266" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="388" y="255" class="font-sans box-title">Resident Multi-App Runtime — /bin/nsh</text>
+  <text x="890" y="255" text-anchor="end" class="font-mono box-sub">nsh/runtime + platform</text>
+
+  <rect x="388" y="278" width="244" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="400" y="297" class="font-sans pill-title">On-Device TSX Compiler</text>
+  <text x="400" y="314" class="font-sans pill-sub">Pure-Rust oxc · /tmp/nsh-cache/</text>
+
+  <rect x="646" y="278" width="244" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="658" y="297" class="font-sans pill-title">Isolated AppInstance VMs</text>
+  <text x="658" y="314" class="font-sans pill-sub">QuickJS-NG · Taffy Layout · resvg</text>
+
+  <rect x="388" y="334" width="244" height="48" rx="7" fill="#FAF5FF" stroke="#DDD6FE"/>
+  <text x="400" y="353" class="font-sans pill-title">In-Process ewok.* Services</text>
+  <text x="400" y="370" class="font-sans pill-sub">fs · wm · launch · subsurface · settings</text>
+
+  <rect x="646" y="334" width="244" height="48" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="658" y="353" class="font-sans pill-title">Direct-to-SHM Renderer</text>
+  <text x="658" y="370" class="font-sans pill-sub">libdui SDF/Shadows · Shared TrueType</text>
+
+  <rect x="388" y="390" width="502" height="24" rx="5" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="639" y="406" text-anchor="middle" class="font-sans pill-sub" fill="#1E40AF">ewok_abi: musl ↔ EwokOS Newlib / libewoksys shim · single shared /dev/desk connection</text>
+
+  <!-- Native Subsurface Engines -->
+  <rect x="950" y="234" width="298" height="190" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="950" y="234" width="298" height="32" rx="10" fill="#CCFBF1"/>
+  <rect x="950" y="256" width="298" height="10" fill="#CCFBF1"/>
+  <line x1="950" y1="266" x2="1248" y2="266" stroke="#99F6E4" stroke-width="1"/>
+  <text x="1099" y="255" text-anchor="middle" class="font-sans box-title">Native Subsurface Engines</text>
+
+  <rect x="964" y="278" width="270" height="34" rx="6" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="976" y="299" class="font-mono pill-title">/bin/desk-audio</text>
+  <text x="1222" y="299" text-anchor="end" class="font-sans pill-sub">MP3 + Spectrum</text>
+
+  <rect x="964" y="320" width="270" height="34" rx="6" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="976" y="341" class="font-mono pill-title">/bin/desk-video</text>
+  <text x="1222" y="341" text-anchor="end" class="font-sans pill-sub">60–120fps Video</text>
+
+  <rect x="964" y="362" width="270" height="34" rx="6" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="976" y="383" class="font-mono pill-title">/bin/desk-3d</text>
+  <text x="1222" y="383" text-anchor="end" class="font-sans pill-sub">3D Rasterizer</text>
+
+  <text x="1099" y="413" text-anchor="middle" class="font-sans pill-sub" fill="#0F766E">Double-buffered swapchains · FRAME_DONE</text>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 3: DESK PROTOCOL v1.0 BUS (y = 468..520, x = 54..1120)            -->
+  <!-- Ends at x=1120 so the /dev/audio lane at x=1186 passes cleanly!       -->
+  <!-- ===================================================================== -->
+  <rect x="54" y="468" width="1066" height="52" rx="9" fill="url(#protoGrad)" filter="url(#shadow)"/>
+  <text x="72" y="491" class="font-sans proto-title">Desk Protocol v1.0</text>
+  <text x="72" y="509" class="font-mono proto-sub">libs/protocol/include/desk/*.h · libs/libdesk</text>
+
+  <g transform="translate(414, 481)">
+    <rect x="0" y="0" width="104" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="52" y="17" text-anchor="middle" class="font-sans proto-tag">24B Sync RPC</text>
+
+    <rect x="112" y="0" width="126" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="175" y="17" text-anchor="middle" class="font-sans proto-tag">SHM &amp; Swapchain</text>
+
+    <rect x="246" y="0" width="96" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="294" y="17" text-anchor="middle" class="font-sans proto-tag">Subsurfaces</text>
+
+    <rect x="350" y="0" width="92" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="396" y="17" text-anchor="middle" class="font-sans proto-tag">Event Ring</text>
+
+    <rect x="450" y="0" width="124" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="512" y="17" text-anchor="middle" class="font-sans proto-tag">Shell WM &amp; Grabs</text>
+
+    <rect x="582" y="0" width="106" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="635" y="17" text-anchor="middle" class="font-sans proto-tag">GPU / G2D Info</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 4: SYSTEM SERVERS (y = 562..672)                                  -->
+  <!-- ===================================================================== -->
+
+  <!-- deskd Compositor -->
+  <rect x="54" y="562" width="870" height="110" rx="10" fill="#FFFFFF" stroke="#818CF8" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="54" y="562" width="870" height="30" rx="10" fill="#EEF2FF"/>
+  <rect x="54" y="582" width="870" height="10" fill="#EEF2FF"/>
+  <line x1="54" y1="592" x2="924" y2="592" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="68" y="582" class="font-sans box-title">deskd — Damage-Tracked Compositor &amp; Minimal WM</text>
+  <text x="910" y="582" text-anchor="end" class="font-mono box-sub">/drivers/deskd → /dev/desk</text>
+
+  <g transform="translate(68, 604)">
+    <rect x="0" y="0" width="272" height="54" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="12" y="21" class="font-sans pill-title">Damage Compositing &amp; G2D</text>
+    <text x="12" y="39" class="font-sans pill-sub">≤ 8 damage rects · SDF corners · G2D blit</text>
+
+    <rect x="285" y="0" width="272" height="54" rx="7" fill="#FAF5FF" stroke="#DDD6FE"/>
+    <text x="297" y="21" class="font-sans pill-title">Window Chrome &amp; Live Themes</text>
+    <text x="297" y="39" class="font-sans pill-sub">theme.json · /tmp/desk-theme.txt reload</text>
+
+    <rect x="570" y="0" width="272" height="54" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="582" y="21" class="font-sans pill-title">Display Shapes &amp; Input Routing</text>
+    <text x="582" y="39" class="font-sans pill-sub">RECT/ROUND clip · Focus · Popup Grabs</text>
+  </g>
+
+  <!-- audiod Mixer -->
+  <rect x="950" y="562" width="298" height="110" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="950" y="562" width="298" height="30" rx="10" fill="#CCFBF1"/>
+  <rect x="950" y="582" width="298" height="10" fill="#CCFBF1"/>
+  <line x1="950" y1="592" x2="1248" y2="592" stroke="#99F6E4" stroke-width="1"/>
+  <text x="1099" y="582" text-anchor="middle" class="font-sans box-title">audiod — Audio Mixer</text>
+  <text x="1099" y="616" text-anchor="middle" class="font-mono pill-title">/drivers/audiod → /dev/audio</text>
+  <text x="1099" y="636" text-anchor="middle" class="font-sans pill-sub">CoreAudio-style multi-stream PCM mixer</text>
+  <text x="1099" y="654" text-anchor="middle" class="font-sans pill-sub">Per-stream volume · Ring-buffered output</text>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 5: EWOKOS MICROKERNEL & HARDWARE DRIVERS (y = 712..798)           -->
+  <!-- ===================================================================== -->
+  <rect x="54" y="712" width="1194" height="86" rx="10" fill="url(#kernelGrad)" filter="url(#shadow)"/>
+  <text x="72" y="736" class="font-sans" font-size="13.5" font-weight="700" fill="#F8FAFC">EwokOS Microkernel &amp; AArch64 Hardware Drivers</text>
+  <text x="1230" y="736" text-anchor="end" class="font-mono" font-size="11" fill="#94A3B8">QEMU virt / AArch64 SoC</text>
+
+  <g transform="translate(72, 748)">
+    <rect x="0" y="0" width="270" height="38" rx="6" fill="#FFFFFF" fill-opacity="0.09" stroke="#334155"/>
+    <text x="135" y="16" text-anchor="middle" class="font-mono" font-size="11.5" font-weight="700" fill="#E2E8F0">displayman / fbdisplayd</text>
+    <text x="135" y="31" text-anchor="middle" class="font-sans" font-size="10" fill="#94A3B8">Scanout · Framebuffer</text>
+
+    <rect x="284" y="0" width="252" height="38" rx="6" fill="#FFFFFF" fill-opacity="0.09" stroke="#334155"/>
+    <text x="410" y="16" text-anchor="middle" class="font-mono" font-size="11.5" font-weight="700" fill="#E2E8F0">/dev/g2d (g2dd)</text>
+    <text x="410" y="31" text-anchor="middle" class="font-sans" font-size="10" fill="#94A3B8">2D Hardware Blit / Scale</text>
+
+    <rect x="550" y="0" width="302" height="38" rx="6" fill="#FFFFFF" fill-opacity="0.09" stroke="#334155"/>
+    <text x="701" y="16" text-anchor="middle" class="font-mono" font-size="11.5" font-weight="700" fill="#E2E8F0">Microkernel Services</text>
+    <text x="701" y="31" text-anchor="middle" class="font-sans" font-size="10" fill="#94A3B8">IPC · Shared Memory · VFS · HID Input</text>
+
+    <rect x="878" y="0" width="280" height="38" rx="6" fill="#FFFFFF" fill-opacity="0.09" stroke="#334155"/>
+    <text x="1018" y="16" text-anchor="middle" class="font-mono" font-size="11.5" font-weight="700" fill="#99F6E4">sound0</text>
+    <text x="1018" y="31" text-anchor="middle" class="font-sans" font-size="10" fill="#94A3B8">Audio Hardware Driver</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONNECTORS & ARROWS (100% PLANAR — ZERO CROSSINGS)                    -->
+  <!-- ===================================================================== -->
+
+  <!-- 1. Legacy X Apps -> xdeskd -> Desk Protocol v1.0 -->
+  <line x1="130" y1="192" x2="130" y2="231" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)"/>
+  <text x="139" y="216" class="font-mono arrow-lbl">/dev/x</text>
+
+  <line x1="130" y1="424" x2="130" y2="465" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="139" y="449" class="font-sans arrow-lbl">Zero-copy</text>
+
+  <!-- 2. Native C Apps (/bin/taskmgr) -> Desk Protocol v1.0 (open lane at x=288) -->
+  <line x1="288" y1="192" x2="288" y2="465" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="252" y="318" width="72" height="22" rx="5" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="288" y="333" text-anchor="middle" class="font-mono arrow-lbl">libdesk</text>
+
+  <!-- 3. Pure-NSH TSX Apps -> /bin/nsh -->
+  <line x1="639" y1="192" x2="639" y2="231" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="649" y="216" class="font-sans arrow-lbl">TSX modules · nsh.json</text>
+
+  <!-- 4. /bin/nsh <-> Native Subsurface Engines (horizontal IPC) -->
+  <line x1="906" y1="330" x2="946" y2="330" stroke="#7C3AED" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowPurple)" marker-start="url(#arrowPurple)"/>
+  <text x="927" y="318" text-anchor="middle" class="font-sans arrow-lbl-purple">IPC</text>
+
+  <!-- 5. /bin/nsh -> Desk Protocol v1.0 -->
+  <line x1="639" y1="424" x2="639" y2="465" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="649" y="449" class="font-sans arrow-lbl">SHM Surfaces + Events</text>
+
+  <!-- 6. Native Subsurface Engines -> Desk Protocol v1.0 -->
+  <line x1="1032" y1="424" x2="1032" y2="465" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="1041" y="449" class="font-sans arrow-lbl">Swapchains</text>
+
+  <!-- 7. Native Subsurface Engines -> audiod (clean straight channel right of Protocol Bus) -->
+  <line x1="1184" y1="424" x2="1184" y2="559" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arrowTeal)"/>
+  <rect x="1142" y="483" width="84" height="22" rx="5" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="1184" y="498" text-anchor="middle" class="font-mono arrow-lbl-teal">/dev/audio</text>
+
+  <!-- 8. Desk Protocol v1.0 -> deskd -->
+  <line x1="489" y1="520" x2="489" y2="559" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+  <text x="499" y="544" class="font-mono arrow-lbl">/dev/desk</text>
+
+  <!-- 9. deskd -> Kernel / displayman / g2d -->
+  <line x1="207" y1="672" x2="207" y2="709" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)"/>
+  <text x="216" y="695" class="font-sans arrow-lbl">Scanout</text>
+
+  <line x1="482" y1="672" x2="482" y2="709" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)"/>
+  <text x="491" y="695" class="font-sans arrow-lbl">G2D Blit</text>
+
+  <line x1="773" y1="672" x2="773" y2="709" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)" marker-start="url(#arrowSlate)"/>
+  <text x="783" y="695" class="font-sans arrow-lbl">SHM · VFS · HID</text>
+
+  <!-- 10. audiod -> sound0 -->
+  <line x1="1090" y1="672" x2="1090" y2="709" stroke="#0D9488" stroke-width="2" marker-end="url(#arrowTeal)"/>
+  <text x="1100" y="695" class="font-sans arrow-lbl-teal">Mixed PCM</text>
+
+  <!-- ===================================================================== -->
+  <!-- FOOTER LEGEND                                                         -->
+  <!-- ===================================================================== -->
+  <g transform="translate(54, 816)">
+    <line x1="0" y1="12" x2="28" y2="12" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+    <text x="36" y="16" class="font-sans legend-text">Desk Protocol v1.0 / SHM Surface Path</text>
+
+    <line x1="294" y1="12" x2="322" y2="12" stroke="#7C3AED" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowPurple)"/>
+    <text x="330" y="16" class="font-sans legend-text">Subsurface Control &amp; Live Theme Sync</text>
+
+    <line x1="590" y1="12" x2="618" y2="12" stroke="#0D9488" stroke-width="2" marker-end="url(#arrowTeal)"/>
+    <text x="626" y="16" class="font-sans legend-text">Multi-Stream Audio PCM Path</text>
+
+    <line x1="834" y1="12" x2="862" y2="12" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)"/>
+    <text x="870" y="16" class="font-sans legend-text">Kernel / Hardware Driver I/O</text>
+  </g>
+</svg>

@@ -1,0 +1,78 @@
+# ewokos-desktop Rust workspace: unified pure-EwokOS native NSH desktop runtime.
+#
+# - `nsh/platform/`: shared pixel GUI engine (`nsh-platform-ewokos`: Taffy layout,
+#   TrueType text shaping, display-list encoder, SVG/image rasterizer, hit-test
+#   input controller, `<Window>` surface model, and `ewok.*` service routing).
+# - `nsh/runtime/`: on-device multi-app `/bin/nsh` ELF (`nsh-ewokos-runtime`: oxc
+#   `.tsx` compiler, QuickJS-NG, direct `libdui` shm rendering, and `libdesk`).
+#
+# The NSH core crates live in the sibling checkout `../ewokos-nsh`.
+
+[workspace]
+resolver = "3"
+members = ["nsh/platform", "nsh/runtime"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "deny"
+private_interfaces = "deny"
+
+[workspace.dependencies]
+nsh-core = { path = "../ewokos-nsh/crates/nsh-core" }
+nsh-base = { path = "../ewokos-nsh/crates/nsh-base", default-features = false }
+nsh-engine = { path = "../ewokos-nsh/crates/nsh-engine", default-features = false }
+nsh-bundler = { path = "../ewokos-nsh/crates/nsh-bundler", default-features = false }
+
+serde_json = "1"
+crossbeam-channel = "0.5"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+unicode-linebreak = "0.1.5"
+unicode-width = "0.2.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# NSH's crates.io dependents (nsh-icon) must see this nsh-core, as in NSH's
+# own workspace.
+[patch.crates-io]
+nsh-core = { path = "../ewokos-nsh/crates/nsh-core" }
+
+# Optimize QuickJS, Taffy, SVG, and image decoders even in debug test builds.
+[profile.dev.package.quickjs-jit-sys]
+opt-level = 3
+[profile.dev.package.taffy]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+[profile.dev.package.resvg]
+opt-level = 3
+[profile.dev.package.usvg]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.syntect]
+opt-level = 3
+[profile.dev.package.fancy-regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

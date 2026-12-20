@@ -1,0 +1,27 @@
+[package]
+name = "nsh-ewokos-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Unified pure-EwokOS native NSH multi-app runtime (/bin/nsh)"
+publish = false
+
+[lib]
+name = "nsh_ewokos_runtime"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["tsx"]
+# Pure-Rust oxc .tsx/.ts -> ES module compiler (zero rolldown/Node.js).
+tsx = ["dep:nsh-bundler"]
+
+[dependencies]
+nsh-platform-ewokos = { path = "../platform", default-features = false, features = ["svg"] }
+nsh-core.workspace = true
+nsh-base = { workspace = true, default-features = true }
+nsh-engine = { workspace = true, default-features = true }
+nsh-bundler = { workspace = true, default-features = false, optional = true }
+crossbeam-channel.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

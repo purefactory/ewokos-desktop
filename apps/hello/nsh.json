@@ -1,0 +1,11 @@
+{
+  "name": "Hello EwokOS",
+  "id": "com.example.helloewokos",
+  "window": {
+    "title": "Hello EwokOS",
+    "width": 1180,
+    "height": 880,
+    "minWidth": 920,
+    "minHeight": 700
+  }
+}

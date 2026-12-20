@@ -1,0 +1,24 @@
+{
+  "name": "emerald-noir",
+  "extends": "macos-dark",
+  "tokens": {
+    "--color-accent": "#34D399",
+    "--titlebar-active-top": "#172B26F5",
+    "--titlebar-active-bottom": "#0F1E1BF5",
+    "--titlebar-inactive-top": "#11201CE8",
+    "--titlebar-inactive-bottom": "#0B1613E8",
+    "--titlebar-highlight": "#6EE7B724",
+    "--titlebar-hairline": "#00000080",
+    "--color-title-active": "#ECFDF5",
+    "--color-title-inactive": "#7B9C91",
+    "--win-border-outer": "#020D0AAA",
+    "--win-border-inner": "#34D39924",
+    "--shell-menubar-bg-top": "#0A1714F0",
+    "--shell-menubar-bg-bottom": "#06100DF0",
+    "--shell-dock-bg-top": "#0E201BEB",
+    "--shell-dock-bg-bottom": "#081411EB",
+    "--shell-dock-ring": "#34D399",
+    "--shell-wallpaper-top": "#051410",
+    "--shell-wallpaper-bottom": "#0F2F26"
+  }
+}

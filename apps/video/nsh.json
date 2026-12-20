@@ -1,0 +1,22 @@
+{
+  "id": "com.ewokos.video",
+  "name": "Video Player",
+  "window": {
+    "title": "Video — EwokOS Video",
+    "width": 1060,
+    "height": 700,
+    "minWidth": 960,
+    "minHeight": 640
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.fs.list",
+      "ewok.gpu.info",
+      "ewok.subsurface.attach",
+      "ewok.subsurface.cmd",
+      "ewok.subsurface.status",
+      "ewok.subsurface.detach"
+    ]
+  }
+}

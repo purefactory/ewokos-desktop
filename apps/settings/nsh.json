@@ -1,0 +1,22 @@
+{
+  "id": "com.ewokos.settings",
+  "name": "Settings",
+  "window": {
+    "title": "Settings — EwokOS",
+    "width": 860,
+    "height": 580,
+    "minWidth": 720,
+    "minHeight": 480
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.fs.read",
+      "ewok.fs.write",
+      "ewok.display.info",
+      "ewok.gpu.info",
+      "ewok.settings.broadcast",
+      "ewok.sys.launch"
+    ]
+  }
+}

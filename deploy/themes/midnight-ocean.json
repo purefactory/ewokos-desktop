@@ -1,0 +1,24 @@
+{
+  "name": "midnight-ocean",
+  "extends": "macos-dark",
+  "tokens": {
+    "--color-accent": "#38BDF8",
+    "--titlebar-active-top": "#1A2942F5",
+    "--titlebar-active-bottom": "#111C30F5",
+    "--titlebar-inactive-top": "#131F33E8",
+    "--titlebar-inactive-bottom": "#0D1524E8",
+    "--titlebar-highlight": "#7DD3FC26",
+    "--titlebar-hairline": "#00000080",
+    "--color-title-active": "#F0F7FF",
+    "--color-title-inactive": "#7D93B3",
+    "--win-border-outer": "#020617AA",
+    "--win-border-inner": "#38BDF824",
+    "--shell-menubar-bg-top": "#0C1526F0",
+    "--shell-menubar-bg-bottom": "#080F1DF0",
+    "--shell-dock-bg-top": "#101E36EB",
+    "--shell-dock-bg-bottom": "#091324EB",
+    "--shell-dock-ring": "#38BDF8",
+    "--shell-wallpaper-top": "#061024",
+    "--shell-wallpaper-bottom": "#11284B"
+  }
+}

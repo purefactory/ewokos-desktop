@@ -1,0 +1,27 @@
+# Build & deploy outputs (never commit)
+build/
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.d
+*.elf
+*.dSYM/
+*.img
+*.ppm
+*.log
+*.tmp
+*.bak
+
+# Generated NSH app caches / bundles
+apps/*/.nsh/
+apps/*/bundle.js
+apps/*/bundle.nshc
+
+# OS & editor metadata
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp

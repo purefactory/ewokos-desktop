@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "wallpaper": { "image": "/usr/system/wallpapers/starwars.jpg", "fit": "cover" },
+  "desktop": { "title": "EwokOS", "subtitle": "A long time ago in a galaxy far, far away…" },
+  "dock": {
+    "items": [
+      { "id": "finder", "label": "Finder", "app": "/bin/nsh", "args": ["--app-id", "finder", "/apps/finder"], "appId": "finder" },
+      { "id": "music", "label": "Music", "icon": "music", "app": "/bin/nsh", "args": ["--app-id", "music", "/apps/music"], "appId": "music" },
+      { "id": "video", "label": "Video", "icon": "video", "app": "/bin/nsh", "args": ["--app-id", "video", "/apps/video"], "appId": "video" },
+      { "id": "studio3d", "label": "Studio 3D", "icon": "studio3d", "app": "/bin/nsh", "args": ["--app-id", "studio3d", "/apps/studio3d"], "appId": "studio3d" },
+      { "id": "settings", "label": "Settings", "icon": "settings", "app": "/bin/nsh", "args": ["--app-id", "settings", "/apps/settings"], "appId": "settings" },
+      { "id": "hello", "label": "Hello", "app": "/bin/nsh", "args": ["--app-id", "hello", "/apps/hello"], "appId": "hello" },
+      { "id": "taskmgr", "label": "Task Manager", "icon": "taskmgr", "app": "/bin/taskmgr", "args": [], "appId": "taskmgr" }
+    ]
+  }
+}

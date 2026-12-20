@@ -1,0 +1,30 @@
+//! Native GUI platform library for Native Shell on EwokOS (`nsh-platform-ewokos`).
+//!
+//! Provides the shared pixel-layout UI pipeline used by the on-device `/bin/nsh`
+//! runtime (`runtime/`) and host-side integration tests: Taffy pixel Flexbox
+//! layout (`LocalEngine`), TrueType-backed pixel [`text::EwokTextEngine`],
+//! retained [`tree::ViewTree`] driven by [`nsh_engine::MountSink`], pixel-accurate
+//! hit-testing ([`input`]), `<Window>` surface tracking ([`windows`]), SVG/image
+//! rasterization ([`raster`]), and display-list encoding ([`paint`]).
+
+pub mod host;
+pub mod input;
+pub mod nsp;
+pub mod paint;
+pub mod raster;
+pub mod services;
+pub mod text;
+pub mod tree;
+pub mod windows;
+
+pub use crate::{
+    host::{DEFAULT_FONT_SCALE, ewokos_environment, ewokos_environment_with_scale},
+    input::InputController,
+    nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
+    paint::{PaintedFrame, paint_root, paint_tree},
+    raster::{DecodedImage, ImageTable, SourceImageCache},
+    text::{EwokTextEngine, EwokTextLayout},
+    tree::{TreeSink, ViewNode, ViewTree},
+    windows::{Role, Surface, Surfaces},
+};
+pub use nsh_engine::{App, Bundle};

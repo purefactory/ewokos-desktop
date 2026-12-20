@@ -1,0 +1,1612 @@
+//! Unified multi-app NSH runtime (`MultiAppRuntime` + `AppInstance`).
+//!
+//! Runs any number of NSH apps inside ONE resident `/bin/nsh` process on
+//! EwokOS, sharing:
+//! - One `/dev/desk` connection (`DeskConn`)
+//! - One loaded TrueType font engine (`EwokTextEngine`)
+//! - One cooperative single-threaded event loop (using the main thread's
+//!   64 MB auto-growing stack instead of EwokOS's 256 KB pthread stacks)
+//! - Direct in-process `ewok.*` services and zero-copy `libdui` rendering
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crossbeam_channel::Receiver;
+use nsh_core::desktop::{
+    CloseReason, DesktopCommand, Display, DisplayId, WindowAttributes, WindowCloseCause,
+    WindowEvent, WindowKind, WindowMode, WindowRequest,
+};
+use nsh_core::platform::ColorScheme;
+use nsh_core::{
+    Bounds, EdgeInsets, EventKind, EventPayload, NO_NATIVE_HEADER, NodeId, Point, Points, ROOT_ID,
+    Size,
+};
+use nsh_engine::{CacheOptions, EngineConfig, EngineControl, HostChannel, LocalEngine};
+use nsh_platform_ewokos::{
+    DEFAULT_FONT_SCALE, EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
+    Role, SourceImageCache, Surface, Surfaces, TreeSink, ViewTree, WireModifiers,
+    ewokos_environment_with_scale, paint_root, services as nsh_services,
+    services::ServiceRequest,
+    windows::DEFAULT_SIZE,
+};
+use serde_json::{Value, json};
+
+use crate::desk_ffi::{
+    DeskConn, EwokDeskEvent, EwokDisplayInfo, evt, input, klog_line, time_us, win_state,
+};
+use crate::services::{RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json};
+use crate::surface_mgr::DeskSurfaceSlot;
+use crate::tsx_loader::{LoadedApp, load_app};
+
+/// Local IPC files used by CLI `/bin/nsh <app>` to delegate to the resident daemon.
+pub const DAEMON_PID_PATH: &str = "/tmp/nsh.pid";
+/// Append-only newline-delimited launch queue polled by `--daemon`.
+pub const DAEMON_QUEUE_PATH: &str = "/tmp/nsh.queue";
+/// Live per-app telemetry snapshot read by Task Manager (`/bin/taskmgr`).
+pub const DAEMON_APPS_PATH: &str = "/tmp/nsh-apps.tsv";
+
+fn points(size: (u32, u32)) -> Size<Points> {
+    Size {
+        width: Points(size.0 as f32),
+        height: Points(size.1 as f32),
+    }
+}
+
+fn bounds(x: i32, y: i32, w: i32, h: i32) -> Bounds<Points> {
+    Bounds {
+        origin: Point {
+            x: Points(x as f32),
+            y: Points(y as f32),
+        },
+        size: Size {
+            width: Points(w.max(0) as f32),
+            height: Points(h.max(0) as f32),
+        },
+    }
+}
+
+struct DirectoryAssets(PathBuf);
+
+impl nsh_engine::Assets for DirectoryAssets {
+    fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let relative = uri
+            .strip_prefix("asset:/")
+            .ok_or_else(|| format!("not an asset URI: {uri}"))?;
+        if !Path::new(relative)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(format!("invalid asset path: {uri}"));
+        }
+        let path = self.0.join(relative);
+        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// One isolated NSH app running inside the unified `MultiAppRuntime`.
+pub struct AppInstance {
+    /// Unique monotonic instance id inside the runtime.
+    pub instance_id: u32,
+    /// Logical app id (`nsh.json` `"id"`, passed to `deskd` as `app_id`).
+    pub app_id: String,
+    /// Default window title for surfaces that omit one.
+    pub title: String,
+    /// Source path this app was loaded from (for logging/diagnostics).
+    pub source_path: String,
+    /// QuickJS + Taffy reactive engine for this app.
+    engine: LocalEngine<EwokTextEngine>,
+    /// Thread-safe handle for dispatching events and window size updates.
+    control: EngineControl,
+    /// Retained layout & style view tree.
+    tree: Arc<Mutex<ViewTree>>,
+    /// Channel woken whenever the engine or tree needs pumping.
+    wake_rx: Receiver<()>,
+    /// Incoming `ewok.*` service calls from this app's JS.
+    services_rx: Receiver<ServiceRequest>,
+    /// Host channel for emitting events (`ewok.connected`, `ewok.wm.windows`).
+    host: HostChannel,
+    /// Logical NSH `<Window>` surfaces.
+    surfaces: Surfaces,
+    /// Live `deskd` shm surfaces + windows keyed by NSH `sid`.
+    slots: HashMap<u32, DeskSurfaceSlot>,
+    /// Pending `ewok.window.background` specs for windows not opened yet.
+    backgrounds: HashMap<String, Value>,
+    /// Active native Subsurface worker control ids owned by this app instance.
+    subsurfaces: Vec<String>,
+    /// Per-app decoded source image cache and raster strip table.
+    source_images: SourceImageCache,
+    images: ImageTable,
+    /// Optional app `assets/` provider (`asset:/...`).
+    assets: Option<Arc<dyn nsh_engine::Assets>>,
+    /// Pixel hit-testing & focus/hover/input controller.
+    input: InputController,
+    /// Whether this app subscribed to `ewok.wm.windows` pushes.
+    wm_subscribed: bool,
+    /// Filter (`0` = taskbar, `1` = all) for `wm.windows`.
+    wm_filter: u32,
+    /// Whether this app has opened at least one `<Window>` (`Window` v2 mode).
+    had_windows: bool,
+    /// Whether the app requested quit or closed all its windows.
+    ended: bool,
+    /// Fallback root viewport size.
+    viewport: (u32, u32),
+    /// Monotonic microsecond timestamp when this app instance started.
+    started_us: u64,
+    /// Cumulative active microseconds spent pumping/painting this app.
+    cpu_us_total: u64,
+}
+
+impl AppInstance {
+    fn start(
+        instance_id: u32,
+        source_path: &str,
+        loaded: LoadedApp,
+        text_engine: &EwokTextEngine,
+        display: &EwokDisplayInfo,
+    ) -> Result<Self, String> {
+        let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let max_w = (display.safe_w.max(320) as u32).saturating_sub(48).max(320);
+        let max_h = (display.safe_h.max(240) as u32).saturating_sub(96).max(240);
+        let viewport = (
+            1040u32.min(max_w).max(320),
+            760u32.min(max_h).max(240),
+        );
+        let tree = Arc::new(Mutex::new(ViewTree::new(points(viewport))));
+        let sink = TreeSink::new(tree.clone(), wake.clone());
+
+        let (services_tx, services_rx) = crossbeam_channel::unbounded();
+        let host = HostChannel::new();
+        nsh_services::register(&host, &services_tx, &wake);
+
+        let assets_dir = loaded.root_dir.join("assets");
+        let assets: Option<Arc<dyn nsh_engine::Assets>> = if assets_dir.is_dir() {
+            Some(Arc::new(DirectoryAssets(assets_dir)))
+        } else {
+            None
+        };
+
+        let data_dir = PathBuf::from(format!("/tmp/nsh-data/{}", loaded.app_id));
+        let _ = fs::create_dir_all(&data_dir);
+
+        let mut cfg = EngineConfig::new(loaded.bundle);
+        cfg.viewport = points(viewport);
+        cfg.environment = ewokos_environment_with_scale(
+            viewport.0,
+            viewport.1,
+            ColorScheme::Dark,
+            DEFAULT_FONT_SCALE,
+        );
+        cfg.header_heights = NO_NATIVE_HEADER;
+        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.cache = CacheOptions::off();
+        cfg.data_dir = Some(data_dir);
+        cfg.assets = assets.clone();
+        cfg.host = host.clone();
+
+        let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink)
+            .ok_or_else(|| format!("LocalEngine::start failed for {}", loaded.app_id))?;
+        engine.set_wake(wake);
+        let control = engine.control();
+
+        let mut inst = Self {
+            instance_id,
+            app_id: loaded.app_id,
+            title: loaded.title,
+            source_path: source_path.to_string(),
+            engine,
+            control,
+            tree,
+            wake_rx,
+            services_rx,
+            host,
+            surfaces: Surfaces::default(),
+            slots: HashMap::new(),
+            backgrounds: HashMap::new(),
+            subsurfaces: Vec::new(),
+            source_images: SourceImageCache::default(),
+            images: ImageTable::new(),
+            assets,
+            input: InputController::new(),
+            wm_subscribed: false,
+            wm_filter: 0,
+            had_windows: false,
+            ended: false,
+            viewport,
+            started_us: time_us(),
+            cpu_us_total: 0,
+        };
+
+        // Provide display geometry + emit `ewok.connected` after initial mount so
+        // `host.on("ewok.connected", ...)` handlers are already registered.
+        inst.sync_display(display);
+        let _ = inst.pump();
+        inst.emit_connected(display);
+        let _ = inst.pump();
+        Ok(inst)
+    }
+
+    fn sync_display(&self, display: &EwokDisplayInfo) {
+        self.control.set_displays(vec![Display::new(
+            DisplayId(1),
+            bounds(0, 0, display.width as i32, display.height as i32),
+            bounds(display.safe_x, display.safe_y, display.safe_w, display.safe_h),
+            true,
+        )]);
+    }
+
+    fn emit_connected(&self, display: &EwokDisplayInfo) {
+        let _ = self.host.send(
+            "ewok.connected",
+            json!({
+                "width": self.viewport.0,
+                "height": self.viewport.1,
+                "display": display_info_json(display),
+            }),
+        );
+    }
+
+    fn pump(&mut self) -> Option<Instant> {
+        while self.wake_rx.try_recv().is_ok() {}
+        let frame_requested = {
+            let mut t = self.tree.lock().unwrap();
+            t.sync_root_sizes(&self.control);
+            std::mem::take(&mut t.frame_requested)
+        };
+        if frame_requested {
+            self.control.frame();
+        }
+        let deadline = self.engine.pump();
+        let new_roots = {
+            let mut t = self.tree.lock().unwrap();
+            let pending = !t.pending_root_sizes.is_empty();
+            t.sync_root_sizes(&self.control);
+            pending
+        };
+        if new_roots {
+            let _ = self.engine.pump();
+        }
+        deadline
+    }
+
+    fn mark_dirty(&self) {
+        if let Ok(mut t) = self.tree.lock() {
+            t.mark_all_dirty();
+        }
+    }
+
+    fn mark_root_dirty(&self, root: NodeId) {
+        if let Ok(mut t) = self.tree.lock() {
+            t.mark_root_dirty(root);
+        }
+    }
+
+    /// Synchronizes visibility of all native Subsurface workers owned by this app
+    /// (pauses GPU/CPU rendering when minimized or hidden, resumes on restore).
+    fn sync_subsurfaces_visibility(&self, visible: bool) {
+        if self.subsurfaces.is_empty() {
+            return;
+        }
+        let cmd = if visible { "visible 1" } else { "visible 0" };
+        for ctl_id in &self.subsurfaces {
+            let _ = crate::services::send_subsurface_cmd(ctl_id, cmd);
+        }
+    }
+
+    fn report_window(&self, root: NodeId, event: WindowEvent) {
+        self.control.dispatch_event(
+            root,
+            EventKind::Window,
+            EventPayload::Window(Box::new(event)),
+        );
+    }
+
+    fn apply_window_commands(
+        &mut self,
+        desk: &DeskConn,
+        display: &EwokDisplayInfo,
+        win_index: &mut HashMap<i32, (u32, u32)>,
+    ) -> bool {
+        let (commands, closed) = {
+            let mut t = self.tree.lock().unwrap();
+            (
+                std::mem::take(&mut t.window_commands),
+                std::mem::take(&mut t.closed_windows),
+            )
+        };
+
+        let mut reported = false;
+        for (root, cmd) in commands {
+            reported |= self.handle_window_command(desk, display, win_index, root, cmd);
+        }
+
+        for root in closed {
+            if let Some(surface) = self.surfaces.remove(root) {
+                self.destroy_slot(desk, win_index, surface.sid);
+                self.mark_dirty();
+            }
+        }
+
+        // If the app opened any explicit `<Window>` after an implicit root slot
+        // existed, drop the implicit root slot so no stray blank window appears.
+        if self.had_windows && self.surfaces.by_root(ROOT_ID).is_some()
+            && let Some(s) = self.surfaces.remove(ROOT_ID)
+        {
+            self.destroy_slot(desk, win_index, s.sid);
+        }
+
+        if self.had_windows && self.surfaces.is_empty() && self.slots.is_empty() {
+            // All windows closed; let the daemon reclaim this app.
+            self.ended = true;
+        }
+
+        reported
+    }
+
+    fn create_implicit_root_window(
+        &mut self,
+        desk: &DeskConn,
+        win_index: &mut HashMap<i32, (u32, u32)>,
+    ) {
+        let mut attrs = WindowAttributes::default();
+        attrs.title = Some(self.title.clone());
+        let mut surface = Surface {
+            sid: 0,
+            root: ROOT_ID,
+            id: "main".to_string(),
+            default_title: self.title.clone(),
+            parent: None,
+            kind: WindowKind::Normal,
+            attributes: attrs,
+            position: None,
+            centered: false,
+            size: self.viewport,
+            visible: true,
+            background: self.backgrounds.get("main").cloned(),
+            last_frame: None,
+        };
+        if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id) {
+            let win_id = slot.conf.win_id;
+            let actual = (slot.conf.w.max(1) as u32, slot.conf.h.max(1) as u32);
+            if actual != self.viewport {
+                self.viewport = actual;
+                surface.size = actual;
+                self.control.resize(points(actual));
+                if let Ok(mut t) = self.tree.lock() {
+                    t.set_viewport(points(actual));
+                }
+            }
+            win_index.insert(win_id, (self.instance_id, 0));
+            self.slots.insert(0, slot);
+            self.surfaces.insert(surface);
+            self.mark_dirty();
+        }
+    }
+
+    fn handle_window_command(
+        &mut self,
+        desk: &DeskConn,
+        display: &EwokDisplayInfo,
+        win_index: &mut HashMap<i32, (u32, u32)>,
+        root: NodeId,
+        cmd: DesktopCommand,
+    ) -> bool {
+        let disp_size = Some((display.width, display.height));
+        let safe = [display.safe_x, display.safe_y, display.safe_w, display.safe_h];
+
+        match cmd {
+            DesktopCommand::OpenWindow(open) if root != ROOT_ID => {
+                if self.surfaces.by_root(root).is_some() {
+                    return false;
+                }
+                let role = Role::of(open.options.kind, open.options.attributes.level);
+                let main = role.can_be_main() && !self.surfaces.has_main();
+                let (sid, fallback) = if main {
+                    (0, self.viewport)
+                } else {
+                    (self.surfaces.next_sid(), DEFAULT_SIZE)
+                };
+                let mut surface = Surface::open(sid, root, &open, disp_size, fallback);
+                if surface.centered {
+                    surface.recenter_in(safe);
+                }
+                if main {
+                    if !surface.centered {
+                        surface.position = None;
+                    }
+                    surface.default_title = self.title.clone();
+                }
+                surface.background = self.backgrounds.get(&surface.id).cloned();
+
+                // Remove any implicit root placeholder if the app opened an explicit main window.
+                if main && self.slots.contains_key(&0) {
+                    self.destroy_slot(desk, win_index, 0);
+                    self.surfaces.remove(ROOT_ID);
+                }
+
+                if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id) {
+                    let win_id = slot.conf.win_id;
+                    let w = slot.conf.w.max(1) as u32;
+                    let h = slot.conf.h.max(1) as u32;
+                    if (w, h) != surface.size {
+                        surface.size = (w, h);
+                    }
+                    win_index.insert(win_id, (self.instance_id, sid));
+                    self.slots.insert(sid, slot);
+                }
+
+                self.control
+                    .set_root_size(root, points(surface.size), EdgeInsets::default());
+                self.surfaces.insert(surface);
+                self.had_windows = true;
+                self.mark_dirty();
+            }
+            DesktopCommand::SetAttributes(attrs) if root == ROOT_ID => {
+                if let Some(title) = attrs.title.as_deref()
+                    && let Some(slot) = self.slots.get_mut(&0)
+                {
+                    desk.set_title(slot.conf.win_id, title);
+                }
+            }
+            DesktopCommand::SetAttributes(attrs) => {
+                if let Some(surface) = self.surfaces.by_root(root) {
+                    surface.attributes.merge(&attrs);
+                    let sid = surface.sid;
+                    let surface_clone = surface.clone();
+                    if let Some(slot) = self.slots.get_mut(&sid) {
+                        slot.sync_from_surface(desk, &surface_clone, None, false);
+                    }
+                }
+            }
+            DesktopCommand::Request(req) if root != ROOT_ID => {
+                return self.handle_window_request(desk, display, win_index, root, req);
+            }
+            DesktopCommand::Request(WindowRequest::Close) | DesktopCommand::Quit => {
+                self.ended = true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_window_request(
+        &mut self,
+        desk: &DeskConn,
+        display: &EwokDisplayInfo,
+        _win_index: &mut HashMap<i32, (u32, u32)>,
+        root: NodeId,
+        request: WindowRequest,
+    ) -> bool {
+        if matches!(request, WindowRequest::Close) {
+            return self.close_window(desk, root, WindowCloseCause::ClosePress);
+        }
+        let safe = [display.safe_x, display.safe_y, display.safe_w, display.safe_h];
+        let Some(surface) = self.surfaces.by_root(root) else {
+            return false;
+        };
+        let old_size = surface.size;
+        let mut extra_state: Option<u32> = None;
+        let mut raise = false;
+
+        match request {
+            WindowRequest::Show => {
+                if !surface.visible && surface.centered {
+                    surface.recenter_in(safe);
+                }
+                surface.visible = true;
+            }
+            WindowRequest::Focus => {
+                if !surface.visible && surface.centered {
+                    surface.recenter_in(safe);
+                }
+                surface.visible = true;
+                raise = true;
+            }
+            WindowRequest::Hide => {
+                surface.visible = false;
+            }
+            WindowRequest::Minimize => extra_state = Some(win_state::MINIMIZED),
+            WindowRequest::Restore => extra_state = Some(win_state::NORMAL),
+            WindowRequest::SetMode(mode) => {
+                extra_state = Some(match mode {
+                    WindowMode::Maximized => win_state::MAXIMIZED,
+                    WindowMode::FullScreen => win_state::FULLSCREEN,
+                    _ => win_state::NORMAL,
+                });
+            }
+            WindowRequest::SetBounds(frame) => {
+                let (mut x, mut y) = surface.position.unwrap_or_default();
+                x = frame.x.map_or(x, |v| v.0.round() as i32);
+                y = frame.y.map_or(y, |v| v.0.round() as i32);
+                if frame.x.is_some() || frame.y.is_some() {
+                    surface.position = Some((x, y));
+                }
+                surface.size = (
+                    frame.width.map_or(old_size.0, |w| w.0.round().max(1.0) as u32),
+                    frame.height.map_or(old_size.1, |h| h.0.round().max(1.0) as u32),
+                );
+            }
+            WindowRequest::SetContentSize { width, height } => {
+                surface.size = (
+                    width.map_or(old_size.0, |w| w.0.round().max(1.0) as u32),
+                    height.map_or(old_size.1, |h| h.0.round().max(1.0) as u32),
+                );
+            }
+            WindowRequest::Center { .. } => {
+                surface.centered = true;
+                surface.recenter_in(safe);
+            }
+            _ => return false,
+        }
+
+        let new_size = surface.size;
+        let sid = surface.sid;
+        let vis_now = surface.visible;
+        let surface_clone = surface.clone();
+        if new_size != old_size {
+            self.control
+                .set_root_size(root, points(new_size), EdgeInsets::default());
+        }
+        if let Some(slot) = self.slots.get_mut(&sid) {
+            slot.sync_from_surface(desk, &surface_clone, extra_state, raise);
+        }
+        if extra_state == Some(win_state::MINIMIZED) || !vis_now {
+            self.sync_subsurfaces_visibility(false);
+        } else if matches!(
+            extra_state,
+            Some(win_state::NORMAL | win_state::MAXIMIZED | win_state::FULLSCREEN)
+        ) || vis_now
+        {
+            self.sync_subsurfaces_visibility(true);
+        }
+        self.mark_root_dirty(root);
+        false
+    }
+
+    fn close_window(
+        &mut self,
+        desk: &DeskConn,
+        root: NodeId,
+        cause: WindowCloseCause,
+    ) -> bool {
+        let mut closing = vec![(root, cause)];
+        let mut reported = false;
+        while let Some((r, c)) = closing.pop() {
+            let Some(surface) = self.surfaces.by_root(r) else {
+                continue;
+            };
+            if !surface.visible {
+                continue;
+            }
+            surface.visible = false;
+            let sid = surface.sid;
+            let surface_clone = surface.clone();
+            if let Some(slot) = self.slots.get_mut(&sid) {
+                slot.sync_from_surface(desk, &surface_clone, None, false);
+            }
+            self.report_window(r, WindowEvent::Closed { cause: c });
+            reported = true;
+            closing.extend(
+                self.surfaces
+                    .iter_mut()
+                    .filter(|s| s.parent == Some(r))
+                    .map(|s| (s.root, WindowCloseCause::ParentClose)),
+            );
+        }
+        reported
+    }
+
+    fn on_close_press(&mut self, desk: &DeskConn, sid: u32) {
+        if !self.had_windows && sid == 0 {
+            self.ended = true;
+            return;
+        }
+        let Some(surface) = self.surfaces.by_sid(sid) else {
+            return;
+        };
+        let (root, closes) = (surface.root, surface.closes_on_press());
+        self.report_window(
+            root,
+            WindowEvent::ClosePress {
+                reason: CloseReason::CloseButton,
+            },
+        );
+        if closes {
+            self.close_window(desk, root, WindowCloseCause::ClosePress);
+        }
+    }
+
+    fn on_blur(&mut self, desk: &DeskConn, sid: u32) {
+        if let Some(surface) = self.surfaces.by_sid(sid)
+            && surface.closes_on_blur()
+        {
+            let root = surface.root;
+            self.close_window(desk, root, WindowCloseCause::Blur);
+        }
+    }
+
+    fn paint_and_flush(
+        &mut self,
+        desk: &DeskConn,
+        text_engine: &EwokTextEngine,
+        win_index: &mut HashMap<i32, (u32, u32)>,
+    ) {
+        let (dirty_all, dirty_roots) = {
+            let mut t = self.tree.lock().unwrap();
+            t.take_dirty_roots()
+        };
+
+        // Single-root apps (no `<Window>`, e.g. `hello`) get an implicit main
+        // window only once painting `ROOT_ID` actually produces visual ops.
+        if !self.had_windows && !self.slots.contains_key(&0) {
+            let has_ops = {
+                let t = self.tree.lock().unwrap();
+                let frame = paint_root(
+                    &t,
+                    ROOT_ID,
+                    (self.viewport.0 as f32, self.viewport.1 as f32),
+                    false,
+                    text_engine,
+                    self.assets.as_deref(),
+                    &mut self.source_images,
+                    &mut self.images,
+                );
+                !frame.ops.is_empty()
+            };
+            if has_ops {
+                self.create_implicit_root_window(desk, win_index);
+            }
+        }
+
+        let any_unpainted = self.slots.values().any(|s| s.shown && !s.has_frame());
+        if dirty_all || !dirty_roots.is_empty() || any_unpainted {
+            let t = self.tree.lock().unwrap();
+            let assets = self.assets.as_deref();
+            for surface in self.surfaces.iter_mut() {
+                if !surface.visible {
+                    continue;
+                }
+                let Some(slot) = self.slots.get_mut(&surface.sid) else {
+                    continue;
+                };
+                if !dirty_all && !dirty_roots.contains(&surface.root) && slot.has_frame() {
+                    continue;
+                }
+                let size = (surface.size.0 as f32, surface.size.1 as f32);
+                let frame = paint_root(
+                    &t,
+                    surface.root,
+                    size,
+                    surface.transparent(),
+                    text_engine,
+                    assets,
+                    &mut self.source_images,
+                    &mut self.images,
+                );
+                slot.update_frame(frame);
+            }
+        }
+
+        for slot in self.slots.values_mut() {
+            slot.flush(desk, &self.images);
+        }
+    }
+
+    fn set_surface_background(&mut self, desk: &DeskConn, window_id: &str, spec: Option<Value>) {
+        match &spec {
+            Some(v) => {
+                self.backgrounds.insert(window_id.to_string(), v.clone());
+            }
+            None => {
+                self.backgrounds.remove(window_id);
+            }
+        }
+        let mut target_sid = None;
+        for s in self.surfaces.iter_mut() {
+            if s.id == window_id {
+                s.background = spec.clone();
+                target_sid = Some(s.sid);
+                break;
+            }
+        }
+        if let Some(sid) = target_sid
+            && let Some(slot) = self.slots.get_mut(&sid)
+        {
+            match spec.as_ref().and_then(|v| {
+                let p = v.get("path").and_then(Value::as_str)?;
+                let f = v.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                Some((p, f))
+            }) {
+                Some((p, f)) => slot.set_background(p, f),
+                None => slot.clear_background(),
+            }
+            slot.flush(desk, &self.images);
+        }
+    }
+
+    fn destroy_slot(
+        &mut self,
+        desk: &DeskConn,
+        win_index: &mut HashMap<i32, (u32, u32)>,
+        sid: u32,
+    ) {
+        if let Some(slot) = self.slots.remove(&sid) {
+            win_index.remove(&slot.conf.win_id);
+            slot.destroy(desk);
+        }
+    }
+
+    fn destroy_all(&mut self, desk: &DeskConn, win_index: &mut HashMap<i32, (u32, u32)>) {
+        for ctl_id in self.subsurfaces.drain(..) {
+            crate::services::cleanup_subsurface(&ctl_id);
+        }
+        let sids: Vec<u32> = self.slots.keys().copied().collect();
+        for sid in sids {
+            self.destroy_slot(desk, win_index, sid);
+        }
+    }
+
+    fn primary_desk_win_id(&self) -> i32 {
+        if let Some(slot) = self.slots.get(&0)
+            && slot.conf.win_id > 0
+        {
+            return slot.conf.win_id;
+        }
+        self.slots
+            .values()
+            .find_map(|s| (s.conf.win_id > 0).then_some(s.conf.win_id))
+            .unwrap_or(0)
+    }
+
+    fn find_sibling_at(&self, exclude_sid: u32, gx: i32, gy: i32) -> Option<(u32, i32, i32)> {
+        let mut best: Option<(u8, u32, i32, i32)> = None;
+        for (&sid, slot) in &self.slots {
+            if sid == exclude_sid || !slot.shown {
+                continue;
+            }
+            let lx = gx - slot.conf.x;
+            let ly = gy - slot.conf.y;
+            if lx >= 0 && ly >= 0 && lx < slot.conf.w && ly < slot.conf.h {
+                let layer = role_layer(slot.role);
+                if best.is_none_or(|(best_layer, _, _, _)| layer > best_layer) {
+                    best = Some((layer, sid, lx, ly));
+                }
+            }
+        }
+        best.map(|(_, sid, lx, ly)| (sid, lx, ly))
+    }
+
+    /// Formats one TSV telemetry record for `/tmp/nsh-apps.tsv` consumed by `/bin/taskmgr`.
+    fn telemetry_line(&self, host_pid: u32, now_us: u64) -> String {
+        let mut shm_bytes: u64 = 0;
+        let mut bg_bytes: u64 = 0;
+        let mut primary_win: i32 = 0;
+        let mut fallback_win: i32 = 0;
+        let mut surfaces: u32 = 0;
+        for slot in self.slots.values() {
+            surfaces += 1;
+            shm_bytes = shm_bytes.saturating_add(slot.shm_bytes());
+            bg_bytes = bg_bytes.saturating_add(slot.bg_bytes());
+            if fallback_win == 0 && slot.conf.win_id > 0 {
+                fallback_win = slot.conf.win_id;
+            }
+            if primary_win == 0
+                && slot.conf.win_id > 0
+                && matches!(slot.role, Role::Normal | Role::Dialog)
+            {
+                primary_win = slot.conf.win_id;
+            }
+        }
+        let win_id = if primary_win != 0 { primary_win } else { fallback_win };
+        // Per-instance isolated QuickJS VM + Taffy/ViewTree baseline (~1.5 MB) plus exact wallpaper/bg buffers.
+        let heap_bytes = bg_bytes.saturating_add(1_536_000);
+        let uptime_sec = now_us.saturating_sub(self.started_us) / 1_000_000;
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            self.instance_id,
+            host_pid,
+            clean(&self.app_id),
+            clean(&self.title),
+            clean(&self.source_path),
+            win_id,
+            shm_bytes,
+            heap_bytes,
+            surfaces,
+            uptime_sec,
+            self.cpu_us_total,
+        )
+    }
+}
+
+/// Unified pure-EwokOS multi-app NSH runtime owning one `/dev/desk` connection
+/// and one shared TrueType font engine.
+pub struct MultiAppRuntime {
+    desk: DeskConn,
+    display: EwokDisplayInfo,
+    text_engine: EwokTextEngine,
+    apps: Vec<AppInstance>,
+    /// Fast `deskd win_id -> (instance_id, sid)` lookup table.
+    win_index: HashMap<i32, (u32, u32)>,
+    next_instance_id: u32,
+    daemon_mode: bool,
+    last_wm_push_us: u64,
+    last_telemetry_us: u64,
+    wm_dirty: bool,
+}
+
+impl MultiAppRuntime {
+    /// Connects to `/dev/desk`, queries primary display, and loads the shared font once.
+    pub fn new(daemon_mode: bool) -> Result<Self, String> {
+        let desk = DeskConn::connect("/dev/desk")
+            .ok_or_else(|| "failed to connect to /dev/desk".to_string())?;
+        let display = desk.display(0).unwrap_or(EwokDisplayInfo {
+            index: 0,
+            width: 1280,
+            height: 720,
+            scale: 1,
+            refresh_hz: 60,
+            rotation: 0,
+            shape_type: 0,
+            shape_radius: 0,
+            safe_x: 0,
+            safe_y: 0,
+            safe_w: 1280,
+            safe_h: 720,
+        });
+
+        let text_engine = load_shared_font();
+        klog_line(&format!(
+            "nsh: runtime ready ({}x{}, safe={}x{}@{},{}, daemon={})",
+            display.width,
+            display.height,
+            display.safe_w,
+            display.safe_h,
+            display.safe_x,
+            display.safe_y,
+            daemon_mode
+        ));
+
+        if daemon_mode {
+            let _ = fs::write(DAEMON_PID_PATH, format!("{}\n", std::process::id()));
+            let _ = fs::write(DAEMON_QUEUE_PATH, "");
+            let _ = fs::write(DAEMON_APPS_PATH, "");
+        }
+
+        Ok(Self {
+            desk,
+            display,
+            text_engine,
+            apps: Vec::new(),
+            win_index: HashMap::new(),
+            next_instance_id: 1,
+            daemon_mode,
+            last_wm_push_us: 0,
+            last_telemetry_us: 0,
+            wm_dirty: false,
+        })
+    }
+
+    /// Writes `/tmp/nsh-apps.tsv` so Task Manager can inspect every in-process NSH app.
+    fn write_apps_telemetry(&mut self) {
+        if !self.daemon_mode {
+            return;
+        }
+        let host_pid = std::process::id();
+        let now = time_us();
+        let mut out = String::with_capacity(self.apps.len() * 128);
+        for app in &self.apps {
+            out.push_str(&app.telemetry_line(host_pid, now));
+        }
+        let _ = fs::write(DAEMON_APPS_PATH, out);
+        self.last_telemetry_us = now;
+    }
+
+    /// Loads and starts an NSH app in-process inside this runtime.
+    pub fn launch_app(&mut self, target: &str, app_id: Option<&str>) -> Result<u32, String> {
+        let t0 = time_us();
+        let loaded = load_app(target, app_id)?;
+        let id = self.next_instance_id;
+        self.next_instance_id += 1;
+        let name = loaded.app_id.clone();
+
+        let mut inst =
+            AppInstance::start(id, target, loaded, &self.text_engine, &self.display)?;
+        inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
+        inst.paint_and_flush(&self.desk, &self.text_engine, &mut self.win_index);
+
+        let dt_us = time_us().saturating_sub(t0);
+        inst.cpu_us_total = inst.cpu_us_total.saturating_add(dt_us);
+        let dt_ms = dt_us / 1000;
+        klog_line(&format!(
+            "nsh: launched '{name}' from {target} in-process (inst={id}, {dt_ms} ms, active_apps={})",
+            self.apps.len() + 1
+        ));
+        self.apps.push(inst);
+        self.write_apps_telemetry();
+        Ok(id)
+    }
+
+    /// Runs the unified cooperative event loop until all apps exit (or forever in `--daemon` mode).
+    pub fn run(&mut self) {
+        let mut last_queue_check_us = time_us();
+
+        loop {
+            // 1. Drain pending `ewok.*` service calls across all apps.
+            self.serve_all_services();
+
+            // 2. Pump engines, apply window commands, paint & flush dirty surfaces.
+            let mut next_wakeup: Option<Instant> = None;
+            for app in &mut self.apps {
+                let t0 = time_us();
+                if let Some(dl) = app.pump() {
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) => cur.min(dl),
+                        None => dl,
+                    });
+                }
+                if app.apply_window_commands(&self.desk, &self.display, &mut self.win_index) {
+                    let _ = app.pump();
+                    app.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
+                }
+                app.paint_and_flush(&self.desk, &self.text_engine, &mut self.win_index);
+                let dt = time_us().saturating_sub(t0);
+                app.cpu_us_total = app.cpu_us_total.saturating_add(dt);
+            }
+
+            // 3. Push throttled `ewok.wm.windows` updates to subscribed apps.
+            if self.wm_dirty {
+                let now = time_us();
+                if now.saturating_sub(self.last_wm_push_us) >= 50_000 {
+                    self.push_wm_windows();
+                    self.last_wm_push_us = now;
+                    self.wm_dirty = false;
+                }
+            }
+
+            // 4. Reap ended apps cleanly to free their JS VM & shm memory.
+            let reaped = self.reap_ended_apps();
+            if reaped {
+                self.write_apps_telemetry();
+            }
+            if !self.daemon_mode && self.apps.is_empty() {
+                klog_line("nsh: all apps exited, shutting down");
+                break;
+            }
+
+            // 5. Poll `/tmp/nsh.queue` & refresh `/tmp/nsh-apps.tsv` when in `--daemon` mode.
+            if self.daemon_mode {
+                let now = time_us();
+                if now.saturating_sub(last_queue_check_us) >= 120_000 {
+                    last_queue_check_us = now;
+                    self.poll_launch_queue();
+                }
+                if now.saturating_sub(self.last_telemetry_us) >= 1_000_000 {
+                    self.write_apps_telemetry();
+                }
+            }
+
+            // 6. Wait for the next `deskd` event (bounded by timer wakeup or IPC poll).
+            let mut wait_ms = if self.wm_dirty { 50 } else if self.daemon_mode { 100 } else { 250 };
+            if let Some(dl) = next_wakeup {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let rem_ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                wait_ms = wait_ms.min(rem_ms.max(1));
+            }
+            if self.any_pending_wake() {
+                wait_ms = 0;
+            }
+
+            if let Some(first_ev) = self.desk.wait_event(wait_ms) {
+                self.handle_desk_event(first_ev);
+                while let Some(ev) = self.desk.peek_event() {
+                    self.handle_desk_event(ev);
+                }
+            }
+        }
+
+        for app in &mut self.apps {
+            app.destroy_all(&self.desk, &mut self.win_index);
+        }
+        if self.daemon_mode {
+            let _ = fs::remove_file(DAEMON_PID_PATH);
+        }
+    }
+
+    fn any_pending_wake(&self) -> bool {
+        self.apps
+            .iter()
+            .any(|a| !a.wake_rx.is_empty() || !a.services_rx.is_empty())
+    }
+
+    fn serve_all_services(&mut self) {
+        let mut pending_launches: Vec<(String, Option<String>)> = Vec::new();
+        let mut bg_updates: Vec<(usize, String, Option<Value>)> = Vec::new();
+        let mut broadcasts: Vec<(String, Value)> = Vec::new();
+
+        for (idx, app) in self.apps.iter_mut().enumerate() {
+            let caller_win_id = app.primary_desk_win_id();
+            let caller_inst_id = app.instance_id;
+            while let Ok(req) = app.services_rx.try_recv() {
+                let outcome = dispatch_service(
+                    &self.desk,
+                    &self.display,
+                    caller_win_id,
+                    caller_inst_id,
+                    &req,
+                );
+                req.call.reply(outcome.reply);
+
+                if let Some(action) = outcome.action {
+                    match action {
+                        RuntimeAction::LaunchNshApp { target, app_id } => {
+                            pending_launches.push((target, app_id));
+                        }
+                        RuntimeAction::SetWmSubscribe { enabled, filter } => {
+                            app.wm_subscribed = enabled;
+                            app.wm_filter = filter;
+                        }
+                        RuntimeAction::SetSurfaceBackground { window_id, spec } => {
+                            bg_updates.push((idx, window_id, spec));
+                        }
+                        RuntimeAction::TrackSubsurface { ctl_id } => {
+                            if !app.subsurfaces.contains(&ctl_id) {
+                                app.subsurfaces.push(ctl_id);
+                            }
+                        }
+                        RuntimeAction::UntrackSubsurface { ctl_id } => {
+                            app.subsurfaces.retain(|s| s != &ctl_id);
+                        }
+                        RuntimeAction::BroadcastEvent { name, payload } => {
+                            broadcasts.push((name, payload));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, payload) in broadcasts {
+            for app in &self.apps {
+                let _ = app.host.send(&name, payload.clone());
+            }
+        }
+
+        for (idx, win_id, spec) in bg_updates {
+            if let Some(app) = self.apps.get_mut(idx) {
+                app.set_surface_background(&self.desk, &win_id, spec);
+            }
+        }
+
+        for (target, app_id) in pending_launches {
+            if let Err(err) = self.launch_app(&target, app_id.as_deref()) {
+                klog_line(&format!("nsh: in-process launch '{target}' failed: {err}"));
+            }
+        }
+    }
+
+    fn push_wm_windows(&mut self) {
+        let mut cache: HashMap<u32, Value> = HashMap::new();
+        for app in &self.apps {
+            if !app.wm_subscribed {
+                continue;
+            }
+            let list = cache
+                .entry(app.wm_filter)
+                .or_insert_with(|| build_wm_windows_json(&self.desk, app.wm_filter));
+            let _ = app
+                .host
+                .send("ewok.wm.windows", json!({ "windows": list.clone() }));
+        }
+    }
+
+    fn reap_ended_apps(&mut self) -> bool {
+        let mut reaped = false;
+        let mut i = 0;
+        while i < self.apps.len() {
+            if self.apps[i].ended {
+                let mut dead = self.apps.remove(i);
+                klog_line(&format!(
+                    "nsh: app '{}' (inst={}) stopped, freeing resources",
+                    dead.app_id, dead.instance_id
+                ));
+                dead.destroy_all(&self.desk, &mut self.win_index);
+                reaped = true;
+            } else {
+                i += 1;
+            }
+        }
+        reaped
+    }
+
+    fn poll_launch_queue(&mut self) {
+        let Ok(content) = fs::read_to_string(DAEMON_QUEUE_PATH) else {
+            return;
+        };
+        if content.trim().is_empty() {
+            return;
+        }
+        let _ = fs::write(DAEMON_QUEUE_PATH, "");
+        let mut need_reap = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, '\t');
+            let target = parts.next().unwrap_or("");
+            let arg = parts.next().filter(|s| !s.is_empty());
+            if target == "close" {
+                if let Some(id_str) = arg
+                    && let Ok(inst_id) = id_str.trim().parse::<u32>()
+                {
+                    for app in &mut self.apps {
+                        if app.instance_id == inst_id
+                            && app.app_id != "desktop"
+                            && app.app_id != "shell"
+                        {
+                            app.ended = true;
+                            need_reap = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !target.is_empty()
+                && let Err(err) = self.launch_app(target, arg)
+            {
+                klog_line(&format!("nsh: queued launch '{target}' failed: {err}"));
+            }
+        }
+        if need_reap && self.reap_ended_apps() {
+            self.write_apps_telemetry();
+            self.wm_dirty = true;
+        }
+    }
+
+    fn handle_desk_event(&mut self, ev: EwokDeskEvent) {
+        match ev.kind {
+            evt::WIN_INFO => {
+                self.wm_dirty = true;
+                return;
+            }
+            evt::DISPLAY_CHANGED => {
+                if let Some(d) = self.desk.display(0) {
+                    self.display = d;
+                    for app in &self.apps {
+                        app.emit_connected(&self.display);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(&(inst_id, sid)) = self.win_index.get(&ev.win_id) else {
+            return;
+        };
+        let Some(app) = self.apps.iter_mut().find(|a| a.instance_id == inst_id) else {
+            return;
+        };
+
+        match ev.kind {
+            evt::FRAME_DONE => {
+                if let Some(slot) = app.slots.get_mut(&sid) {
+                    slot.on_frame_done(&self.desk, &app.images);
+                }
+            }
+            evt::WIN_CONFIGURE => {
+                let (w, h) = (ev.i2.max(1) as u32, ev.i3.max(1) as u32);
+                let mut vis_changed: Option<bool> = None;
+                if let Some(slot) = app.slots.get_mut(&sid) {
+                    let was_min = slot.conf.state == win_state::MINIMIZED;
+                    let is_min = ev.u0 == win_state::MINIMIZED;
+                    if was_min != is_min {
+                        vis_changed = Some(!is_min);
+                    }
+                    slot.conf.x = ev.i0;
+                    slot.conf.y = ev.i1;
+                    slot.conf.w = ev.i2;
+                    slot.conf.h = ev.i3;
+                    slot.conf.state = ev.u0;
+                    slot.conf.flags = ev.u1;
+                    slot.conf.epoch = ev.u2;
+                    if w != slot.surf.width || h != slot.surf.height {
+                        slot.resize_surface(&self.desk, w, h);
+                        slot.invalidate_frame();
+                    }
+                }
+                if let Some(vis) = vis_changed {
+                    app.sync_subsurfaces_visibility(vis);
+                }
+                if let Some(surface) = app.surfaces.by_sid(sid) {
+                    surface.position = Some((ev.i0, ev.i1));
+                    if surface.size != (w, h) {
+                        surface.size = (w, h);
+                        surface.last_frame = None;
+                        let root = surface.root;
+                        if root == ROOT_ID {
+                            app.viewport = (w, h);
+                            app.control.resize(points((w, h)));
+                            if let Ok(mut t) = app.tree.lock() {
+                                t.set_viewport(points((w, h)));
+                            }
+                        } else {
+                            app.control
+                                .set_root_size(root, points((w, h)), EdgeInsets::default());
+                        }
+                        app.mark_root_dirty(root);
+                    }
+                }
+            }
+            evt::WIN_CLOSE => {
+                app.on_close_press(&self.desk, sid);
+            }
+            evt::WIN_FOCUS_IN => {
+                if let Ok(mut t) = app.tree.lock() {
+                    app.input.handle_window_focus(&mut t, &app.control, true);
+                }
+            }
+            evt::WIN_FOCUS_OUT => {
+                if let Ok(mut t) = app.tree.lock() {
+                    app.input.handle_window_focus(&mut t, &app.control, false);
+                }
+                app.on_blur(&self.desk, sid);
+            }
+            evt::POINTER_LEAVE => {
+                if let Ok(mut t) = app.tree.lock() {
+                    app.input.handle_window_focus(&mut t, &app.control, false);
+                }
+            }
+            evt::POINTER_ENTER | evt::POINTER_MOTION => {
+                let Some(slot) = app.slots.get(&sid) else {
+                    return;
+                };
+                let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
+                let outside = lx < 0 || ly < 0 || lx >= slot.conf.w || ly >= slot.conf.h;
+                let (target_sid, tx, ty) = if outside && slot.grabbed {
+                    match app.find_sibling_at(sid, ev.i0, ev.i1) {
+                        Some(found) => found,
+                        None => (sid, lx, ly),
+                    }
+                } else {
+                    (sid, lx, ly)
+                };
+                if let Some(root) = app.surfaces.by_sid(target_sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_pointer(
+                        &mut t,
+                        &app.control,
+                        PointerAction::Move,
+                        tx,
+                        ty,
+                        0,
+                        WireModifiers(ev.u2),
+                    );
+                }
+            }
+            evt::POINTER_BUTTON => {
+                let Some(slot) = app.slots.get(&sid) else {
+                    return;
+                };
+                let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
+                let pressed = (ev.u1 & ev.u0) != 0;
+                let outside = lx < 0 || ly < 0 || lx >= slot.conf.w || ly >= slot.conf.h;
+
+                if outside && slot.grabbed {
+                    if pressed {
+                        app.on_blur(&self.desk, sid);
+                    }
+                    if let Some((sib_sid, sx, sy)) = app.find_sibling_at(sid, ev.i0, ev.i1)
+                        && let Some(root) = app.surfaces.by_sid(sib_sid).map(|s| s.root)
+                        && let Ok(mut t) = app.tree.lock()
+                    {
+                        let action = if pressed {
+                            PointerAction::Down
+                        } else {
+                            PointerAction::Up
+                        };
+                        app.input.set_root(root);
+                        app.input.handle_pointer(
+                            &mut t,
+                            &app.control,
+                            action,
+                            sx,
+                            sy,
+                            desk_button_to_wire(ev.u0),
+                            WireModifiers(ev.u2),
+                        );
+                    }
+                    return;
+                }
+
+                let action = if pressed {
+                    PointerAction::Down
+                } else {
+                    PointerAction::Up
+                };
+                if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_pointer(
+                        &mut t,
+                        &app.control,
+                        action,
+                        lx,
+                        ly,
+                        desk_button_to_wire(ev.u0),
+                        WireModifiers(ev.u2),
+                    );
+                }
+            }
+            evt::POINTER_AXIS => {
+                let Some(slot) = app.slots.get(&sid) else {
+                    return;
+                };
+                let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
+                let delta = ev.i2;
+                let (dx, dy) = if ev.u0 == input::AXIS_HORIZONTAL {
+                    (delta, 0)
+                } else {
+                    (0, delta)
+                };
+                if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_wheel(
+                        &mut t,
+                        &app.control,
+                        lx,
+                        ly,
+                        dx,
+                        dy,
+                        WireModifiers(ev.u2),
+                    );
+                }
+            }
+            evt::KEY_PRESS | evt::KEY_RELEASE => {
+                let action = if ev.kind == evt::KEY_PRESS {
+                    KeyAction::Down
+                } else {
+                    KeyAction::Up
+                };
+                let code = hid_key_name(ev.u0);
+                let ch_buf = if action == KeyAction::Down
+                    && (ev.u2 & (input::MOD_CTRL | input::MOD_ALT | input::MOD_META)) == 0
+                {
+                    hid_key_char(ev.u0, ev.u2)
+                } else {
+                    None
+                };
+                let mut tmp = [0u8; 4];
+                let text = ch_buf.map(|c| c.encode_utf8(&mut tmp) as &str);
+                if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_key(
+                        &mut t,
+                        &app.control,
+                        action,
+                        code,
+                        text,
+                        WireModifiers(ev.u2),
+                    );
+                }
+            }
+            evt::TEXT_INPUT => {
+                let len = (ev.text_len as usize).min(ev.text.len());
+                if len > 0
+                    && let Ok(s) = std::str::from_utf8(&ev.text[..len])
+                    && let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_key(
+                        &mut t,
+                        &app.control,
+                        KeyAction::Down,
+                        "",
+                        Some(s),
+                        WireModifiers(0),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Attempts to forward a CLI launch request to an already-running `--daemon`
+/// instance via `/tmp/nsh.queue`. Returns `true` if handed off cleanly.
+pub fn try_delegate_to_daemon(target: &str, app_id: Option<&str>) -> bool {
+    let Ok(pid_txt) = fs::read_to_string(DAEMON_PID_PATH) else {
+        return false;
+    };
+    let Ok(pid) = pid_txt.trim().parse::<u32>() else {
+        return false;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let line = match app_id {
+        Some(id) => format!("{target}\t{id}\n"),
+        None => format!("{target}\n"),
+    };
+    use std::io::Write as _;
+    let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(DAEMON_QUEUE_PATH)
+    else {
+        return false;
+    };
+    f.write_all(line.as_bytes()).is_ok()
+}
+
+fn load_shared_font() -> EwokTextEngine {
+    for candidate in [
+        "/usr/system/fonts/SarasaMonoSC-Regular.ttf",
+        "/usr/system/fonts/system.ttf",
+        "/usr/share/fonts/SarasaMonoSC-Regular.ttf",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            klog_line(&format!("nsh: loading shared font {candidate}"));
+            return EwokTextEngine::new(Some(p));
+        }
+    }
+    klog_line("nsh: warning: system TTF not found, using fallback metrics");
+    EwokTextEngine::new(None)
+}
+
+fn role_layer(role: Role) -> u8 {
+    match role {
+        Role::Desktop => 0,
+        Role::Normal | Role::Dialog => 1,
+        Role::Panel => 2,
+        Role::Popup => 3,
+        Role::Overlay => 4,
+    }
+}
+
+fn desk_button_to_wire(btn: u32) -> u32 {
+    if (btn & input::BTN_MIDDLE) != 0 {
+        2
+    } else if (btn & input::BTN_RIGHT) != 0 {
+        3
+    } else {
+        1
+    }
+}
+
+/// Maps USB HID Usage Page 0x07 keycode to NSH key name.
+fn hid_key_name(code: u32) -> &'static str {
+    match code {
+        0x04..=0x1D => match code {
+            0x04 => "a",
+            0x05 => "b",
+            0x06 => "c",
+            0x07 => "d",
+            0x08 => "e",
+            0x09 => "f",
+            0x0A => "g",
+            0x0B => "h",
+            0x0C => "i",
+            0x0D => "j",
+            0x0E => "k",
+            0x0F => "l",
+            0x10 => "m",
+            0x11 => "n",
+            0x12 => "o",
+            0x13 => "p",
+            0x14 => "q",
+            0x15 => "r",
+            0x16 => "s",
+            0x17 => "t",
+            0x18 => "u",
+            0x19 => "v",
+            0x1A => "w",
+            0x1B => "x",
+            0x1C => "y",
+            _ => "z",
+        },
+        0x1E => "1",
+        0x1F => "2",
+        0x20 => "3",
+        0x21 => "4",
+        0x22 => "5",
+        0x23 => "6",
+        0x24 => "7",
+        0x25 => "8",
+        0x26 => "9",
+        0x27 => "0",
+        0x28 | 0x58 => "Enter",
+        0x29 => "Escape",
+        0x2A => "Backspace",
+        0x2B => "Tab",
+        0x2C => " ",
+        0x2D => "-",
+        0x2E => "=",
+        0x2F => "[",
+        0x30 => "]",
+        0x31 => "\\",
+        0x33 => ";",
+        0x34 => "'",
+        0x35 => "`",
+        0x36 => ",",
+        0x37 => ".",
+        0x38 => "/",
+        0x3A => "F1",
+        0x3B => "F2",
+        0x3C => "F3",
+        0x3D => "F4",
+        0x3E => "F5",
+        0x3F => "F6",
+        0x40 => "F7",
+        0x41 => "F8",
+        0x42 => "F9",
+        0x43 => "F10",
+        0x44 => "F11",
+        0x45 => "F12",
+        0x4A => "Home",
+        0x4B => "PageUp",
+        0x4C => "Delete",
+        0x4D => "End",
+        0x4E => "PageDown",
+        0x4F => "ArrowRight",
+        0x50 => "ArrowLeft",
+        0x51 => "ArrowDown",
+        0x52 => "ArrowUp",
+        0xE0 | 0xE4 => "Control",
+        0xE1 | 0xE5 => "Shift",
+        0xE2 | 0xE6 => "Alt",
+        0xE3 | 0xE7 => "Meta",
+        _ => "",
+    }
+}
+
+/// US-layout printable character fallback for `DESK_EVT_KEY_PRESS`.
+fn hid_key_char(code: u32, mods: u32) -> Option<char> {
+    let shift = (mods & input::MOD_SHIFT) != 0;
+    let caps = (mods & input::MOD_CAPS) != 0;
+    let upper = shift ^ caps;
+    match code {
+        0x04..=0x1D => {
+            let base = if upper { b'A' } else { b'a' };
+            Some((base + (code - 0x04) as u8) as char)
+        }
+        0x1E => Some(if shift { '!' } else { '1' }),
+        0x1F => Some(if shift { '@' } else { '2' }),
+        0x20 => Some(if shift { '#' } else { '3' }),
+        0x21 => Some(if shift { '$' } else { '4' }),
+        0x22 => Some(if shift { '%' } else { '5' }),
+        0x23 => Some(if shift { '^' } else { '6' }),
+        0x24 => Some(if shift { '&' } else { '7' }),
+        0x25 => Some(if shift { '*' } else { '8' }),
+        0x26 => Some(if shift { '(' } else { '9' }),
+        0x27 => Some(if shift { ')' } else { '0' }),
+        0x2C => Some(' '),
+        0x2D => Some(if shift { '_' } else { '-' }),
+        0x2E => Some(if shift { '+' } else { '=' }),
+        0x2F => Some(if shift { '{' } else { '[' }),
+        0x30 => Some(if shift { '}' } else { ']' }),
+        0x31 => Some(if shift { '|' } else { '\\' }),
+        0x33 => Some(if shift { ':' } else { ';' }),
+        0x34 => Some(if shift { '"' } else { '\'' }),
+        0x35 => Some(if shift { '~' } else { '`' }),
+        0x36 => Some(if shift { '<' } else { ',' }),
+        0x37 => Some(if shift { '>' } else { '.' }),
+        0x38 => Some(if shift { '?' } else { '/' }),
+        _ => None,
+    }
+}
