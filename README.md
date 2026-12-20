@@ -2,7 +2,7 @@
 
 A native desktop environment for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
 
-It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app Native Shell runtime (**`/bin/nsh`**), and seven pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
+It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and seven pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
 
 No EwokOS kernel or upstream SDK source changes are required: `ewokos-desktop` builds cleanly against an existing EwokOS installation as a read-only SDK and overlays onto its rootfs image.
 
@@ -22,8 +22,8 @@ No EwokOS kernel or upstream SDK source changes are required: `ewokos-desktop` b
 
 ## Highlights
 
-- **Decoupled Desktop Shell:** `deskd` has zero knowledge of docks, menu bars, or wallpapers. The desktop environment (`apps/desktop`) is an ordinary NSH app using `desktop`, `panel`, and `popup` window roles.
-- **Single-Process Multi-App `/bin/nsh`:** All NSH applications share one resident AArch64 ELF binary, one `/dev/desk` connection, and one TrueType font engine. Multi-file `.tsx`/`.ts` apps compile natively on-device via pure-Rust `oxc` (cached under `/tmp/nsh-cache/`) and paint directly into `deskd` shared-memory surfaces via `libdui`.
+- **Decoupled Desktop Shell:** `deskd` has zero knowledge of docks, menu bars, or wallpapers. The desktop environment (`apps/desktop`) is an ordinary [NSH](https://nsh.dev/) app using `desktop`, `panel`, and `popup` window roles.
+- **Single-Process Multi-App `/bin/nsh`:** All [NSH](https://nsh.dev/) applications share one resident AArch64 ELF binary, one `/dev/desk` connection, and one TrueType font engine. Multi-file `.tsx`/`.ts` apps compile natively on-device via pure-Rust `oxc` (cached under `/tmp/nsh-cache/`) and paint directly into `deskd` shared-memory surfaces via `libdui`.
 - **Desk Protocol v1.0:** Freestanding C11 wire protocol supporting display shapes, damage-tracked surfaces, double-buffered zero-copy swapchains, Subsurface composition for 60–120 fps native video/audio/3D engines, and hardware `/dev/g2d` acceleration.
 - **Live System-Wide Theming:** Shipped with `macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, and `emerald-noir` themes plus custom accent colors. Switching themes in **System Settings** hot-reloads `deskd` window chrome (titlebars, borders, shadows) and broadcasts live updates to the MenuBar, Dock, and every open application window.
 - **Zero-Copy Legacy `/dev/x` Bridge:** `xdeskd` exposes `desk_surface_t.shm_id` directly as `ws_g_shm_id`, allowing unmodified EwokOS X applications to run natively on `deskd`.
@@ -131,7 +131,7 @@ rustup target add aarch64-unknown-linux-musl
 ```text
 workspace/
 ├── ewokos/           # Pre-built EwokOS AArch64 virt checkout (https://github.com/MisaZhu/ewokos)
-├── ewokos-nsh/       # NSH core Rust workspace (crates/nsh-{core,base,engine,bundler})
+├── ewokos-nsh/       # NSH core Rust workspace (https://nsh.dev/, crates/nsh-{core,base,engine,bundler})
 └── ewokos-desktop/   # This repository
 ```
 
@@ -140,7 +140,7 @@ You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to i
 | Dependency | Default Location | How to Override |
 |---|---|---|
 | **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | `../ewokos` | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
-| **ewokos-nsh** (NSH core Rust crates) | `../ewokos-nsh` | Update `[workspace.dependencies]` and `[patch.crates-io]` paths in `Cargo.toml` |
+| **ewokos-nsh** ([NSH](https://nsh.dev/) core Rust crates) | `../ewokos-nsh` | Update `[workspace.dependencies]` and `[patch.crates-io]` paths in `Cargo.toml` |
 
 Your EwokOS checkout (`$EWOKOS_DIR`) must already be built for **`aarch64/virt`** so these three read-only artifacts exist:
 
@@ -221,7 +221,7 @@ make verify
 This runs:
 1. Strict `-Werror` C host unit tests (`test_geometry`, `test_protocol`, `test_theme`, `test_theme_tokens`)
 2. Font manifest validation (`scripts/check-fonts.py`)
-3. Rust GUI pipeline tests (`cargo test -p nsh-platform-ewokos`, covering all 7 NSH apps)
+3. Rust GUI pipeline tests (`cargo test -p nsh-platform-ewokos`, covering all 7 [NSH](https://nsh.dev/) apps)
 4. AArch64 cross-compilation of `deskd`, `audiod`, `xdeskd`, `/bin/nsh` (including `svc` instruction audit ensuring zero Linux syscalls), `taskmgr`, `deskhold`, `desk-audio`, `desk-video`, and `desk-3d` into `build/ewokos/aarch64/`
 
 ### Step 3 — Build the Bootable Desktop Disk Image
@@ -283,6 +283,6 @@ make run
 - [`docs/architecture.md`](docs/architecture.md) — System layers, boot sequence, window role model, and performance design
 - [`docs/desk-protocol.md`](docs/desk-protocol.md) — Desk Protocol v1.0 specification
 - [`docs/theme-tokens.md`](docs/theme-tokens.md) — Theme token reference and live hot-reload contract
-- [`apps/README.md`](apps/README.md) — Built-in NSH applications, authoring guide, and `ewok.*` host services
+- [`apps/README.md`](apps/README.md) — Built-in [NSH](https://nsh.dev/) applications, authoring guide, and `ewok.*` host services
 - [`nsh/platform/README.md`](nsh/platform/README.md) — `nsh-platform-ewokos` Rust crate overview
 - [`nsh/runtime/README.md`](nsh/runtime/README.md) — On-device `/bin/nsh` multi-app runtime and ABI bridge
