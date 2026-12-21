@@ -3,9 +3,16 @@
   "id": "com.example.helloewokos",
   "window": {
     "title": "Hello EwokOS",
-    "width": 1180,
-    "height": 880,
-    "minWidth": 920,
-    "minHeight": 700
+    "width": 1200,
+    "height": 860,
+    "minWidth": 640,
+    "minHeight": 420
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.fs.read",
+      "ewok.window.setBackdrop"
+    ]
   }
 }

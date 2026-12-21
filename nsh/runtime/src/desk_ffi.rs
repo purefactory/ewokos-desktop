@@ -56,6 +56,8 @@ pub mod win_type {
     pub const DESKTOP: u32 = 5;
     /// Top-most notification surface.
     pub const NOTIFICATION: u32 = 6;
+    /// Desktop widget layer (above wallpaper, strictly below normal app windows).
+    pub const WIDGET: u32 = 7;
 }
 
 /// Desk window state codes (`libs/protocol/include/desk/window.h`).
@@ -92,6 +94,10 @@ pub mod win_flag {
     pub const SKIP_TASKBAR: u32 = 1 << 10;
     /// Request focus when mapped.
     pub const TAKE_FOCUS: u32 = 1 << 11;
+    /// Suppress compositor-managed floating mini-bar on desktop widgets.
+    pub const NO_WIDGET_BAR: u32 = 1 << 13;
+    /// Allow compositor interactive drag directly on widget body pixels.
+    pub const BODY_DRAG: u32 = 1 << 14;
 }
 
 /// Desk surface flags (`libs/protocol/include/desk/surface.h`).
@@ -100,6 +106,10 @@ pub mod surf_flag {
     pub const OPAQUE: u32 = 1 << 0;
     /// Compositor blends by per-pixel alpha.
     pub const ALPHA: u32 = 1 << 1;
+    /// Zero-copy 2-slot shared-memory ping-pong swapchain (eliminates `surface_snapshot`).
+    pub const DOUBLE_BUFFER: u32 = 1 << 2;
+    /// Static single-buffered surface (e.g. wallpaper); `deskd` reads `px` directly without snapshot SHM.
+    pub const NO_SNAPSHOT: u32 = 1 << 4;
 }
 
 /// Desk input constants (`libs/protocol/include/desk/input.h`).
@@ -172,7 +182,9 @@ pub struct EwokSurfaceInfo {
     pub height: u32,
     /// Row stride in **bytes** (`width * 4`).
     pub stride: u32,
-    /// Mapped ARGB8888 pixel buffer pointer.
+    /// Non-zero when backed by a 2-slot zero-copy double-buffered swapchain.
+    pub double_buffered: u32,
+    /// Mapped ARGB8888 pixel buffer pointer (flips automatically on commit when double-buffered).
     pub pixels: *mut u32,
 }
 
@@ -327,6 +339,8 @@ pub struct EwokGpuInfo {
     pub active_subsurfaces: u32,
     /// Negotiated server Desk Protocol version `(major << 16) | minor`.
     pub server_version: u32,
+    /// Active Desk Protocol v1.2 extended 64-bit capability word (`DESK_CAP2_*`).
+    pub caps_hi: u32,
 }
 
 unsafe extern "C" {
@@ -340,6 +354,12 @@ unsafe extern "C" {
         conn: *mut c_void,
         index: u32,
         out: *mut EwokDisplayInfo,
+    ) -> i32;
+    fn ewok_desk_set_display_mode(
+        conn: *mut c_void,
+        index: u32,
+        width: u32,
+        height: u32,
     ) -> i32;
     fn ewok_desk_query_gpu(conn: *mut c_void, out: *mut EwokGpuInfo) -> i32;
 
@@ -360,6 +380,7 @@ unsafe extern "C" {
         surf: *mut c_void,
         rects_xywh: *const i32,
         rect_count: u32,
+        out_pixels: *mut *mut u32,
     ) -> i32;
     fn ewok_desk_surface_destroy(conn: *mut c_void, surf: *mut c_void) -> i32;
 
@@ -396,6 +417,57 @@ unsafe extern "C" {
     fn ewok_desk_win_set_cursor(conn: *mut c_void, win_id: i32, cursor_id: u32) -> i32;
     fn ewok_desk_win_interactive_move(conn: *mut c_void, win_id: i32) -> i32;
     fn ewok_desk_win_interactive_resize(conn: *mut c_void, win_id: i32, edges: u32) -> i32;
+    fn ewok_desk_win_ack_configure(conn: *mut c_void, win_id: i32, epoch: u32) -> i32;
+    fn ewok_desk_win_set_size_hints(
+        conn: *mut c_void,
+        win_id: i32,
+        min_w: i32,
+        min_h: i32,
+        max_w: i32,
+        max_h: i32,
+        step_w: i32,
+        step_h: i32,
+    ) -> i32;
+    fn ewok_desk_win_set_backdrop(
+        conn: *mut c_void,
+        win_id: i32,
+        style: u32,
+        radius: u32,
+        tint_argb: u32,
+        corner_radius: u32,
+    ) -> i32;
+    fn ewok_desk_win_set_transform(
+        conn: *mut c_void,
+        win_id: i32,
+        flags: u32,
+        tx: i32,
+        ty: i32,
+        scale_x: i32,
+        scale_y: i32,
+        opacity: u32,
+        duration_ms: u32,
+    ) -> i32;
+    fn ewok_desk_win_set_regions(
+        conn: *mut c_void,
+        win_id: i32,
+        flags: u32,
+        opaque_xywh: *const i32,
+        opaque_count: u32,
+        input_xywh: *const i32,
+        input_count: u32,
+    ) -> i32;
+    fn ewok_desk_set_display_power(conn: *mut c_void, display_index: u32, state: u32) -> i32;
+    fn ewok_desk_capture_blit(
+        conn: *mut c_void,
+        surf: *mut c_void,
+        target_win_id: i32,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        radius: i32,
+        include_cursor: u8,
+    ) -> i32;
     fn ewok_desk_pointer_grab(conn: *mut c_void, win_id: i32, enable: u8) -> i32;
     fn ewok_desk_win_subscribe(conn: *mut c_void, enable: u8, filter: u32) -> i32;
     fn ewok_desk_win_list(
@@ -420,13 +492,19 @@ unsafe extern "C" {
     fn ewok_desk_peek_event(conn: *mut c_void, out: *mut EwokDeskEvent) -> i32;
 
     fn ewok_vfs_list(path: *const c_char, out: *mut EwokVfsEntry, cap: u32) -> i32;
-    fn ewok_load_bg_scaled(
+    fn ewok_blit_bg_scaled_rect(
         path: *const c_char,
+        dst: *mut u32,
         dw: i32,
         dh: i32,
+        dst_stride_bytes: u32,
         fit_mode: i32,
-    ) -> *mut u32;
-    fn ewok_free_pixels(px: *mut u32);
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+    ) -> i32;
+    fn ewok_desk_capture_release();
     fn ewok_spawn_detached(argv: *const *const c_char, argc: i32) -> i32;
 
     fn ewok_dui_clear(
@@ -434,6 +512,17 @@ unsafe extern "C" {
         w: i32,
         h: i32,
         stride_bytes: u32,
+        argb: u32,
+    );
+    fn ewok_dui_clear_rect(
+        pixels: *mut u32,
+        w: i32,
+        h: i32,
+        stride_bytes: u32,
+        x: i32,
+        y: i32,
+        rw: i32,
+        rh: i32,
         argb: u32,
     );
     fn ewok_dui_set_clip(x: i32, y: i32, w: i32, h: i32);
@@ -588,23 +677,42 @@ pub fn vfs_list(path: &str) -> Result<Vec<(String, &'static str, i64, u32)>, &'s
     Ok(out)
 }
 
-/// Decodes and bilinear-scales a PNG/JPG background image on EwokOS (`fit_mode`: 0=cover, 1=contain, 2=fill).
-pub fn load_bg_scaled(path: &str, w: u32, h: u32, fit_mode: i32) -> Option<Vec<u32>> {
-    if w == 0 || h == 0 {
-        return None;
+/// Decodes and bilinearly scales a PNG/JPG background image directly into
+/// `surf.pixels` inside `clip = [x, y, w, h]`, eliminating full-screen heap copies.
+/// (`fit_mode`: 0=cover, 1=contain, 2=fill).
+pub fn blit_bg_scaled_rect(
+    surf: &EwokSurfaceInfo,
+    path: &str,
+    fit_mode: i32,
+    clip: [i32; 4],
+) -> bool {
+    if path.is_empty() || surf.pixels.is_null() || surf.width == 0 || surf.height == 0 {
+        return false;
     }
-    let cpath = CString::new(path).ok()?;
-    let ptr = unsafe { ewok_load_bg_scaled(cpath.as_ptr(), w as i32, h as i32, fit_mode) };
-    if ptr.is_null() {
-        return None;
-    }
-    let len = (w as usize) * (h as usize);
-    let mut out = vec![0u32; len];
-    unsafe {
-        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), len);
-        ewok_free_pixels(ptr);
-    }
-    Some(out)
+    let Ok(cpath) = CString::new(path) else {
+        return false;
+    };
+    let ok = unsafe {
+        ewok_blit_bg_scaled_rect(
+            cpath.as_ptr(),
+            surf.pixels,
+            surf.width as i32,
+            surf.height as i32,
+            surf.stride,
+            fit_mode,
+            clip[0],
+            clip[1],
+            clip[2],
+            clip[3],
+        )
+    };
+    ok != 0
+}
+
+/// Detaches any cached client-side `CAPTURE_FRAME` SHM mapping so the kernel
+/// can immediately reclaim physical memory once `deskd` frees it.
+pub fn release_capture_shm() {
+    unsafe { ewok_desk_capture_release() };
 }
 
 /// Spawns a detached native EwokOS binary (`fork` + `proc_detach` + `execv`).
@@ -649,6 +757,11 @@ impl DeskConn {
         if rc == 0 { Some(info) } else { None }
     }
 
+    /// Switches display `index` resolution at runtime via `DESK_REQ_SET_DISPLAY_MODE`.
+    pub fn set_display_mode(&self, index: u32, width: u32, height: u32) -> i32 {
+        unsafe { ewok_desk_set_display_mode(self.raw, index, width, height) }
+    }
+
     /// Queries Desk Protocol v1.1 GPU / G2D / Subsurface capabilities.
     pub fn query_gpu(&self) -> Option<EwokGpuInfo> {
         let mut info = EwokGpuInfo::default();
@@ -664,20 +777,35 @@ impl DeskConn {
             width: 0,
             height: 0,
             stride: 0,
+            double_buffered: 0,
             pixels: std::ptr::null_mut(),
         };
         let rc = unsafe { ewok_desk_surface_create(self.raw, w.max(1), h.max(1), flags, &mut info) };
         if rc == 0 { Some(info) } else { None }
     }
 
-    /// Commits a surface with full-surface or partial damage.
-    pub fn commit_surface(&self, surf: &EwokSurfaceInfo, rects: &[[i32; 4]]) -> i32 {
+    /// Commits a surface with full-surface or partial damage, updating `surf.pixels`
+    /// to the newly active back buffer when double-buffered.
+    pub fn commit_surface(&self, surf: &mut EwokSurfaceInfo, rects: &[[i32; 4]]) -> i32 {
         let ptr = if rects.is_empty() {
             std::ptr::null()
         } else {
             rects.as_ptr().cast::<i32>()
         };
-        unsafe { ewok_desk_surface_commit(self.raw, surf.handle, ptr, rects.len() as u32) }
+        let mut next_pixels = surf.pixels;
+        let rc = unsafe {
+            ewok_desk_surface_commit(
+                self.raw,
+                surf.handle,
+                ptr,
+                rects.len() as u32,
+                &mut next_pixels,
+            )
+        };
+        if rc == 0 && !next_pixels.is_null() {
+            surf.pixels = next_pixels;
+        }
+        rc
     }
 
     /// Destroys a previously created surface.
@@ -792,6 +920,136 @@ impl DeskConn {
         unsafe { ewok_desk_win_interactive_resize(self.raw, win_id, edges) }
     }
 
+    /// Acknowledges a `DESK_EVT_WIN_CONFIGURE` epoch (v1.2 atomic configure).
+    pub fn ack_configure(&self, win_id: i32, epoch: u32) -> i32 {
+        unsafe { ewok_desk_win_ack_configure(self.raw, win_id, epoch) }
+    }
+
+    /// Declares min/max/step resize constraints for a window (v1.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_size_hints(
+        &self,
+        win_id: i32,
+        min_w: i32,
+        min_h: i32,
+        max_w: i32,
+        max_h: i32,
+        step_w: i32,
+        step_h: i32,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_win_set_size_hints(
+                self.raw, win_id, min_w, min_h, max_w, max_h, step_w, step_h,
+            )
+        }
+    }
+
+    /// Configures compositor-side backdrop blur / acrylic material behind a window (v1.2).
+    pub fn set_backdrop(
+        &self,
+        win_id: i32,
+        style: u32,
+        radius: u32,
+        tint_argb: u32,
+        corner_radius: u32,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_win_set_backdrop(self.raw, win_id, style, radius, tint_argb, corner_radius)
+        }
+    }
+
+    /// Schedules a compositor visual transform (translate/scale/opacity + easing, v1.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_transform(
+        &self,
+        win_id: i32,
+        flags: u32,
+        tx: i32,
+        ty: i32,
+        scale_x: i32,
+        scale_y: i32,
+        opacity: u32,
+        duration_ms: u32,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_win_set_transform(
+                self.raw,
+                win_id,
+                flags,
+                tx,
+                ty,
+                scale_x,
+                scale_y,
+                opacity,
+                duration_ms,
+            )
+        }
+    }
+
+    /// Updates window-local opaque culling rects and/or click-through input rects (v1.2).
+    pub fn set_regions(
+        &self,
+        win_id: i32,
+        flags: u32,
+        opaque: &[[i32; 4]],
+        input: &[[i32; 4]],
+    ) -> i32 {
+        let op_ptr = if opaque.is_empty() {
+            std::ptr::null()
+        } else {
+            opaque.as_ptr().cast::<i32>()
+        };
+        let in_ptr = if input.is_empty() {
+            std::ptr::null()
+        } else {
+            input.as_ptr().cast::<i32>()
+        };
+        unsafe {
+            ewok_desk_win_set_regions(
+                self.raw,
+                win_id,
+                flags,
+                op_ptr,
+                opaque.len() as u32,
+                in_ptr,
+                input.len() as u32,
+            )
+        }
+    }
+
+    /// Switches display power state (`0=ON`, `1=DIM`, `2=OFF`, v1.2).
+    pub fn set_display_power(&self, display_index: u32, state: u32) -> i32 {
+        unsafe { ewok_desk_set_display_power(self.raw, display_index, state) }
+    }
+
+    /// Captures the full display (`target_win_id <= 0`) or a single window directly into `surf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_blit(
+        &self,
+        surf: &EwokSurfaceInfo,
+        target_win_id: i32,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        radius: i32,
+        include_cursor: bool,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_capture_blit(
+                self.raw,
+                surf.handle,
+                target_win_id,
+                dx,
+                dy,
+                dw,
+                dh,
+                radius,
+                u8::from(include_cursor),
+            )
+        }
+    }
+
     /// Acquires or releases pointer grab for a popup window.
     pub fn pointer_grab(&self, win_id: i32, enable: bool) -> i32 {
         unsafe { ewok_desk_pointer_grab(self.raw, win_id, u8::from(enable)) }
@@ -858,6 +1116,23 @@ pub mod dui {
     pub fn clear(surf: &EwokSurfaceInfo, argb: u32) {
         unsafe {
             ewok_dui_clear(surf.pixels, surf.width as i32, surf.height as i32, surf.stride, argb);
+        }
+    }
+
+    /// Overwrites `[x, y, w, h]` directly with `argb` (no alpha blending).
+    pub fn clear_rect(surf: &EwokSurfaceInfo, x: i32, y: i32, w: i32, h: i32, argb: u32) {
+        unsafe {
+            ewok_dui_clear_rect(
+                surf.pixels,
+                surf.width as i32,
+                surf.height as i32,
+                surf.stride,
+                x,
+                y,
+                w,
+                h,
+                argb,
+            );
         }
     }
 
@@ -1083,6 +1358,7 @@ pub mod dui {
 /// Lock-free 4 KB shared-memory control & status channel between `/bin/nsh`
 /// and a native Subsurface engine (`desk-audio`, `desk-video`, `desk-3d`).
 pub struct SubCtlShm {
+    /// EwokOS shared-memory segment identifier passed to the child engine.
     pub shm_id: i32,
     ptr: *mut c_void,
 }
@@ -1091,6 +1367,7 @@ unsafe impl Send for SubCtlShm {}
 unsafe impl Sync for SubCtlShm {}
 
 impl SubCtlShm {
+    /// Allocates and maps a fresh 4 KB shared-memory control channel.
     pub fn create() -> Option<Self> {
         let mut id: i32 = -1;
         let ptr = unsafe { ewok_sub_ctl_create(&mut id) };
@@ -1100,6 +1377,7 @@ impl SubCtlShm {
         Some(Self { shm_id: id, ptr })
     }
 
+    /// Writes a single NUL-terminated control command into the shared ring.
     pub fn send_cmd(&self, cmd: &str) -> Result<(), String> {
         let c = CString::new(cmd).map_err(|_| "cmd contains NUL".to_string())?;
         let rc = unsafe { ewok_sub_ctl_send_cmd(self.ptr, c.as_ptr()) };
@@ -1110,6 +1388,7 @@ impl SubCtlShm {
         }
     }
 
+    /// Reads the latest JSON status snapshot published by the child engine.
     pub fn read_status(&self) -> Option<String> {
         let mut buf = [0u8; 3072];
         let n = unsafe { ewok_sub_ctl_read_status(self.ptr, buf.as_mut_ptr(), buf.len() as u32) };

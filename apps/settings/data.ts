@@ -1,4 +1,37 @@
+import {
+  ACCENT_LIST,
+  DEFAULT_THEME_PREFS,
+  GLASS_TINTS,
+  type GlassStyle,
+  type GlassTintId,
+  glassTintById,
+  resolveTokens,
+  THEME_LIST,
+} from "./shared/theme";
+import {
+  PHOTO_WALLPAPERS,
+  STUDIO_WALLPAPERS,
+  WALLPAPERS,
+  wallpaperById,
+  type WallpaperPreset,
+} from "./shared/wallpapers";
+
+export {
+  GLASS_TINTS,
+  glassTintById,
+  PHOTO_WALLPAPERS,
+  STUDIO_WALLPAPERS,
+  WALLPAPERS,
+  wallpaperById,
+  type GlassStyle,
+  type GlassTintId,
+  type WallpaperPreset,
+};
+export const THEMES = THEME_LIST;
+export const ACCENTS = ACCENT_LIST;
+
 export type SectionId = "appearance" | "wallpaper" | "dock" | "display" | "general";
+export type DockMode = "show" | "auto-hide" | "hidden";
 
 export interface SystemPrefs {
   theme: string;
@@ -10,15 +43,45 @@ export interface SystemPrefs {
   desktopSubtitle: string;
   menuBarStyle: "auto" | "dark" | "light";
   dockStyle: "auto" | "dark" | "light";
+  dockMode: DockMode;
+  glassStyle: GlassStyle;
+  glassRadius: number;
+  glassTint: GlassTintId;
 }
 
 export interface DisplayInfo {
   width?: number;
   height?: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
+  scale?: number;
   shape?: string;
   radius?: number;
   safe?: { x: number; y: number; width: number; height: number };
 }
+
+export interface ResolutionPreset {
+  id: string;
+  width: number;
+  height: number;
+  label: string;
+  detail: string;
+  aspect: string;
+}
+
+export const RESOLUTION_PRESETS: readonly ResolutionPreset[] = [
+  { id: "2752x2064", width: 2752, height: 2064, label: 'iPad Pro 13" Full Panel', detail: "1376 × 1032 pt @2x · native panel · default", aspect: "4:3" },
+  { id: "2752x2000", width: 2752, height: 2000, label: 'iPad Pro 13" Windowed', detail: "1376 × 1000 pt @2x · fits with titlebar", aspect: "1.376:1" },
+  { id: "2736x1260", width: 2736, height: 1260, label: "iPhone Landscape", detail: "1368 × 630 pt @2x · iPhone Air fullscreen", aspect: "19.5:9" },
+  { id: "1260x2736", width: 1260, height: 2736, label: "iPhone Portrait", detail: "630 × 1368 pt @2x · iPhone Air fullscreen", aspect: "9:19.5" },
+  { id: "2560x1440", width: 2560, height: 1440, label: "QHD Widescreen", detail: "1280 × 720 pt @2x · 2K display", aspect: "16:9" },
+  { id: "1920x1200", width: 1920, height: 1200, label: "WUXGA Desktop", detail: "1280 × 800 pt @1.5x · balanced workspace", aspect: "16:10" },
+  { id: "1920x1080", width: 1920, height: 1080, label: "Full HD 1080p", detail: "1280 × 720 pt @1.5x · standard 16:9", aspect: "16:9" },
+  { id: "1600x1000", width: 1600, height: 1000, label: "MacBook Compact", detail: "1067 × 667 pt @1.5x · crisp windowed", aspect: "16:10" },
+  { id: "1440x900", width: 1440, height: 900, label: "Compact WXGA+", detail: "1440 × 900 pt @1x · fast software blit", aspect: "16:10" },
+  { id: "1280x800", width: 1280, height: 800, label: "HD Lightweight", detail: "1280 × 800 pt @1x · lowest memory", aspect: "16:10" },
+  { id: "1024x768", width: 1024, height: 768, label: "Classic XGA", detail: "1024 × 768 pt @1x · compact 4:3", aspect: "4:3" },
+] as const;
 
 export interface GpuInfo {
   ok?: boolean;
@@ -41,13 +104,16 @@ export interface FontsConfig {
 
 export interface Palette {
   isLight: boolean;
+  isGlass: boolean;
   bg: string;
+  titlebar: string;
   sidebar: string;
   card: string;
   surface: string;
   control: string;
   controlHover: string;
   hairline: string;
+  outerBorder: string;
   text: string;
   secondary: string;
   muted: string;
@@ -57,8 +123,7 @@ export interface Palette {
 }
 
 export const DEFAULT_PREFS: SystemPrefs = {
-  theme: "macos-dark",
-  accent: "#0a84ff",
+  ...DEFAULT_THEME_PREFS,
   wallpaperPreset: "starwars",
   wallpaperFit: "cover",
   showDesktopTitle: true,
@@ -66,31 +131,8 @@ export const DEFAULT_PREFS: SystemPrefs = {
   desktopSubtitle: "A long time ago in a galaxy far, far away…",
   menuBarStyle: "auto",
   dockStyle: "auto",
+  dockMode: "show",
 };
-
-export const THEMES = [
-  { id: "macos-dark", label: "Dark", sub: "Graphite", chrome: "#24272e", body: "#16171b", accent: "#0a84ff" },
-  { id: "apple-light", label: "Light", sub: "Silver", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff" },
-  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", chrome: "#182740", body: "#0e1729", accent: "#38bdf8" },
-  { id: "emerald-noir", label: "Emerald", sub: "Forest", chrome: "#162a25", body: "#0d1a17", accent: "#34d399" },
-] as const;
-
-export const ACCENTS = [
-  { id: "#0a84ff", label: "Blue" },
-  { id: "#af52de", label: "Purple" },
-  { id: "#fa2d55", label: "Pink" },
-  { id: "#ff9f0a", label: "Orange" },
-  { id: "#30d158", label: "Green" },
-  { id: "#5ac8fa", label: "Teal" },
-] as const;
-
-export const WALLPAPERS = [
-  { id: "starwars", label: "Tatooine Sunset", sub: "Built-in Photo", top: "#1b2436", mid: "#6e463b", bot: "#c77d48" },
-  { id: "deep-space", label: "Deep Space", sub: "Obsidian Studio", top: "#090d16", mid: "#13203a", bot: "#1c3158" },
-  { id: "aurora-night", label: "Aurora Night", sub: "Nordic Teal", top: "#071819", mid: "#0f3336", bot: "#1a5659" },
-  { id: "silver-mist", label: "Silver Mist", sub: "Light Studio", top: "#dce5f4", mid: "#e6ecf6", bot: "#f1f4f9" },
-  { id: "ocean-dusk", label: "Ocean Dusk", sub: "Indigo Violet", top: "#10162b", mid: "#241d46", bot: "#3a2968" },
-] as const;
 
 export const TITLE_PRESETS = [
   { id: "ewokos", label: "Classic", title: "EwokOS", subtitle: "A long time ago in a galaxy far, far away…" },
@@ -146,75 +188,29 @@ export const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: "general", label: "General" },
 ];
 
-export function paletteFor(themeId: string, accent: string): Palette {
-  if (themeId === "apple-light") {
-    return {
-      isLight: true,
-      bg: "#f2f3f7",
-      sidebar: "#e7e9ef",
-      card: "#ffffff",
-      surface: "#e5e7ee",
-      control: "#dfe2ea",
-      controlHover: "#d4d8e2",
-      hairline: "#d6d8e0",
-      text: "#1d1d1f",
-      secondary: "#5b5d66",
-      muted: "#848791",
-      accent,
-      rowHover: "#0000000a",
-      navActive: "#00000014",
-    };
-  }
-  if (themeId === "midnight-ocean") {
-    return {
-      isLight: false,
-      bg: "#0d1526",
-      sidebar: "#111c33",
-      card: "#162440",
-      surface: "#1d2f52",
-      control: "#243963",
-      controlHover: "#2e487a",
-      hairline: "#233659",
-      text: "#f0f7ff",
-      secondary: "#94acc9",
-      muted: "#657d9e",
-      accent,
-      rowHover: "#ffffff0d",
-      navActive: "#38bdf826",
-    };
-  }
-  if (themeId === "emerald-noir") {
-    return {
-      isLight: false,
-      bg: "#0c1714",
-      sidebar: "#10201c",
-      card: "#152924",
-      surface: "#1c362f",
-      control: "#224239",
-      controlHover: "#2b5247",
-      hairline: "#203b34",
-      text: "#ecfdf5",
-      secondary: "#90b5a8",
-      muted: "#608578",
-      accent,
-      rowHover: "#ffffff0d",
-      navActive: "#34d39926",
-    };
-  }
-  return {
-    isLight: false,
-    bg: "#161619",
-    sidebar: "#1d1d21",
-    card: "#232328",
-    surface: "#2c2c32",
-    control: "#34343c",
-    controlHover: "#42424c",
-    hairline: "#2f2f36",
-    text: "#f5f5f7",
-    secondary: "#9a9aa3",
-    muted: "#686872",
+export function paletteFor(themeId: string, accent: string, glassTint?: string): Palette {
+  const t = resolveTokens({
+    theme: themeId,
     accent,
-    rowHover: "#ffffff0d",
-    navActive: "#ffffff18",
+    glassTint: glassTint as GlassTintId | undefined,
+  });
+  return {
+    isLight: t["--is-light"],
+    isGlass: t["--is-glass"],
+    bg: t["--bg-window"],
+    titlebar: t["--bg-titlebar"],
+    sidebar: t["--bg-sidebar"],
+    card: t["--bg-card"],
+    surface: t["--bg-surface"],
+    control: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    hairline: t["--border-hairline"],
+    outerBorder: t["--border-inner"],
+    text: t["--text-primary"],
+    secondary: t["--text-secondary"],
+    muted: t["--text-muted"],
+    accent: t["--color-accent"],
+    rowHover: t["--bg-hover"],
+    navActive: t["--bg-active"],
   };
 }

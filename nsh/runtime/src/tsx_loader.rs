@@ -273,6 +273,26 @@ fn compile_tsx_project(root: &Path, entry: &Path) -> Result<Bundle, String> {
         chunks.push(Chunk::source(stem, code));
     }
 
+    // Automatically inject shared CSS-token modules from `/apps/shared/*.{ts,tsx}`
+    // so every app can `import { ... } from "./shared/theme"` cleanly.
+    let shared_dir = module_root
+        .parent()
+        .map(|p| p.join("shared"))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let p = PathBuf::from("/apps/shared");
+            p.is_dir().then_some(p)
+        });
+    if let Some(sdir) = shared_dir {
+        let mut shared_files = Vec::new();
+        collect_source_files(&sdir, &sdir, &mut shared_files);
+        for (abs, rel) in shared_files {
+            let code = compile_file_cached(&abs, &format!("shared/{rel}"), &ui_sets)?;
+            let stem = strip_script_ext(&rel);
+            chunks.push(Chunk::source(format!("shared/{stem}"), code));
+        }
+    }
+
     let mut bundle = Bundle::source(entry_code);
     if !chunks.is_empty() {
         bundle.chunks = Arc::new(chunks);

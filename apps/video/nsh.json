@@ -3,16 +3,18 @@
   "name": "Video Player",
   "window": {
     "title": "Video — EwokOS Video",
-    "width": 1060,
-    "height": 700,
-    "minWidth": 960,
-    "minHeight": 640
+    "width": 1180,
+    "height": 780,
+    "minWidth": 640,
+    "minHeight": 420
   },
   "capabilities": {
     "windows": true,
     "host": [
       "ewok.fs.list",
+      "ewok.fs.read",
       "ewok.gpu.info",
+      "ewok.window.setBackdrop",
       "ewok.subsurface.attach",
       "ewok.subsurface.cmd",
       "ewok.subsurface.status",

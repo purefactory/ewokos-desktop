@@ -1,0 +1,35 @@
+{
+  "id": "com.ewokos.prism",
+  "name": "Prism",
+  "window": {
+    "title": "Prism — Desk v1.2 Spatial Studio",
+    "width": 1220,
+    "height": 840,
+    "minWidth": 660,
+    "minHeight": 440
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.fs.read",
+      "ewok.gpu.info",
+      "ewok.wm.list",
+      "ewok.wm.activate",
+      "ewok.wm.minimize",
+      "ewok.wm.close",
+      "ewok.window.selfId",
+      "ewok.window.setBackdrop",
+      "ewok.window.setTransform",
+      "ewok.window.setRegions",
+      "ewok.window.setSizeHints",
+      "ewok.window.setCursor",
+      "ewok.window.startMove",
+      "ewok.window.startResize",
+      "ewok.window.setCapturePreview",
+      "ewok.subsurface.attach",
+      "ewok.subsurface.cmd",
+      "ewok.subsurface.status",
+      "ewok.subsurface.detach"
+    ]
+  }
+}

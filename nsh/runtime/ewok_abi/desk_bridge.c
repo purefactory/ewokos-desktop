@@ -18,6 +18,7 @@
 
 #include <desk/client.h>
 #include <desk/desk.h>
+#include <dui/desk_simd.h>
 #include <dui/dui_draw.h>
 #include <dui/font.h>
 #include <gfx.h>
@@ -49,7 +50,9 @@ void ewok_sleep_ms(uint32_t ms) {
 /* ---- Desk Connection & Display ------------------------------------------- */
 
 void* ewok_desk_connect(const char* dev_path) {
-    return (void*)desk_connect(dev_path != NULL ? dev_path : "/dev/desk");
+    uint32_t flags = DESK_CONN_FLAG_SHELL | DESK_CONN_FLAG_CAPTURE |
+                     DESK_CONN_FLAG_INPUT_INJECT;
+    return (void*)desk_connect_ex(dev_path != NULL ? dev_path : "/dev/desk", flags);
 }
 
 void ewok_desk_disconnect(void* conn) {
@@ -94,6 +97,11 @@ int32_t ewok_desk_get_display(void* conn, uint32_t index, ewok_display_info_t* o
     return DESK_OK;
 }
 
+int32_t ewok_desk_set_display_mode(void* conn, uint32_t index, uint32_t width, uint32_t height) {
+    if (conn == NULL) return -1;
+    return desk_set_display_mode((desk_conn_t*)conn, index, width, height);
+}
+
 typedef struct {
     uint32_t g2d_available;
     uint32_t gpu_version;
@@ -103,6 +111,7 @@ typedef struct {
     uint32_t max_subsurfaces;
     uint32_t active_subsurfaces;
     uint32_t server_version;
+    uint32_t caps_hi;
 } ewok_gpu_info_t;
 
 int32_t ewok_desk_query_gpu(void* conn, ewok_gpu_info_t* out) {
@@ -112,6 +121,7 @@ int32_t ewok_desk_query_gpu(void* conn, ewok_gpu_info_t* out) {
     if (hello != NULL) {
         out->server_version = hello->server_version;
         out->caps_mask = hello->server_caps;
+        out->caps_hi = hello->server_caps_hi;
     }
     desk_rep_query_gpu_t rep;
     memset(&rep, 0, sizeof(rep));
@@ -139,6 +149,7 @@ typedef struct {
     uint32_t  width;
     uint32_t  height;
     uint32_t  stride;
+    uint32_t  double_buffered;
     uint32_t* pixels;
 } ewok_surface_info_t;
 
@@ -152,17 +163,19 @@ int32_t ewok_desk_surface_create(void* conn, uint32_t w, uint32_t h, uint32_t fl
         free(hnd);
         return rc;
     }
-    out->handle = hnd;
-    out->id     = hnd->raw.id;
-    out->width  = hnd->raw.width;
-    out->height = hnd->raw.height;
-    out->stride = hnd->raw.stride;
-    out->pixels = (uint32_t*)hnd->raw.pixels;
+    out->handle          = hnd;
+    out->id              = hnd->raw.id;
+    out->width           = hnd->raw.width;
+    out->height          = hnd->raw.height;
+    out->stride          = hnd->raw.stride;
+    out->double_buffered = (hnd->raw.bufs[1] != NULL) ? 1u : 0u;
+    out->pixels          = (uint32_t*)hnd->raw.pixels;
     return DESK_OK;
 }
 
 int32_t ewok_desk_surface_commit(void* conn, void* surf_handle,
-                                 const int32_t* rects_xywh, uint32_t rect_count) {
+                                 const int32_t* rects_xywh, uint32_t rect_count,
+                                 uint32_t** out_pixels) {
     if (conn == NULL || surf_handle == NULL) return -1;
     ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
     desk_rect_t stack_rects[32];
@@ -177,7 +190,11 @@ int32_t ewok_desk_surface_commit(void* conn, void* surf_handle,
         }
         rects = stack_rects;
     }
-    return desk_surface_commit((desk_conn_t*)conn, &hnd->raw, rects, rect_count);
+    int32_t rc = desk_surface_commit((desk_conn_t*)conn, &hnd->raw, rects, rect_count);
+    if (rc == DESK_OK && out_pixels != NULL) {
+        *out_pixels = (uint32_t*)hnd->raw.pixels;
+    }
+    return rc;
 }
 
 int32_t ewok_desk_surface_destroy(void* conn, void* surf_handle) {
@@ -291,6 +308,148 @@ int32_t ewok_desk_win_interactive_move(void* conn, int32_t win_id) {
 
 int32_t ewok_desk_win_interactive_resize(void* conn, int32_t win_id, uint32_t edges) {
     return desk_win_interactive_resize((desk_conn_t*)conn, win_id, edges);
+}
+
+int32_t ewok_desk_win_ack_configure(void* conn, int32_t win_id, uint32_t epoch) {
+    return desk_win_ack_configure((desk_conn_t*)conn, win_id, epoch);
+}
+
+int32_t ewok_desk_win_set_size_hints(void* conn, int32_t win_id,
+                                     int32_t min_w, int32_t min_h,
+                                     int32_t max_w, int32_t max_h,
+                                     int32_t step_w, int32_t step_h) {
+    return desk_win_set_size_hints((desk_conn_t*)conn, win_id,
+                                   min_w, min_h, max_w, max_h, step_w, step_h);
+}
+
+int32_t ewok_desk_win_set_backdrop(void* conn, int32_t win_id,
+                                   uint32_t style, uint32_t radius,
+                                   uint32_t tint_argb, uint32_t corner_radius) {
+    return desk_win_set_backdrop((desk_conn_t*)conn, win_id,
+                                 style, radius, tint_argb, corner_radius);
+}
+
+int32_t ewok_desk_win_set_transform(void* conn, int32_t win_id, uint32_t flags,
+                                    int32_t tx, int32_t ty,
+                                    int32_t scale_x, int32_t scale_y,
+                                    uint32_t opacity, uint32_t duration_ms) {
+    return desk_win_set_transform((desk_conn_t*)conn, win_id, flags,
+                                  tx, ty, scale_x, scale_y, opacity, duration_ms);
+}
+
+int32_t ewok_desk_win_set_regions(void* conn, int32_t win_id, uint32_t flags,
+                                  const int32_t* opaque_xywh, uint32_t opaque_count,
+                                  const int32_t* input_xywh, uint32_t input_count) {
+    desk_rect_t opq[DESK_REGION_MAX];
+    desk_rect_t inp[DESK_REGION_MAX];
+    if (opaque_count > DESK_REGION_MAX) opaque_count = DESK_REGION_MAX;
+    if (input_count > DESK_REGION_MAX) input_count = DESK_REGION_MAX;
+    for (uint32_t i = 0; i < opaque_count && opaque_xywh != NULL; i++) {
+        opq[i].x = opaque_xywh[i * 4 + 0];
+        opq[i].y = opaque_xywh[i * 4 + 1];
+        opq[i].w = opaque_xywh[i * 4 + 2];
+        opq[i].h = opaque_xywh[i * 4 + 3];
+    }
+    for (uint32_t i = 0; i < input_count && input_xywh != NULL; i++) {
+        inp[i].x = input_xywh[i * 4 + 0];
+        inp[i].y = input_xywh[i * 4 + 1];
+        inp[i].w = input_xywh[i * 4 + 2];
+        inp[i].h = input_xywh[i * 4 + 3];
+    }
+    return desk_win_set_regions((desk_conn_t*)conn, win_id, flags,
+                                opaque_xywh ? opq : NULL, opaque_count,
+                                input_xywh ? inp : NULL, input_count);
+}
+
+int32_t ewok_desk_set_display_power(void* conn, uint32_t display_index, uint32_t state) {
+    return desk_set_display_power((desk_conn_t*)conn, display_index, state);
+}
+
+/* Zero-copy live capture directly into a destination NSH surface rect (with
+ * rounded corner clipping & reusable SHM cache — zero JS pixel copies). */
+static int32_t s_cap_shm_id = -1;
+static const uint32_t* s_cap_ptr = NULL;
+
+void ewok_desk_capture_release(void) {
+    if (s_cap_ptr != NULL) {
+        shmdt((void*)s_cap_ptr);
+        s_cap_ptr = NULL;
+    }
+    s_cap_shm_id = -1;
+}
+
+int32_t ewok_desk_capture_blit(void* conn, void* surf_handle,
+                               int32_t target_win_id,
+                               int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                               int32_t radius, uint8_t include_cursor) {
+    if (conn == NULL || surf_handle == NULL || dw <= 0 || dh <= 0)
+        return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    uint32_t* dst_px = (uint32_t*)hnd->raw.pixels;
+    if (dst_px == NULL) return -1;
+    int32_t sw = (int32_t)hnd->raw.width;
+    int32_t sh = (int32_t)hnd->raw.height;
+    int32_t dstride = (int32_t)(hnd->raw.stride / 4u);
+
+    desk_rep_capture_frame_t rep;
+    memset(&rep, 0, sizeof(rep));
+    uint32_t cflags = include_cursor ? DESK_CAPTURE_INCLUDE_CURSOR : 0u;
+    int32_t rc = desk_capture_frame((desk_conn_t*)conn, target_win_id, 0,
+                                    cflags, (uint32_t)dw, (uint32_t)dh, &rep);
+    if (rc != DESK_OK || rep.shm_id <= 0 || rep.width == 0 || rep.height == 0)
+        return rc != DESK_OK ? rc : -1;
+
+    if (rep.shm_id != s_cap_shm_id || s_cap_ptr == NULL) {
+        if (s_cap_ptr != NULL) {
+            shmdt((void*)s_cap_ptr);
+            s_cap_ptr = NULL;
+            s_cap_shm_id = -1;
+        }
+        const uint32_t* p = (const uint32_t*)shmat(rep.shm_id, 0, 0);
+        if (p == NULL || p == (const void*)-1)
+            return -1;
+        s_cap_shm_id = rep.shm_id;
+        s_cap_ptr = p;
+    }
+
+    int32_t cw = (int32_t)rep.width;
+    int32_t ch = (int32_t)rep.height;
+    int32_t cstride = (int32_t)(rep.stride / 4u);
+    int32_t ox = dx + (dw - cw) / 2;
+    int32_t oy = dy + (dh - ch) / 2;
+    int32_t r = radius > 0 ? radius : 0;
+    if (r > dw / 2) r = dw / 2;
+    if (r > dh / 2) r = dh / 2;
+    int32_t r2 = r * r;
+
+    int32_t y0 = dy < 0 ? 0 : dy;
+    int32_t y1 = dy + dh > sh ? sh : dy + dh;
+    int32_t x0 = dx < 0 ? 0 : dx;
+    int32_t x1 = dx + dw > sw ? sw : dx + dw;
+
+    for (int32_t y = y0; y < y1; y++) {
+        uint32_t* drow = dst_px + (size_t)y * (size_t)dstride;
+        int32_t ly = y - dy;
+        int32_t cy = y - oy;
+        const uint32_t* srow = (cy >= 0 && cy < ch)
+                ? (s_cap_ptr + (size_t)cy * (size_t)cstride) : NULL;
+        for (int32_t x = x0; x < x1; x++) {
+            int32_t lx = x - dx;
+            if (r > 0) {
+                int32_t cx = (lx < r) ? (r - 1 - lx) : (lx >= dw - r ? (lx - (dw - r)) : 0);
+                int32_t ry = (ly < r) ? (r - 1 - ly) : (ly >= dh - r ? (ly - (dh - r)) : 0);
+                if (cx > 0 && ry > 0 && cx * cx + ry * ry > r2)
+                    continue;
+            }
+            int32_t sx = x - ox;
+            if (srow != NULL && sx >= 0 && sx < cw) {
+                drow[x] = srow[sx] | 0xFF000000u;
+            } else {
+                drow[x] = 0xFF080B12u;
+            }
+        }
+    }
+    return DESK_OK;
 }
 
 int32_t ewok_desk_pointer_grab(void* conn, int32_t win_id, uint8_t enable) {
@@ -540,20 +699,34 @@ static uint32_t bilinear_sample(const uint32_t* src, int32_t sw, int32_t sh, flo
     return out;
 }
 
-/* fit_mode: 0=cover, 1=contain, 2=fill */
-uint32_t* ewok_load_bg_scaled(const char* path, int32_t dw, int32_t dh, int32_t fit_mode) {
-    if (path == NULL || path[0] == 0 || dw <= 0 || dh <= 0) return NULL;
+/* Decodes `path` via libgraph and bilinearly scales it directly into the
+ * destination surface buffer inside [cx, cx+cw) x [cy, cy+ch) — zero
+ * intermediate full-screen heap allocation and zero Rust Vec<u32> copy.
+ * fit_mode: 0=cover, 1=contain, 2=fill. Returns 1 on success, 0 on failure. */
+int32_t ewok_blit_bg_scaled_rect(const char* path,
+                                 uint32_t* dst,
+                                 int32_t dw,
+                                 int32_t dh,
+                                 uint32_t dst_stride_bytes,
+                                 int32_t fit_mode,
+                                 int32_t cx,
+                                 int32_t cy,
+                                 int32_t cw,
+                                 int32_t ch) {
+    if (path == NULL || path[0] == 0 || dst == NULL || dw <= 0 || dh <= 0) return 0;
+    int32_t x0 = cx < 0 ? 0 : cx;
+    int32_t y0 = cy < 0 ? 0 : cy;
+    int32_t x1 = (cx + cw) > dw ? dw : (cx + cw);
+    int32_t y1 = (cy + ch) > dh ? dh : (cy + ch);
+    if (x0 >= x1 || y0 >= y1) return 1;
+
     graph_t* img = graph_image_new(path);
     if (img == NULL || img->buffer == NULL || img->w <= 0 || img->h <= 0) {
         if (img != NULL) graph_free(img);
-        return NULL;
+        return 0;
     }
     int32_t sw = img->w, sh = img->h;
-    uint32_t* dst = (uint32_t*)malloc((size_t)dw * (size_t)dh * 4u);
-    if (dst == NULL) {
-        graph_free(img);
-        return NULL;
-    }
+    uint32_t stride_px = dst_stride_bytes / 4u;
     float kx = (float)sw / (float)dw, ky = (float)sh / (float)dh;
     float ox = 0.0f, oy = 0.0f;
     int32_t rx0 = 0, ry0 = 0, rx1 = dw, ry1 = dh;
@@ -564,15 +737,15 @@ uint32_t* ewok_load_bg_scaled(const char* path, int32_t dw, int32_t dh, int32_t 
         ox = ((float)sw - (float)dw * k) * 0.5f;
         oy = ((float)sh - (float)dh * k) * 0.5f;
         if (contain) {
-            int32_t cw = (int32_t)((float)sw / k), ch = (int32_t)((float)sh / k);
-            rx0 = (dw - cw) / 2; ry0 = (dh - ch) / 2;
-            rx1 = rx0 + cw; ry1 = ry0 + ch;
+            int32_t rw = (int32_t)((float)sw / k), rh = (int32_t)((float)sh / k);
+            rx0 = (dw - rw) / 2; ry0 = (dh - rh) / 2;
+            rx1 = rx0 + rw; ry1 = ry0 + rh;
         }
     }
-    for (int32_t y = 0; y < dh; y++) {
-        uint32_t* row = dst + (size_t)y * (size_t)dw;
+    for (int32_t y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * (size_t)stride_px;
         float fy = oy + ((float)y + 0.5f) * ky - 0.5f;
-        for (int32_t x = 0; x < dw; x++) {
+        for (int32_t x = x0; x < x1; x++) {
             if (x < rx0 || x >= rx1 || y < ry0 || y >= ry1) {
                 row[x] = 0xFF000000u;
                 continue;
@@ -581,11 +754,7 @@ uint32_t* ewok_load_bg_scaled(const char* path, int32_t dw, int32_t dh, int32_t 
         }
     }
     graph_free(img);
-    return dst;
-}
-
-void ewok_free_pixels(uint32_t* px) {
-    free(px);
+    return 1;
 }
 
 /* ---- Detached Process Launch -------------------------------------------- */
@@ -623,9 +792,29 @@ static dui_font_t* ensure_dui_font(int32_t role) {
 
 void ewok_dui_clear(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes, uint32_t argb) {
     if (pixels == NULL || w <= 0 || h <= 0) return;
-    gfx_t g;
-    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
-    gfx_clear(&g, argb);
+    uint32_t stride_px = stride_bytes / 4u;
+    if (stride_px == (uint32_t)w) {
+        desk_simd_fill32(pixels, argb, (size_t)w * (size_t)h);
+        return;
+    }
+    for (int32_t y = 0; y < h; y++) {
+        desk_simd_fill32(pixels + (size_t)y * stride_px, argb, (size_t)w);
+    }
+}
+
+void ewok_dui_clear_rect(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                         int32_t x, int32_t y, int32_t rw, int32_t rh, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0) return;
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = (x + rw > w) ? w : (x + rw);
+    int32_t y1 = (y + rh > h) ? h : (y + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t stride_px = stride_bytes / 4u;
+    size_t span = (size_t)(x1 - x0);
+    for (int32_t py = y0; py < y1; py++) {
+        desk_simd_fill32(pixels + (size_t)py * stride_px + (size_t)x0, argb, span);
+    }
 }
 
 void ewok_dui_set_clip(int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -715,36 +904,11 @@ void ewok_dui_blit_argb(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_
     int32_t y1 = (dy + sh > cy1) ? (cy1 - dy) : sh;
     if (x0 >= x1 || y0 >= y1) return;
 
+    size_t span = (size_t)(x1 - x0);
     for (int32_t j = y0; j < y1; j++) {
-        uint32_t* drow = pixels + (uint32_t)(dy + j) * (uint32_t)stride_px;
-        const uint8_t* srow = src_argb + (size_t)j * (size_t)sw * 4u;
-        for (int32_t i = x0; i < x1; i++) {
-            const uint8_t* s = srow + (size_t)i * 4u;
-            uint32_t sa = s[0];
-            if (sa == 0u) continue;
-            uint32_t sr = s[1], sg = s[2], sb = s[3];
-            if (sa == 255u) {
-                drow[dx + i] = 0xFF000000u | (sr << 16) | (sg << 8) | sb;
-                continue;
-            }
-            uint32_t dst = drow[dx + i];
-            uint32_t da = dst >> 24;
-            uint32_t inv = 255u - sa;
-            uint32_t out_a = sa + da * inv / 255u;
-            if (out_a == 0u) {
-                drow[dx + i] = 0u;
-                continue;
-            }
-            uint32_t dw = da * inv / 255u;
-            uint32_t r  = (sr * sa + ((dst >> 16) & 0xFFu) * dw) / out_a;
-            uint32_t gg = (sg * sa + ((dst >> 8) & 0xFFu) * dw) / out_a;
-            uint32_t b  = (sb * sa + (dst & 0xFFu) * dw) / out_a;
-            if (r > 255u) r = 255u;
-            if (gg > 255u) gg = 255u;
-            if (b > 255u) b = 255u;
-            if (out_a > 255u) out_a = 255u;
-            drow[dx + i] = (out_a << 24) | (r << 16) | (gg << 8) | b;
-        }
+        uint32_t* drow = pixels + (size_t)(dy + j) * (size_t)stride_px + (size_t)(dx + x0);
+        const uint8_t* srow = src_argb + ((size_t)j * (size_t)sw + (size_t)x0) * 4u;
+        desk_simd_blend_argb_bytes(drow, srow, span);
     }
 }
 

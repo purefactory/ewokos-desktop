@@ -9,12 +9,33 @@ import { Window } from "nsh/desktop";
 import { type DockItem, matches } from "./config";
 import { appIcon } from "./icons";
 import { SHELL_APP_ID } from "./MenuBar";
-import { type Rect, prefs, type WinInfo, windows, wm } from "./system";
-import { theme } from "./theme";
+import {
+  display,
+  type Rect,
+  prefs,
+  setWindowBackdrop,
+  setWindowTransform,
+  type WinInfo,
+  windows,
+  wm,
+} from "./system";
+import { resolveDockTheme, theme } from "./theme";
 
 const d = theme.dock;
 /** How long an icon pulses after a launch with no window yet. */
 const LAUNCH_MS = 8000;
+const TOOLTIP_H = 22;
+const HOTSPOT_H = 8;
+
+function measureTooltipWidth(label: string): number {
+  let w = 0;
+  for (let i = 0; i < label.length; i++) {
+    w += label.charCodeAt(i) > 0x7f ? 12.2 : 6.2;
+  }
+  return Math.max(44, Math.ceil(w) + 16);
+}
+const AUTO_HIDE_DELAY_MS = 450;
+const SLIDE_ANIM_MS = 200;
 
 export function dockSize(
   leftCount: number,
@@ -25,7 +46,7 @@ export function dockSize(
   const hasSep = leftCount > 0 && rightCount > 0;
   let width = d.padX * 2 + n * d.icon + Math.max(0, n - 1) * d.gap + (hasSep ? d.gap + 1 : 0);
   if (maxWidth !== undefined && maxWidth > 0) width = Math.min(width, maxWidth);
-  return { width, height: d.headroom + d.padY * 2 + d.icon + d.dotRow };
+  return { width, height: d.padY * 2 + d.icon + d.dotRow };
 }
 
 /** The newest window of `item`, preferring one that is not minimized. */
@@ -62,6 +83,48 @@ export function Dock(props: {
   const hovered = signal<HoverTarget | null>(null);
   const itemCenterX: Record<string, number> = {};
 
+  const dockMode = () => prefs().dockMode ?? "show";
+  const dockMounted = signal(dockMode() === "show");
+  let pointerInDock = false;
+  let pointerInHotspot = false;
+  let hideDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let unmountTimer: ReturnType<typeof setTimeout> | null = null;
+  let revealTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearDockTimers = () => {
+    if (hideDelayTimer) {
+      clearTimeout(hideDelayTimer);
+      hideDelayTimer = null;
+    }
+    if (unmountTimer) {
+      clearTimeout(unmountTimer);
+      unmountTimer = null;
+    }
+    if (revealTimer) {
+      clearTimeout(revealTimer);
+      revealTimer = null;
+    }
+  };
+  cleanup(clearDockTimers);
+
+  const dt = () => resolveDockTheme(prefs());
+
+  const syncBackdrop = () => {
+    if (!dockMounted()) return;
+    const c = dt();
+    void setWindowBackdrop("dock", {
+      style: c.backdropStyle,
+      radius: c.backdropRadius,
+      tint: c.backdropTint,
+      cornerRadius: d.radius,
+    });
+  };
+  effect(() => {
+    syncBackdrop();
+  });
+  const initTimer = setTimeout(syncBackdrop, 30);
+  cleanup(() => clearTimeout(initTimer));
+
   /** Running non-minimized windows that do not match any pinned Dock item. */
   const unpinnedRunning = (): WinInfo[] =>
     windows().filter(
@@ -74,11 +137,110 @@ export function Dock(props: {
   /** Every minimized window (pinned, unpinned, or dialog) shown in the right tray. */
   const minimizedWindows = (): WinInfo[] => windows().filter((w) => w.state === "minimized");
 
+  const liveArea = (): Rect => display()?.safe ?? props.area;
+
   const currentSize = () => {
     const leftCount = apps.length + unpinnedRunning().length;
     const rightCount = minimizedWindows().length + end.length;
-    return dockSize(leftCount, rightCount, props.area.width - 16);
+    return dockSize(leftCount, rightCount, liveArea().width - 16);
   };
+
+  const dockOrigin = () => {
+    const a = liveArea();
+    const s = currentSize();
+    return {
+      x: a.x + Math.round((a.width - s.width) / 2),
+      y: a.y + a.height - s.height - d.marginBottom,
+    };
+  };
+
+  const hotspotBounds = () => {
+    const a = liveArea();
+    return {
+      x: a.x,
+      y: a.y + a.height - HOTSPOT_H,
+      width: a.width,
+      height: HOTSPOT_H,
+    };
+  };
+
+  const slideOutOffset = () => currentSize().height + d.marginBottom + 24;
+
+  const revealDock = () => {
+    clearDockTimers();
+    const wasMounted = dockMounted();
+    if (!wasMounted) {
+      dockMounted.set(true);
+      const slideY = slideOutOffset();
+      revealTimer = setTimeout(() => {
+        revealTimer = null;
+        syncBackdrop();
+        void setWindowTransform("dock", { tx: 0, ty: slideY, opacity: 0, durationMs: 0 });
+        setTimeout(() => {
+          void setWindowTransform("dock", {
+            tx: 0,
+            ty: 0,
+            opacity: 255,
+            durationMs: SLIDE_ANIM_MS,
+            ease: "out",
+          });
+        }, 16);
+      }, 24);
+    } else {
+      void setWindowTransform("dock", {
+        tx: 0,
+        ty: 0,
+        opacity: 255,
+        durationMs: SLIDE_ANIM_MS,
+        ease: "out",
+      });
+    }
+  };
+
+  const hideDockAnimated = () => {
+    clearDockTimers();
+    hovered.set(null);
+    if (!dockMounted()) return;
+    void setWindowTransform("dock", {
+      tx: 0,
+      ty: slideOutOffset(),
+      opacity: 0,
+      durationMs: SLIDE_ANIM_MS,
+      ease: "out",
+    });
+    unmountTimer = setTimeout(() => {
+      unmountTimer = null;
+      if (!pointerInDock && !pointerInHotspot && dockMode() !== "show") {
+        dockMounted.set(false);
+      }
+    }, SLIDE_ANIM_MS + 20);
+  };
+
+  const scheduleAutoHide = () => {
+    if (dockMode() !== "auto-hide") return;
+    if (pointerInDock || pointerInHotspot) return;
+    if (hideDelayTimer) clearTimeout(hideDelayTimer);
+    hideDelayTimer = setTimeout(() => {
+      hideDelayTimer = null;
+      if (dockMode() === "auto-hide" && !pointerInDock && !pointerInHotspot) {
+        hideDockAnimated();
+      }
+    }, AUTO_HIDE_DELAY_MS);
+  };
+
+  let prevMode = dockMode();
+  effect(() => {
+    const mode = dockMode();
+    if (mode === prevMode) return;
+    prevMode = mode;
+    if (mode === "show") {
+      revealDock();
+    } else {
+      pointerInDock = false;
+      pointerInHotspot = false;
+      hideDockAnimated();
+    }
+  });
 
   // Clear pending launch state immediately when a matching window appears.
   effect(() => {
@@ -105,20 +267,67 @@ export function Dock(props: {
   }, 500);
   cleanup(() => clearInterval(timer));
 
-  // Keep the Dock panel resized and centered when minimized/unpinned items change.
+  // Keep the Dock panel resized and centered when items or display resolution change.
+  let lastX = props.area.x + Math.round((props.area.width - initialSize.width) / 2);
+  let lastY = props.area.y + props.area.height - initialSize.height - d.marginBottom;
   let lastWidth = initialSize.width;
   let lastHeight = initialSize.height;
   effect(() => {
+    const mounted = dockMounted();
     const s = currentSize();
-    if (s.width === lastWidth && s.height === lastHeight) return;
+    const { x, y } = dockOrigin();
+    if (!mounted) {
+      lastX = x;
+      lastY = y;
+      lastWidth = s.width;
+      lastHeight = s.height;
+      return;
+    }
+    if (x === lastX && y === lastY && s.width === lastWidth && s.height === lastHeight) return;
+    lastX = x;
+    lastY = y;
     lastWidth = s.width;
     lastHeight = s.height;
     Window.get("dock")?.setBounds({
-      origin: {
-        x: props.area.x + Math.round((props.area.width - s.width) / 2),
-        y: props.area.y + props.area.height - s.height - d.marginBottom,
-      },
+      origin: { x, y },
       size: s,
+    });
+  });
+
+  // Keep the bottom-edge Auto-Hide hotspot aligned when resolution changes.
+  let lastHotW = props.area.width;
+  let lastHotY = props.area.y + props.area.height - HOTSPOT_H;
+  effect(() => {
+    if (dockMode() !== "auto-hide") return;
+    const hb = hotspotBounds();
+    if (hb.width === lastHotW && hb.y === lastHotY) return;
+    lastHotW = hb.width;
+    lastHotY = hb.y;
+    Window.get("dock-hotspot")?.setBounds({
+      origin: { x: hb.x, y: hb.y },
+      size: { width: hb.width, height: hb.height },
+    });
+  });
+
+  const tooltipBounds = () => {
+    const h = hovered();
+    const a = liveArea();
+    const s = currentSize();
+    const orig = dockOrigin();
+    const tipW = h ? measureTooltipWidth(h.label) : 56;
+    const cx = orig.x + (h ? (itemCenterX[h.key] ?? s.width / 2) : s.width / 2);
+    const x = Math.max(a.x + 8, Math.min(a.x + a.width - tipW - 8, Math.round(cx - tipW / 2)));
+    const y = Math.max(a.y + 4, orig.y - TOOLTIP_H - d.tooltipGap);
+    return { x, y, width: tipW, height: TOOLTIP_H };
+  };
+
+  effect(() => {
+    const h = hovered();
+    if (!h) return;
+    const tb = tooltipBounds();
+    Window.get("dock-tooltip")?.setBounds({
+      origin: { x: tb.x, y: tb.y },
+      size: { width: tb.width, height: tb.height },
     });
   });
 
@@ -169,8 +378,8 @@ export function Dock(props: {
         <View
           style={{
             opacity: pending() ? 0.55 : 1,
-            borderRadius: 14,
-            backgroundColor: isHovered() ? "#FFFFFF1C" : "transparent",
+            borderRadius: 20,
+            backgroundColor: isHovered() ? dt().iconHover : "transparent",
           }}
         >
           <Image src={appIcon(item.icon, item.label)} style={{ width: d.icon, height: d.icon }} />
@@ -181,7 +390,7 @@ export function Dock(props: {
               width: d.dot,
               height: d.dot,
               borderRadius: d.dot / 2,
-              backgroundColor: running() ? d.dotColor : "transparent",
+              backgroundColor: running() ? dt().dotColor : "transparent",
             }}
           />
         </View>
@@ -208,8 +417,8 @@ export function Dock(props: {
       >
         <View
           style={{
-            borderRadius: 14,
-            backgroundColor: isHovered() ? "#FFFFFF1C" : "transparent",
+            borderRadius: 20,
+            backgroundColor: isHovered() ? dt().iconHover : "transparent",
           }}
         >
           <Image src={iconForWindow(win(), props.items)} style={{ width: d.icon, height: d.icon }} />
@@ -220,7 +429,7 @@ export function Dock(props: {
               width: d.dot,
               height: d.dot,
               borderRadius: d.dot / 2,
-              backgroundColor: d.dotColor,
+              backgroundColor: dt().dotColor,
             }}
           />
         </View>
@@ -266,8 +475,8 @@ export function Dock(props: {
               height: d.icon - 12,
               borderRadius: 8,
               borderWidth: 1,
-              borderColor: isHovered() ? "#FFFFFF66" : "#FFFFFF33",
-              backgroundColor: isHovered() ? "#2A2F3BF5" : "#1E222CEB",
+              borderColor: isHovered() ? dt().miniBorderHover : dt().miniBorder,
+              backgroundColor: isHovered() ? dt().miniBgHover : dt().miniBg,
               overflow: "hidden",
             }}
           >
@@ -279,9 +488,9 @@ export function Dock(props: {
                 alignItems: "center",
                 gap: 3,
                 paddingHorizontal: 5,
-                backgroundColor: "#2C313E",
+                backgroundColor: dt().miniTitleBg,
                 borderBottomWidth: 1,
-                borderColor: "#FFFFFF18",
+                borderColor: dt().miniDivider,
               }}
             >
               <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: "#FF5F57" }} />
@@ -297,13 +506,13 @@ export function Dock(props: {
               }}
             >
               <View style={{ gap: 3 }}>
-                <View style={{ width: 28, height: 3, borderRadius: 1.5, backgroundColor: "#FFFFFF2A" }} />
-                <View style={{ width: 20, height: 3, borderRadius: 1.5, backgroundColor: "#FFFFFF18" }} />
+                <View style={{ width: 28, height: 3, borderRadius: 1.5, backgroundColor: dt().miniLine1 }} />
+                <View style={{ width: 20, height: 3, borderRadius: 1.5, backgroundColor: dt().miniLine2 }} />
               </View>
               <View style={{ alignItems: "flex-end" }}>
                 <Image
                   src={iconForWindow(win(), props.items)}
-                  style={{ width: 20, height: 20, borderRadius: 5 }}
+                  style={{ width: 26, height: 26, borderRadius: 7 }}
                 />
               </View>
             </View>
@@ -317,101 +526,137 @@ export function Dock(props: {
   const showSeparator = () =>
     apps.length + unpinnedRunning().length > 0 && minimizedWindows().length + end.length > 0;
 
-  const tooltipWidth = () => {
-    const h = hovered();
-    return h ? Math.max(64, h.label.length * 9 + 24) : 64;
-  };
-  const tooltipLeft = () => {
-    const h = hovered();
-    if (!h) return 0;
-    const dockW = currentSize().width;
-    const tipW = tooltipWidth();
-    const cx = itemCenterX[h.key] ?? dockW / 2;
-    return Math.max(4, Math.min(dockW - tipW - 4, Math.round(cx - tipW / 2)));
-  };
-
   return (
-    <Window
-      id="dock"
-      kind="panel"
-      frame="none"
-      defaultPosition={{
-        x: props.area.x + Math.round((props.area.width - initialSize.width) / 2),
-        y: props.area.y + props.area.height - initialSize.height - d.marginBottom,
-      }}
-      defaultSize={initialSize}
-      transparent
-      focusable={false}
-      movable={false}
-      resizable={false}
-      taskbar={false}
-      closable={false}
-    >
-      <View style={{ flex: 1 }}>
-        {/* Hover tooltip row above the frosted Dock pill */}
-        <View style={{ height: d.headroom, justifyContent: "flex-end", paddingBottom: 6 }}>
-          <If when={hovered() !== null}>
-            <View
-              style={{
-                marginLeft: tooltipLeft(),
-                width: tooltipWidth(),
-                height: 26,
-                borderRadius: 7,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: "#14161CEB",
-                borderWidth: 1,
-                borderColor: "#FFFFFF28",
-              }}
-            >
-              <Text style={{ fontSize: 13, color: "#FFFFFF" }}>{hovered()?.label ?? ""}</Text>
-            </View>
-          </If>
-        </View>
-        <View
-          style={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "flex-end",
-            gap: d.gap,
-            paddingHorizontal: d.padX,
-            paddingTop: d.padY,
-            paddingBottom: d.padY - 2,
-            borderRadius: d.radius,
-            borderWidth: 1,
-            borderColor:
-              prefs().dockStyle === "light" || (prefs().dockStyle === "auto" && prefs().theme === "apple-light")
-                ? "#00000020"
-                : d.border,
-            backgroundColor:
-              prefs().dockStyle === "light" || (prefs().dockStyle === "auto" && prefs().theme === "apple-light")
-                ? "#F2F4F8DC"
-                : prefs().dockStyle === "auto" && prefs().theme === "midnight-ocean"
-                  ? "#101E36CC"
-                  : prefs().dockStyle === "auto" && prefs().theme === "emerald-noir"
-                    ? "#0E201BCC"
-                    : d.background,
-          }}
+    <>
+      <If when={dockMode() === "auto-hide"}>
+        <Window
+          id="dock-hotspot"
+          kind="panel"
+          frame="none"
+          defaultPosition={{ x: hotspotBounds().x, y: hotspotBounds().y }}
+          defaultSize={{ width: hotspotBounds().width, height: hotspotBounds().height }}
+          transparent
+          focusable={false}
+          movable={false}
+          resizable={false}
+          taskbar={false}
+          closable={false}
         >
-          <Each of={apps}>{(item) => pinnedIcon(item())}</Each>
-          <Each of={unpinnedRunning()}>{(win) => unpinnedTile(win)}</Each>
-          <If when={showSeparator()}>
-            <View
-              style={{
-                width: 1,
-                alignSelf: "stretch",
-                marginVertical: 4,
-                backgroundColor:
-                  prefs().dockStyle === "light" || (prefs().dockStyle === "auto" && prefs().theme === "apple-light")
-                    ? "#00000026"
-                    : d.separator,
-              }}
-            />
-          </If>
-          <Each of={minimizedWindows()}>{(win) => minimizedTile(win)}</Each>
-          <Each of={end}>{(item) => pinnedIcon(item())}</Each>
-        </View>
-      </View>
-    </Window>
+          <View
+            onMouseEnter={() => {
+              pointerInHotspot = true;
+              revealDock();
+            }}
+            onMouseLeave={() => {
+              pointerInHotspot = false;
+              scheduleAutoHide();
+            }}
+            style={{ flex: 1, backgroundColor: "#00000001" }}
+          />
+        </Window>
+      </If>
+      <If when={dockMounted()}>
+        <Window
+          id="dock"
+          kind="panel"
+          frame="none"
+          defaultPosition={dockOrigin()}
+          defaultSize={currentSize()}
+          transparent
+          focusable={false}
+          movable={false}
+          resizable={false}
+          taskbar={false}
+          closable={false}
+        >
+          <View
+            onMouseEnter={() => {
+              pointerInDock = true;
+              if (dockMode() === "auto-hide") {
+                if (hideDelayTimer) {
+                  clearTimeout(hideDelayTimer);
+                  hideDelayTimer = null;
+                }
+                if (unmountTimer) {
+                  clearTimeout(unmountTimer);
+                  unmountTimer = null;
+                  void setWindowTransform("dock", {
+                    tx: 0,
+                    ty: 0,
+                    opacity: 255,
+                    durationMs: SLIDE_ANIM_MS,
+                    ease: "out",
+                  });
+                }
+              }
+            }}
+            onMouseLeave={() => {
+              pointerInDock = false;
+              scheduleAutoHide();
+            }}
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "flex-end",
+              gap: d.gap,
+              paddingHorizontal: d.padX,
+              paddingTop: d.padY,
+              paddingBottom: d.padY - 2,
+              borderRadius: d.radius,
+              borderWidth: 1,
+              borderColor: dt().border,
+              backgroundColor: dt().bg,
+            }}
+          >
+            <Each of={apps}>{(item) => pinnedIcon(item())}</Each>
+            <Each of={unpinnedRunning()}>{(win) => unpinnedTile(win)}</Each>
+            <If when={showSeparator()}>
+              <View
+                style={{
+                  width: 1,
+                  alignSelf: "stretch",
+                  marginVertical: 4,
+                  backgroundColor: dt().separator,
+                }}
+              />
+            </If>
+            <Each of={minimizedWindows()}>{(win) => minimizedTile(win)}</Each>
+            <Each of={end}>{(item) => pinnedIcon(item())}</Each>
+          </View>
+        </Window>
+      </If>
+      <If when={dockMounted() && hovered() !== null}>
+        <Window
+          id="dock-tooltip"
+          kind="panel"
+          frame="none"
+          defaultPosition={{ x: tooltipBounds().x, y: tooltipBounds().y }}
+          defaultSize={{ width: tooltipBounds().width, height: tooltipBounds().height }}
+          transparent
+          focusable={false}
+          movable={false}
+          resizable={false}
+          taskbar={false}
+          closable={false}
+        >
+          <View
+            style={{
+              flex: 1,
+              borderRadius: 6,
+              paddingHorizontal: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: dt().tooltipBg,
+              borderWidth: 1,
+              borderColor: dt().tooltipBorder,
+            }}
+          >
+            <Text numberOfLines={1} style={{ fontSize: 12, color: dt().tooltipText }}>
+              {hovered()?.label ?? ""}
+            </Text>
+          </View>
+        </Window>
+      </If>
+    </>
   );
 }

@@ -23,6 +23,7 @@
 #include <minimp3/minimp3.h>
 #include "desk.h"
 #include "desk/client.h"
+#include "dui/desk_simd.h"
 #include "ewok_pcm.h"
 
 #define NUM_BARS    32
@@ -283,8 +284,7 @@ static void render_visualizer(uint32_t* px, int w, int h) {
         int bg = (int)(14 + t * 18) + (glow_boost >> 1);
         int bb = (int)(26 + t * 30) + glow_boost;
         uint32_t row_c = argb(br, bg, bb);
-        uint32_t* row = px + y * w;
-        for (int x = 0; x < w; x++) row[x] = row_c;
+        desk_simd_fill32(px + y * w, row_c, (size_t)w);
     }
 
     /* Subtle horizontal studio grid lines */
@@ -431,8 +431,9 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, char* buf) {
         } else if (strncmp(line, "seek ", 5) == 0) {
             uint32_t ms = (uint32_t)strtoul(line + 5, NULL, 10);
             track_seek_ms(&g_track, ms);
-        } else if (strncmp(line, "volume ", 7) == 0) {
-            g_volume = atoi(line + 7);
+        } else if (strncmp(line, "volume ", 7) == 0 || strncmp(line, "vol ", 4) == 0) {
+            const char* vp = (line[3] == ' ') ? (line + 4) : (line + 7);
+            g_volume = atoi(vp);
             if (g_volume < 0) g_volume = 0;
             if (g_volume > 100) g_volume = 100;
         } else if (strncmp(line, "mode ", 5) == 0) {
@@ -522,28 +523,32 @@ int main(int argc, char** argv) {
     klog("desk-audio: attached subsurf=%d to win=%d swapchain=%d g2d=%u\n",
             sub_id, parent_win_id, surf.back_shm_id > 0 ? 1 : 0, gpu.g2d_available);
 
-    uint64_t next_frame_ms = ewok_now_ms();
+    uint64_t next_frame_us = ewok_now_us();
     uint64_t next_audio_ms = ewok_now_ms();
     uint64_t next_status_ms = ewok_now_ms();
-    uint64_t fps_t0 = ewok_now_ms();
+    uint64_t fps_t0_us = next_frame_us;
     uint32_t fps_frames = 0;
-    uint32_t cur_fps = 30;
+    uint32_t cur_fps = 120;
     char cmd_buf[1024];
 
     bool frame_in_flight = false;
-    uint64_t commit_ms = 0;
+    uint64_t commit_us = 0;
 
     while (!g_quit) {
-        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf)))
+        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf))) {
             handle_cmd(conn, sub_id, cmd_buf);
+            /* Flush updated playback/volume/mode state immediately (<1ms) */
+            next_status_ms = 0;
+        }
 
-        uint64_t now = ewok_now_ms();
+        uint64_t now_us = ewok_now_us();
+        uint64_t now = now_us / 1000ull;
         desk_event_t ev;
         while (desk_peek_event(conn, &ev)) {
             if (desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
                 frame_in_flight = false;
         }
-        if (frame_in_flight && (now - commit_ms) >= 120u)
+        if (frame_in_flight && (now_us - commit_us) >= 120000ull)
             frame_in_flight = false;
 
         /* Decode and feed audio frames on schedule (keeps playing while minimized) */
@@ -594,7 +599,8 @@ int main(int argc, char** argv) {
         /* Render visualizer frame into swapchain back buffer only when visible & paced */
         if (!g_visible) {
             frame_in_flight = false;
-        } else if (!frame_in_flight && now >= next_frame_ms) {
+            next_frame_us = now_us;
+        } else if (!frame_in_flight && now_us >= next_frame_us) {
             render_visualizer((uint32_t*)surf.pixels, VIS_W, VIS_H);
             int32_t cst = desk_surface_commit(conn, &surf, NULL, 0);
             if (cst == DESK_ERR_NOSUCH) {
@@ -603,16 +609,20 @@ int main(int argc, char** argv) {
             }
             if (cst == DESK_OK) {
                 frame_in_flight = true;
-                commit_ms = now;
+                commit_us = ewok_now_us();
                 fps_frames++;
             }
-            next_frame_ms = now + (g_playing ? 8 : 16);
+            /* Fixed-phase microsecond pacing: 8100 us (~123 Hz) when playing */
+            uint64_t period_us = g_playing ? 8100ull : 16667ull;
+            next_frame_us += period_us;
+            if (next_frame_us + period_us < now_us)
+                next_frame_us = now_us + period_us;
         }
 
-        if (now - fps_t0 >= 1000) {
+        if (now_us - fps_t0_us >= 1000000ull) {
             cur_fps = fps_frames;
             fps_frames = 0;
-            fps_t0 = now;
+            fps_t0_us = now_us;
         }
 
         if (now >= next_status_ms) {
@@ -643,13 +653,19 @@ int main(int argc, char** argv) {
         }
 
         if (!g_visible) {
-            usleep(g_playing ? 8000 : 30000);
+            usleep(g_playing ? 8000 : 24000);
         } else if (!g_playing) {
-            usleep(16000);
+            usleep(8000);
         } else if (frame_in_flight) {
-            usleep(2000);
+            if (desk_wait_event(conn, &ev, 2) > 0 && desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
+                frame_in_flight = false;
         } else {
-            usleep(1500);
+            uint64_t t_now = ewok_now_us();
+            if (next_frame_us > t_now) {
+                uint64_t rem = next_frame_us - t_now;
+                if (rem > 1500ull) rem = 1500ull;
+                usleep((uint32_t)rem);
+            }
         }
     }
 

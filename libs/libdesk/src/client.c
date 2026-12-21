@@ -109,7 +109,8 @@ desk_conn_t* desk_connect_ex(const char* dev_path, uint32_t conn_flags) {
     desk_req_hello_t hreq;
     memset(&hreq, 0, sizeof(hreq));
     hreq.client_version = DESK_VERSION;
-    hreq.client_caps = DESK_CAP_ALL_V10;
+    hreq.client_caps = DESK_CAP_ALL_V11;
+    hreq.client_caps_hi = DESK_CAP2_ALL_V12;
     hreq.conn_flags = conn_flags;
     uint32_t rlen = 0;
     int32_t st = desk_call(c, DESK_REQ_HELLO, &hreq, sizeof(hreq),
@@ -187,6 +188,17 @@ int32_t desk_set_display_config(desk_conn_t* c, uint32_t index,
     req.rotation = rotation;
     req.scale = scale;
     return desk_call(c, DESK_REQ_SET_DISPLAY_CONFIG, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_set_display_mode(desk_conn_t* c, uint32_t index,
+        uint32_t width, uint32_t height) {
+    desk_req_set_display_mode_t req;
+    memset(&req, 0, sizeof(req));
+    req.display_index = index;
+    req.width = width;
+    req.height = height;
+    req.refresh_hz = 0;
+    return desk_call(c, DESK_REQ_SET_DISPLAY_MODE, &req, sizeof(req), NULL, 0, NULL);
 }
 
 int32_t desk_surface_create_ex(desk_conn_t* c, uint32_t w, uint32_t h,
@@ -881,6 +893,116 @@ int32_t desk_notify(desk_conn_t* c, uint32_t flags,
     }
     PF->clear(&out);
     c->status = st;
+    return st;
+}
+
+int32_t desk_set_display_power(desk_conn_t* c, uint32_t index, uint32_t power_state) {
+    desk_req_set_display_power_t req;
+    memset(&req, 0, sizeof(req));
+    req.display_index = index;
+    req.power_state = power_state;
+    return desk_call(c, DESK_REQ_SET_DISPLAY_POWER, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_ack_configure(desk_conn_t* c, int32_t win_id, uint32_t epoch) {
+    desk_req_win_ack_configure_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.epoch = epoch;
+    return desk_call(c, DESK_REQ_WIN_ACK_CONFIGURE, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_set_size_hints(desk_conn_t* c, int32_t win_id,
+        int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h,
+        int32_t step_w, int32_t step_h) {
+    desk_req_win_set_size_hints_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.min_w = min_w;
+    req.min_h = min_h;
+    req.max_w = max_w;
+    req.max_h = max_h;
+    req.step_w = step_w;
+    req.step_h = step_h;
+    return desk_call(c, DESK_REQ_WIN_SET_SIZE_HINTS, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_set_backdrop(desk_conn_t* c, int32_t win_id,
+        uint32_t style, uint32_t radius, uint32_t tint_argb, uint32_t corner_radius) {
+    desk_req_win_set_backdrop_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.style = style;
+    req.radius = radius;
+    req.tint_argb = tint_argb;
+    req.corner_radius = corner_radius;
+    return desk_call(c, DESK_REQ_WIN_SET_BACKDROP, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_set_regions(desk_conn_t* c, int32_t win_id, uint32_t flags,
+        const desk_rect_t* opaque, uint32_t opaque_count,
+        const desk_rect_t* input, uint32_t input_count) {
+    if (opaque_count > DESK_REGION_MAX || input_count > DESK_REGION_MAX)
+        return DESK_ERR_INVAL;
+    desk_req_win_set_regions_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.flags = flags;
+    req.opaque_count = opaque_count;
+    req.input_count = input_count;
+    if (opaque != NULL && opaque_count > 0)
+        memcpy(req.opaque, opaque, opaque_count * sizeof(desk_rect_t));
+    if (input != NULL && input_count > 0)
+        memcpy(req.input, input, input_count * sizeof(desk_rect_t));
+    return desk_call(c, DESK_REQ_WIN_SET_REGIONS, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_set_transform(desk_conn_t* c, int32_t win_id, uint32_t flags,
+        int32_t tx, int32_t ty, int32_t scale_x, int32_t scale_y,
+        uint32_t opacity, uint32_t duration_ms) {
+    desk_req_win_set_transform_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.flags = flags;
+    req.tx = tx;
+    req.ty = ty;
+    req.scale_x = scale_x;
+    req.scale_y = scale_y;
+    req.opacity = opacity;
+    req.duration_ms = duration_ms;
+    return desk_call(c, DESK_REQ_WIN_SET_TRANSFORM, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_inject_input(desk_conn_t* c, uint32_t kind, uint32_t flags,
+        int32_t a, int32_t b, int32_t c_arg, int32_t d_arg) {
+    desk_req_inject_input_t req;
+    memset(&req, 0, sizeof(req));
+    req.kind = kind;
+    req.flags = flags;
+    req.a = a;
+    req.b = b;
+    req.c = c_arg;
+    req.d = d_arg;
+    return desk_call(c, DESK_REQ_INJECT_INPUT, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
+        uint32_t display_index, uint32_t flags, uint32_t max_w, uint32_t max_h,
+        desk_rep_capture_frame_t* out) {
+    if (out == NULL)
+        return DESK_ERR_INVAL;
+    desk_req_capture_frame_t req;
+    memset(&req, 0, sizeof(req));
+    req.target_win_id = target_win_id;
+    req.display_index = display_index;
+    req.flags = flags;
+    req.max_w = max_w;
+    req.max_h = max_h;
+    uint32_t rlen = 0;
+    int32_t st = desk_call(c, DESK_REQ_CAPTURE_FRAME, &req, sizeof(req),
+            out, sizeof(*out), &rlen);
+    if (st == DESK_OK && rlen < sizeof(*out))
+        return -100;
     return st;
 }
 

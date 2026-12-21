@@ -87,6 +87,24 @@ pub fn sanitize_title(text: &str) -> String {
         .to_owned()
 }
 
+/// Converts an NSH [`nsh_core::Color`] (packed `0xRRGGBBAA`) scaled by
+/// `opacity` directly into native EwokOS `0xAARRGGBB` without heap allocation.
+#[inline]
+pub fn color_to_argb(color: nsh_core::Color, opacity: f32) -> u32 {
+    let r = (color.0 >> 24) & 0xff;
+    let g = (color.0 >> 16) & 0xff;
+    let b = (color.0 >> 8) & 0xff;
+    let raw_a = color.0 & 0xff;
+    let a = if opacity >= 0.999 {
+        raw_a
+    } else if opacity <= 0.0 {
+        0
+    } else {
+        ((raw_a as f32 * opacity).round() as u32).min(255)
+    };
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Formats an NSH [`nsh_core::Color`] (packed `0xRRGGBBAA`) scaled by `opacity`
 /// as `#rrggbb` (when opaque) or `#rrggbbaa`.
 pub fn format_color(color: nsh_core::Color, opacity: f32) -> String {

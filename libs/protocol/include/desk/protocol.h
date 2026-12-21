@@ -59,10 +59,12 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 
 /* ---- connection flags ------------------------------------------------------ */
 
-#define DESK_CONN_FLAG_WANT_TOUCH (1u << 0) /* client handles raw touch itself; deskd does not
-                                               synthesise pointer events for its windows */
-#define DESK_CONN_FLAG_SHELL      (1u << 1) /* v1.0: request privileged Shell/WM role */
-#define DESK_CONN_FLAG_IME        (1u << 2) /* v1.0: request IME / virtual keyboard role */
+#define DESK_CONN_FLAG_WANT_TOUCH   (1u << 0) /* client handles raw touch itself; deskd does not
+                                                 synthesise pointer events for its windows */
+#define DESK_CONN_FLAG_SHELL        (1u << 1) /* v1.0: request privileged Shell/WM role */
+#define DESK_CONN_FLAG_IME          (1u << 2) /* v1.0: request IME / virtual keyboard role */
+#define DESK_CONN_FLAG_CAPTURE      (1u << 3) /* v1.2: request privileged screen/window capture role */
+#define DESK_CONN_FLAG_INPUT_INJECT (1u << 4) /* v1.2: request privileged virtual input injection role */
 
 /* ---- request types (0x0001..0x7FFF) --------------------------------------- */
 
@@ -71,6 +73,8 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_GET_DISPLAY        0x0002
 #define DESK_REQ_DISCONNECT         0x0003
 #define DESK_REQ_SET_DISPLAY_CONFIG 0x0004 /* v1.0 (Shell): runtime rotation/scale */
+#define DESK_REQ_SET_DISPLAY_MODE   0x0005 /* v1.1: runtime resolution switch */
+#define DESK_REQ_SET_DISPLAY_POWER  0x0006 /* v1.2 (Shell/powerd): ON / DIM / OFF */
 
 /* surfaces (0x01xx) */
 #define DESK_REQ_SURFACE_CREATE     0x0100
@@ -108,6 +112,12 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_WIN_SET_PARENT         0x0212
 #define DESK_REQ_WIN_INTERACTIVE_MOVE   0x0213
 #define DESK_REQ_WIN_INTERACTIVE_RESIZE 0x0214
+/* v1.2 atomic configure, size constraints, backdrop blur, regions & visual transform */
+#define DESK_REQ_WIN_ACK_CONFIGURE      0x0215
+#define DESK_REQ_WIN_SET_SIZE_HINTS     0x0216
+#define DESK_REQ_WIN_SET_BACKDROP       0x0217
+#define DESK_REQ_WIN_SET_REGIONS        0x0218
+#define DESK_REQ_WIN_SET_TRANSFORM      0x0219
 
 /* seat / pointer / global grabs (0x03xx) */
 #define DESK_REQ_POINTER_GRAB       0x0300
@@ -115,6 +125,7 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_POINTER_WARP       0x0302
 #define DESK_REQ_KEY_GRAB           0x0303 /* v1.0 (Shell): global hotkey grab */
 #define DESK_REQ_GESTURE_GRAB       0x0304 /* v1.0 (Shell): global gesture grab */
+#define DESK_REQ_INJECT_INPUT       0x0305 /* v1.2 (INPUT_INJECT/Shell): synthetic input */
 
 /* clipboard / drag-and-drop (0x04xx) */
 #define DESK_REQ_CLIPBOARD_SET      0x0400
@@ -132,6 +143,9 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_IME_COMMIT         0x0701 /* IME/Shell -> deskd -> focused App */
 #define DESK_REQ_IME_PREEDIT        0x0702 /* IME/Shell -> deskd -> focused App */
 
+/* screen / window capture (0x08xx, v1.2) */
+#define DESK_REQ_CAPTURE_FRAME      0x0800 /* CAPTURE/Shell: display or window SHM snapshot */
+
 /* ---- event types (0x8000..0xFFFF) ----------------------------------------- */
 
 #define DESK_EVT_WIN_CONFIGURE       0x8001
@@ -142,6 +156,8 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_EVT_FRAME_DONE          0x8006
 #define DESK_EVT_WIN_INFO            0x8007 /* v0.2: window list change (subscribers only) */
 #define DESK_EVT_DISPLAY_CHANGED     0x8008 /* v1.0: display mode/rotation/scale/shape changed */
+#define DESK_EVT_DISPLAY_POWER       0x8009 /* v1.2: display power ON/DIM/OFF changed */
+#define DESK_EVT_THEME_CHANGED       0x800A /* v1.2: system theme / color scheme changed */
 
 #define DESK_EVT_POINTER_ENTER       0x8010
 #define DESK_EVT_POINTER_LEAVE       0x8011
@@ -181,7 +197,7 @@ typedef struct {
     uint32_t client_version;
     uint32_t client_caps;
     uint32_t conn_flags;
-    uint32_t reserved;
+    uint32_t client_caps_hi;  /* v1.2: DESK_CAP2_* (0 from v1.0/v1.1 clients) */
 } desk_req_hello_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_hello_t) == 16, desk_req_hello_size);
 
@@ -196,7 +212,7 @@ typedef struct {
     uint32_t max_windows;
     uint32_t max_surfaces;
     uint32_t evt_slot_size;   /* == DESK_EVENT_MAX_SIZE */
-    uint32_t reserved;
+    uint32_t server_caps_hi;  /* v1.2: DESK_CAP2_* (0 from v1.0/v1.1 servers) */
     desk_display_t primary;   /* display index 0 */
 } desk_rep_hello_t;
 DESK_STATIC_ASSERT(sizeof(desk_rep_hello_t) == 168, desk_rep_hello_size);
@@ -224,6 +240,26 @@ typedef struct {
     uint32_t scale;           /* x1000 (1000 = 1.0, 2000 = 2.0) */
 } desk_req_set_display_config_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_set_display_config_t) == 16, desk_req_set_display_config_size);
+
+/* 0x0005 SET_DISPLAY_MODE (v1.1): switch display framebuffer resolution at
+ * runtime. Broadcasts DESK_EVT_DISPLAY_CHANGED (DESK_DISPLAY_CHG_MODE). */
+typedef struct {
+    uint32_t display_index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_hz;      /* 0 = keep current / default */
+} desk_req_set_display_mode_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_set_display_mode_t) == 16, desk_req_set_display_mode_size);
+
+/* 0x0006 SET_DISPLAY_POWER (v1.2, Shell/powerd): set display power state
+ * (DESK_POWER_ON / DIM / OFF). Broadcasts DESK_EVT_DISPLAY_POWER. */
+typedef struct {
+    uint32_t display_index;
+    uint32_t power_state;     /* DESK_POWER_* */
+    uint32_t flags;           /* 0; reserved */
+    uint32_t reserved;
+} desk_req_set_display_power_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_set_display_power_t) == 16, desk_req_set_display_power_size);
 
 /* 0x0100 SURFACE_CREATE: request payload. Reply payload:
  * desk_rep_surface_create_t. shm_id is a transport-managed shared memory
@@ -587,6 +623,67 @@ typedef struct {
 } desk_req_win_interactive_resize_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_win_interactive_resize_t) == 8, desk_req_win_interactive_resize_size);
 
+/* 0x0215 WIN_ACK_CONFIGURE (v1.2): acknowledge a DESK_EVT_WIN_CONFIGURE epoch
+ * so deskd atomically aligns frame origin & surface replacement without jitter. */
+typedef struct {
+    int32_t  win_id;
+    uint32_t epoch;
+} desk_req_win_ack_configure_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_ack_configure_t) == 8, desk_req_win_ack_configure_size);
+
+/* 0x0216 WIN_SET_SIZE_HINTS (v1.2): declare compositor-enforced sizing bounds.
+ * Zero values mean "unconstrained" for that dimension/step. */
+typedef struct {
+    int32_t  win_id;
+    int32_t  min_w;
+    int32_t  min_h;
+    int32_t  max_w;
+    int32_t  max_h;
+    int32_t  step_w;
+    int32_t  step_h;
+    uint32_t flags;       /* 0; reserved */
+} desk_req_win_set_size_hints_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_set_size_hints_t) == 32, desk_req_win_set_size_hints_size);
+
+/* 0x0217 WIN_SET_BACKDROP (v1.2): declarative compositor-side backdrop blur /
+ * acrylic material behind translucent windows (fallback to tint if no blur). */
+typedef struct {
+    int32_t  win_id;
+    uint32_t style;         /* DESK_BACKDROP_* */
+    uint32_t radius;        /* blur radius in px (0 = theme default) */
+    uint32_t tint_argb;     /* optional translucent tint overlay (0xAARRGGBB) */
+    uint32_t corner_radius; /* rounded clip radius in px (0 = window default) */
+    uint32_t reserved;
+} desk_req_win_set_backdrop_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_set_backdrop_t) == 24, desk_req_win_set_backdrop_size);
+
+/* 0x0218 WIN_SET_REGIONS (v1.2): declare window-local opaque region (for
+ * occlusion culling) and/or input-accepting region (click-through outside). */
+typedef struct {
+    int32_t     win_id;
+    uint32_t    flags;        /* DESK_REGION_SET_OPAQUE | DESK_REGION_SET_INPUT */
+    uint32_t    opaque_count; /* 0..DESK_REGION_MAX */
+    uint32_t    input_count;  /* 0..DESK_REGION_MAX */
+    desk_rect_t opaque[DESK_REGION_MAX];
+    desk_rect_t input[DESK_REGION_MAX];
+} desk_req_win_set_regions_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_set_regions_t) == 144, desk_req_win_set_regions_size);
+
+/* 0x0219 WIN_SET_TRANSFORM (v1.2): orthogonal compositor-side visual transform
+ * (translate, scale, opacity) with optional easing. Decouples visual animations
+ * (Expose, Dock fly-in, custom fade/pop) from logical window geometry. */
+typedef struct {
+    int32_t  win_id;
+    uint32_t flags;       /* DESK_TRANSFORM_EASE_* | DESK_TRANSFORM_RESET */
+    int32_t  tx;          /* visual X offset in px */
+    int32_t  ty;          /* visual Y offset in px */
+    int32_t  scale_x;     /* 16.16 fixed-point (DESK_FIXED_ONE = 1.0; 0 -> 1.0) */
+    int32_t  scale_y;     /* 16.16 fixed-point (DESK_FIXED_ONE = 1.0; 0 -> 1.0) */
+    uint32_t opacity;     /* 0..255 (255 = fully opaque) */
+    uint32_t duration_ms; /* 0 = immediate; capped by server (e.g. 2000ms) */
+} desk_req_win_set_transform_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_set_transform_t) == 32, desk_req_win_set_transform_size);
+
 /* 0x0300 POINTER_GRAB: persistent grab (popup menus etc.). While held, all
  * pointer events route to win_id regardless of pointer position. No reply
  * payload. */
@@ -633,6 +730,18 @@ typedef struct {
     uint32_t grab_id;     /* client cookie (echoed in gesture reserved/win_id=0) */
 } desk_req_gesture_grab_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_gesture_grab_t) == 16, desk_req_gesture_grab_size);
+
+/* 0x0305 INJECT_INPUT (v1.2, INPUT_INJECT/Shell): inject synthetic pointer,
+ * keyboard or touch input routed through the normal compositor pipeline. */
+typedef struct {
+    uint32_t kind;        /* DESK_INJECT_* */
+    uint32_t flags;       /* 0; reserved */
+    int32_t  a;
+    int32_t  b;
+    int32_t  c;
+    int32_t  d;
+} desk_req_inject_input_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_inject_input_t) == 24, desk_req_inject_input_size);
 
 /* 0x0400 CLIPBOARD_SET: variable-length message (DESK_MSG_FLAG_VARIABLE).
  * Payload: desk_req_clipboard_set_t followed by mime bytes (mime_len, no NUL)
@@ -744,6 +853,30 @@ typedef struct {
     char     text[DESK_MAX_IME_PREEDIT];
 } desk_req_ime_preedit_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_ime_preedit_t) == 80, desk_req_ime_preedit_size);
+
+/* 0x0800 CAPTURE_FRAME (v1.2, CAPTURE/Shell): capture full display
+ * (target_win_id <= 0) or a specific window surface into a freshly allocated
+ * SHM segment owned by the caller (caller shmat -> read -> shmdt). Optional
+ * max_w/max_h downscales the output (0 = native resolution). */
+typedef struct {
+    int32_t  target_win_id; /* <= 0 for full display, > 0 for specific window */
+    uint32_t display_index;
+    uint32_t flags;         /* DESK_CAPTURE_* */
+    uint32_t max_w;         /* 0 = native */
+    uint32_t max_h;         /* 0 = native */
+    uint32_t reserved;
+} desk_req_capture_frame_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_capture_frame_t) == 24, desk_req_capture_frame_size);
+
+typedef struct {
+    int32_t  shm_id;        /* caller attaches via shmat(), detaches via shmdt() */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;        /* DESK_FORMAT_XRGB8888 / DESK_FORMAT_ARGB8888 */
+    uint32_t flags;
+} desk_rep_capture_frame_t;
+DESK_STATIC_ASSERT(sizeof(desk_rep_capture_frame_t) == 24, desk_rep_capture_frame_size);
 
 /* ---- event payloads ------------------------------------------------------- */
 
@@ -991,6 +1124,26 @@ typedef struct {
 } desk_evt_text_input_state_t;
 DESK_STATIC_ASSERT(sizeof(desk_evt_text_input_state_t) == 32, desk_evt_text_input_state_size);
 
+/* DESK_EVT_DISPLAY_POWER (v1.2): broadcast when display power changes.
+ * 24 + 16 = 40 <= 128. */
+typedef struct {
+    uint32_t display_index;
+    uint32_t power_state;     /* DESK_POWER_* */
+    uint32_t reason;          /* 0 = client/shell, 1 = dev_cmd/powerd */
+    uint32_t reserved;
+} desk_evt_display_power_t;
+DESK_STATIC_ASSERT(sizeof(desk_evt_display_power_t) == 16, desk_evt_display_power_size);
+
+/* DESK_EVT_THEME_CHANGED (v1.2): broadcast when system theme / color scheme changes.
+ * 24 + 16 = 40 <= 128. */
+typedef struct {
+    uint32_t generation;      /* monotonically increasing theme generation */
+    uint32_t color_scheme;    /* DESK_COLOR_SCHEME_LIGHT / DARK */
+    uint32_t accent_argb;     /* active accent color (0xAARRGGBB) */
+    uint32_t reserved;
+} desk_evt_theme_changed_t;
+DESK_STATIC_ASSERT(sizeof(desk_evt_theme_changed_t) == 16, desk_evt_theme_changed_size);
+
 /* ---- event record ---------------------------------------------------------
  * One fixed-stride record in the client event ring (transport.h). The union
  * holds the payload of the event type in hdr.type; unused bytes are zero.
@@ -1001,6 +1154,8 @@ typedef union {
     desk_evt_win_state_t         win_state;
     desk_evt_win_info_t          win_info;
     desk_evt_display_changed_t   display_changed;
+    desk_evt_display_power_t     display_power;
+    desk_evt_theme_changed_t     theme_changed;
     desk_evt_frame_done_t        frame_done;
     desk_evt_pointer_enter_t     pointer_enter;
     desk_evt_pointer_motion_t    pointer_motion;

@@ -211,7 +211,7 @@ fn run_self_test() -> c_int {
     ));
 
     if let Some(desk) = DeskConn::connect("/dev/desk")
-        && let Some(surf) = desk.create_surface(w, h, surf_flag::OPAQUE)
+        && let Some(mut surf) = desk.create_surface(w, h, surf_flag::OPAQUE)
         && let Some(conf) = desk.create_window(
             &surf,
             win_type::NORMAL,
@@ -222,8 +222,8 @@ fn run_self_test() -> c_int {
             "nsh.selftest",
         )
     {
-        render_frame(&surf, &frame, &img_table, None);
-        desk.commit_surface(&surf, &[]);
+        render_frame(&surf, &frame, &img_table, None, None);
+        desk.commit_surface(&mut surf, &[]);
         desk.show_window(conf.win_id, true);
         klog_line("nsh: self-test window visible on /dev/desk");
         sleep_ms(3000);

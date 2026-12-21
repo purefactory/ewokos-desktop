@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/shm.h>
+#include <sys/time.h>
 
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfs.h>
@@ -40,18 +41,25 @@
 
 #include "desk.h"
 #include "gfx.h"
+#include "desk_cache.h"
+#include "desk_cursor.h"
+#include "desk_fx.h"
+#include "desk_mt.h"
+#include "desk_widget.h"
+#include "desk_anim.h"
+#include "dui/desk_simd.h"
 #include "dui/font.h"
 #include "dui/dui_draw.h"
 #include "dui/theme.h"
 #include "desk/theme.h"
 
-#define MAX_CONNS        16
-#define MAX_SURFACES     128
-#define MAX_WINDOWS      128
+#define MAX_CONNS        64
+#define MAX_SURFACES     256
+#define MAX_WINDOWS      192
 #define MAX_SUBSURFACES  DESK_MAX_SUBSURFACES
 #define RING_SLOTS       64
-#define FRAME_MS_ACTIVE  4       /* up to 250 Hz / crisp 120 fps subsurface pacing */
-#define FRAME_MS_IDLE    10      /* 100 Hz idle pacing */
+#define FRAME_US_ACTIVE  2000u   /* up to 500 Hz active wakeup -> jitter-free 120-240 fps pacing */
+#define FRAME_US_IDLE    10000u  /* 100 Hz idle pacing */
 /* Theme tokens (spec §5): cached once at startup from <dui/theme.h>
  * (compiled-in macos-light fallbacks live in include/desk/theme.h). Drawing
  * code reads g_th only — no colour literals below except alpha helpers. */
@@ -76,18 +84,37 @@ typedef struct {
 } desk_theme_t;
 
 static desk_theme_t g_th;
+static uint32_t g_scale = 2000;
+
+/* Compute default logical HiDPI scale (milli-units: 2000 = 2.0x, 1500 = 1.5x,
+ * 1000 = 1.0x) from physical display geometry so every display lands in a
+ * consistent logical desktop workspace (~1067..1440 pt wide). */
+static uint32_t default_scale_for_mode(int32_t w, int32_t h) {
+    int32_t max_side = (w > h) ? w : h;
+    if (max_side >= 2200) return 2000u;
+    if (max_side >= 1600) return 1500u;
+    return 1000u;
+}
+
+/* Theme JSON pixel tokens are authored at the 2.0x Retina baseline (2000);
+ * scale them proportionally for the active g_scale. */
+static inline int32_t scale_tok_px(int32_t px2x) {
+    if (px2x <= 0) return px2x;
+    int32_t v = (int32_t)(((int64_t)px2x * (int64_t)g_scale + 1000) / 2000);
+    return v > 0 ? v : 1;
+}
 
 static void theme_apply_tokens(void) {
     const char* name = dui_theme_name();
     if (name != NULL && name[0] != 0)
-        klog("theme: loaded %s\n", name);
+        klog("theme: loaded %s (scale=%u.%02ux)\n", name, g_scale / 1000u, (g_scale % 1000u) / 10u);
     else
-        klog("theme: defaults\n");
+        klog("theme: defaults (scale=%u.%02ux)\n", g_scale / 1000u, (g_scale % 1000u) / 10u);
 
-    g_th.title_h  = dui_theme_px(T_TOK_TITLE_H);
+    g_th.title_h  = scale_tok_px(dui_theme_px(T_TOK_TITLE_H));
     g_th.win_border = dui_theme_px(T_TOK_WIN_BORDER);
-    g_th.win_radius = dui_theme_px(T_TOK_WIN_RADIUS);
-    if (g_th.title_h < 20) g_th.title_h = T_TITLE_H;
+    g_th.win_radius = scale_tok_px(dui_theme_px(T_TOK_WIN_RADIUS));
+    if (g_th.title_h < 22) g_th.title_h = 22;
     if (g_th.win_border < 0) g_th.win_border = T_WIN_BORDER;
     if (g_th.win_radius < 0) g_th.win_radius = T_WIN_RADIUS;
     g_th.title_active_top = dui_theme_color(T_TOK_TITLEBAR_ACTIVE_TOP);
@@ -101,8 +128,8 @@ static void theme_apply_tokens(void) {
     g_th.win_border_outer = dui_theme_color(T_TOK_WIN_BORDER_OUTER);
     g_th.win_border_inner = dui_theme_color(T_TOK_WIN_BORDER_INNER);
     g_th.shadow_color = dui_theme_color(T_TOK_WIN_SHADOW_COLOR);
-    g_th.shadow_blur = dui_theme_px(T_TOK_WIN_SHADOW_BLUR);
-    g_th.shadow_dy = dui_theme_px(T_TOK_WIN_SHADOW_DY);
+    g_th.shadow_blur = scale_tok_px(dui_theme_px(T_TOK_WIN_SHADOW_BLUR));
+    g_th.shadow_dy = scale_tok_px(dui_theme_px(T_TOK_WIN_SHADOW_DY));
     g_th.shadow_alpha_active = dui_theme_px(T_TOK_WIN_SHADOW_ACTIVE_ALPHA);
     g_th.shadow_alpha_inactive = dui_theme_px(T_TOK_WIN_SHADOW_INACTIVE_ALPHA);
     g_th.tl_close = dui_theme_color(T_TOK_TRAFFIC_CLOSE);
@@ -117,18 +144,22 @@ static void theme_apply_tokens(void) {
     g_th.tl_disabled_ring = dui_theme_color(T_TOK_TRAFFIC_DISABLED_RING);
     g_th.tl_glyph = dui_theme_color(T_TOK_TRAFFIC_GLYPH);
     g_th.tl_highlight = dui_theme_color(T_TOK_TRAFFIC_HIGHLIGHT);
-    g_th.tl_d = dui_theme_px(T_TOK_TRAFFIC_D);
-    g_th.tl_pitch = dui_theme_px(T_TOK_TRAFFIC_PITCH);
-    g_th.tl_pad = dui_theme_px(T_TOK_TRAFFIC_PAD);
-    g_th.tl_hit = dui_theme_px(T_TOK_TRAFFIC_HIT);
+    g_th.tl_d = scale_tok_px(dui_theme_px(T_TOK_TRAFFIC_D));
+    if (g_th.tl_d < 10) g_th.tl_d = 10;
+    g_th.tl_pitch = scale_tok_px(dui_theme_px(T_TOK_TRAFFIC_PITCH));
+    if (g_th.tl_pitch < g_th.tl_d + 4) g_th.tl_pitch = g_th.tl_d + 4;
+    g_th.tl_pad = scale_tok_px(dui_theme_px(T_TOK_TRAFFIC_PAD));
+    g_th.tl_hit = scale_tok_px(dui_theme_px(T_TOK_TRAFFIC_HIT));
+    if (g_th.tl_hit < g_th.tl_d + 4) g_th.tl_hit = g_th.tl_d + 4;
     g_th.tl_hover_pct = dui_theme_px(T_TOK_TRAFFIC_HOVER_PCT);
     g_th.tl_glyph_alpha_disabled = dui_theme_px(T_TOK_TRAFFIC_GLYPH_DISABLED_ALPHA);
-    g_th.title_font_px = dui_theme_px(T_TOK_TEXT_TITLE_PX);
+    g_th.title_font_px = scale_tok_px(dui_theme_px(T_TOK_TEXT_TITLE_PX));
     if (g_th.title_font_px < DUI_FONT_MIN_PX) g_th.title_font_px = DUI_FONT_MIN_PX;
     const char* tf = dui_theme_str(T_TOK_FONT_UI, "title");
     snprintf(g_th.title_font, sizeof(g_th.title_font), "%s", tf != NULL ? tf : "title");
-    g_th.menubar_h = dui_theme_px("--shell-menubar-height");
-    if (g_th.menubar_h <= 0) g_th.menubar_h = T_MENUBAR_H;
+    int32_t mb_raw = dui_theme_px("--shell-menubar-height");
+    g_th.menubar_h = (mb_raw > 0) ? scale_tok_px(mb_raw * 2) : scale_tok_px(T_MENUBAR_H * 2);
+    if (g_th.menubar_h < 20) g_th.menubar_h = 20;
 }
 
 static void theme_load(void) {
@@ -148,6 +179,7 @@ typedef struct {
     bool used;
     int fd;
     int main_pid;
+    int32_t uid;            /* v1.2: owner uid for privileged role gating */
     uint32_t uuid;
     bool hello_ok;
     uint32_t version;
@@ -157,9 +189,16 @@ typedef struct {
     uint32_t ring_size;
     uint32_t evt_node;
     uint32_t caps;          /* effective server caps advertised at HELLO */
+    uint32_t caps_hi;       /* v1.2: extended server caps (DESK_CAP2_*) */
     bool subscribed;        /* WIN_SUBSCRIBE active (v0.2) */
     uint32_t sub_filter;    /* DESK_WIN_LIST_* filter for WIN_INFO */
     bool resync;            /* pushing a RESYNC marker (guards recursion) */
+    /* v1.2: per-connection reusable screen-capture SHM (zero-alloc hot path,
+     * automatically reclaimed after idle timeout or disconnect) */
+    int32_t cap_shm_id;
+    uint32_t* cap_shm_px;
+    uint32_t cap_shm_bytes;
+    uint64_t cap_shm_last_us;
 } conn_t;
 
 typedef struct {
@@ -183,6 +222,7 @@ typedef struct {
     int32_t snap_shm_id;
     uint32_t* snap;
     bool snap_valid;
+    bool committed;
     int32_t bound_win;
     int32_t bound_subsurf;
     bool pending_frame;
@@ -227,6 +267,31 @@ typedef struct {
     int32_t strut_size;          /* pixels reserved from strut_edge */
     uint8_t info_vis[2];         /* last WIN_INFO set membership per filter
                                   * mode: [0] default, [1] INCLUDE_ALL */
+    /* v1.2: atomic configure, size hints, backdrop blur, opaque/input regions */
+    uint32_t acked_epoch;
+    int32_t min_w, min_h;
+    int32_t max_w, max_h;
+    int32_t step_w, step_h;
+    uint32_t backdrop_style;     /* DESK_BACKDROP_* */
+    uint32_t backdrop_radius;
+    uint32_t backdrop_tint;
+    uint32_t backdrop_corner;
+    uint32_t opaque_count;
+    desk_rect_t opaque_rects[DESK_REGION_MAX];
+    bool has_input_region;
+    uint32_t input_count;
+    desk_rect_t input_rects[DESK_REGION_MAX];
+    desk_anim_state_t anim;      /* v1.2: logical-vs-visual transform/animation */
+    bool has_committed;          /* true after first SURFACE_COMMIT */
+    bool pending_open_anim;      /* trigger macOS open animation on first commit */
+    uint32_t* title_snap;        /* persistent cached native titlebar pixels */
+    int32_t title_snap_w;
+    int32_t title_snap_h;
+    uint64_t title_snap_key;     /* hash of width/focus/hover/press/theme/title */
+    uint32_t* resize_snap;       /* last committed frame kept until resized surface commits */
+    uint32_t resize_snap_w;
+    uint32_t resize_snap_h;
+    bool resize_snap_alpha;
 } win_t;
 
 typedef struct {
@@ -245,19 +310,113 @@ static server_t g_srv;
 
 /* v1.1 hardware /dev/g2d capability probe cached at startup. */
 static bool     g_g2d_available = false;
+static bool     g_g2d_blit_supported = true;
 static uint32_t g_gpu_version = 0;
 static uint32_t g_gpu_clock_hz = 0;
 static bool     g_pgl_3d_available = false;
+static uint32_t g_g2d_blits = 0;
+static uint32_t g_cpu_blits = 0;
+
+/* v1.2 display power, global cursor visibility, theme generation, uptime. */
+static uint32_t g_power_state = DESK_POWER_ON;
+static bool     g_power_blank_pending = false;
+static bool     g_cursor_visible = true;
+static uint32_t g_theme_generation = 1;
+static volatile bool g_theme_reload_requested = false;
+static uint32_t g_color_scheme = DESK_COLOR_SCHEME_DARK;
+static uint32_t g_accent_argb = 0xFF0A84FFu;
+static uint64_t g_start_ms = 0;
 
 static pthread_mutex_t g_lock;
+static pthread_cond_t  g_wake_cond;
+static uint64_t        g_last_activity_us = 0;
 
 /* display / framebuffer */
 static display_t g_display;
 static graph_t* g_disp_graph;
+static uint32_t* g_cpu_fb = NULL;
+static size_t    g_cpu_fb_cap = 0;
 static gfx_t g_fb;
 static int32_t g_w, g_h;
+static uint32_t g_wp_gen = 1;
+
+typedef struct {
+    uint64_t frames;
+    uint64_t compose_us;
+    uint64_t backdrop_us;
+    uint64_t shadow_us;
+    uint64_t blit_us;
+    uint64_t flush_us;
+    uint64_t max_frame_us;
+    uint64_t wp_blur_hits;
+    uint64_t live_blur_hits;
+} desk_perf_t;
+
+static desk_perf_t g_perf;
+
+static inline uint64_t perf_now_us(void) {
+    uint64_t ns = 0;
+    if (kernel_tic_nsec(&ns) == 0)
+        return ns / 1000ull;
+    return kernel_tic_ms(0) * 1000ull;
+}
+
+static void init_fb_buffers(void) {
+    /* On QEMU virt software ramfb (g_gpu_version == 0), fbdisplayd maps the
+     * display SHM as write-back cached RAM. Composing directly into
+     * g_disp_graph->buffer saves a 22.7 MiB shadow framebuffer and eliminates
+     * sync_cpu_fb_to_disp() completely. Keep g_cpu_fb only for hardware GPUs
+     * whose display SHM may be uncached (SHM_NOCACHE). */
+    if (g_gpu_version == 0 && g_disp_graph != NULL && g_disp_graph->buffer != NULL) {
+        if (g_cpu_fb != NULL) {
+            free(g_cpu_fb);
+            g_cpu_fb = NULL;
+            g_cpu_fb_cap = 0;
+        }
+        gfx_init(&g_fb, g_disp_graph->buffer, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
+        desk_fx_wp_invalidate();
+        return;
+    }
+
+    size_t npix = (size_t)g_w * (size_t)g_h;
+    if (npix > g_cpu_fb_cap) {
+        uint32_t* nb = (uint32_t*)realloc(g_cpu_fb, npix * sizeof(uint32_t));
+        if (nb != NULL) {
+            g_cpu_fb = nb;
+            g_cpu_fb_cap = npix;
+        }
+    }
+    uint32_t* target = (g_cpu_fb != NULL) ? g_cpu_fb : g_disp_graph->buffer;
+    gfx_init(&g_fb, target, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
+    desk_fx_wp_invalidate();
+}
+
+static void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if (g_cpu_fb == NULL || g_disp_graph == NULL || g_disp_graph->buffer == NULL)
+        return;
+    if (g_cpu_fb == g_disp_graph->buffer)
+        return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_w) x1 = g_w;
+    if (y1 > g_h) y1 = g_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    uint32_t* dst_base = g_disp_graph->buffer;
+    if (x0 == 0 && x1 == g_w) {
+        size_t off = (size_t)y0 * (size_t)g_w;
+        size_t bytes = (size_t)(y1 - y0) * (size_t)g_w * 4u;
+        desk_simd_memcpy(dst_base + off, g_cpu_fb + off, bytes);
+    } else {
+        size_t row_bytes = (size_t)(x1 - x0) * 4u;
+        for (int32_t y = y0; y < y1; y++) {
+            size_t off = (size_t)y * (size_t)g_w + (size_t)x0;
+            desk_simd_memcpy(dst_base + off, g_cpu_fb + off, row_bytes);
+        }
+    }
+}
 static desk_rotation_t g_rotation = DESK_ROTATE_0;
-static uint32_t g_scale = 1000;
+/* g_scale is declared above theme_apply_tokens() */
 static bool g_has_touch = false;
 static desk_shape_t g_shape;
 static bool g_shape_nonrect;
@@ -283,8 +442,14 @@ static bool g_frames_pending;
 static inline int32_t i_min2(int32_t a, int32_t b) { return a < b ? a : b; }
 static inline int32_t i_max2(int32_t a, int32_t b) { return a > b ? a : b; }
 
+static inline void wake_compositor_locked(void) {
+    g_last_activity_us = perf_now_us();
+    pthread_cond_signal(&g_wake_cond);
+}
+
 static void damage_all(void) {
     g_damage_all = true;
+    wake_compositor_locked();
 }
 
 static bool rects_touch(const desk_rect_t* a, const desk_rect_t* b) {
@@ -299,7 +464,10 @@ static void rect_union(desk_rect_t* a, const desk_rect_t* b) {
 }
 
 static void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (g_damage_all) return;
+    if (g_damage_all) {
+        wake_compositor_locked();
+        return;
+    }
     int32_t x0 = i_max2(x, 0), y0 = i_max2(y, 0);
     int32_t x1 = i_min2(x + w, g_w), y1 = i_min2(y + h, g_h);
     if (x0 >= x1 || y0 >= y1) return;
@@ -315,15 +483,18 @@ static void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
             if (i == g_damage_n) i = j;
             j = -1;
         }
+        wake_compositor_locked();
         return;
     }
     if (g_damage_n < DAMAGE_MAX) {
         g_damage[g_damage_n++] = r;
+        wake_compositor_locked();
         return;
     }
     for (int i = 1; i < g_damage_n; i++) rect_union(&g_damage[0], &g_damage[i]);
     rect_union(&g_damage[0], &r);
     g_damage_n = 1;
+    wake_compositor_locked();
 }
 
 /* pointer / keyboard state */
@@ -337,9 +508,19 @@ static win_t* g_focus_win;
 static bool g_dragging;
 static win_t* g_drag_win;
 static int32_t g_drag_dx, g_drag_dy;
+static bool g_drag_dirty;
+static bool g_drag_drawn_valid;
+static desk_rect_t g_drag_drawn_rect;
 static uint64_t g_last_title_click_ms;
 static int32_t g_last_title_click_x, g_last_title_click_y;
 static win_t* g_last_title_win;
+/* macOS traffic-light press-and-release tracking (darken on press, act on release) */
+static win_t* g_tl_press_win;
+static int g_tl_press_part;
+/* Desktop widget floating mini-bar hover & circular close press tracking */
+static win_t* g_widget_hover_win;
+static bool   g_widget_close_hover;
+static win_t* g_widget_close_win;
 /* drag started from a maximized titlebar: restore on the first motion */
 static bool g_drag_from_max;
 static int32_t g_drag_max_offx, g_drag_max_offy, g_drag_max_outer_w;
@@ -434,6 +615,7 @@ static desk_rect_t work_area(void);
 
 static bool is_decorated(const win_t* w) {
     return (w->flags & DESK_WIN_FLAG_DECORATED) != 0 &&
+           w->state != DESK_WIN_STATE_FULLSCREEN &&
            (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG);
 }
 
@@ -653,7 +835,7 @@ static void fill_display_desc(desk_display_t* d) {
     d->scale = g_scale;
     d->dpi_x = (96u * g_scale) / 1000u;
     d->dpi_y = (96u * g_scale) / 1000u;
-    d->refresh_hz = 60;
+    d->refresh_hz = 120;
     d->flags = DESK_DISPLAY_FLAG_PRIMARY | (g_has_touch ? DESK_DISPLAY_FLAG_TOUCH : 0u);
     d->shape = g_shape;
     strncpy(d->name, "ewokos-desk", DESK_DISPLAY_NAME_MAX - 1);
@@ -715,6 +897,19 @@ static bool conn_can(const conn_t* c, uint32_t cap) {
     if (c == NULL || !c->hello_ok)
         return false;
     return (c->caps & cap) != 0;
+}
+
+static bool conn_can2(const conn_t* c, uint32_t cap2) {
+    if (c == NULL || !c->hello_ok)
+        return false;
+    return (c->caps_hi & cap2) != 0;
+}
+
+static bool conn_is_privileged(const conn_t* c) {
+    if (c == NULL)
+        return false;
+    /* root (0) or sys (1) are trusted system services on EwokOS. */
+    return c->uid <= 1;
 }
 
 static void fill_win_info(const win_t* w, desk_win_info_t* info) {
@@ -843,6 +1038,59 @@ static bool conn_is_shell(const conn_t* c) {
     return conn_has_panel(c);
 }
 
+static bool conn_can_capture(const conn_t* c) {
+    if (c == NULL || !c->hello_ok)
+        return false;
+    return (c->conn_flags & DESK_CONN_FLAG_CAPTURE) != 0 || conn_is_shell(c);
+}
+
+static bool conn_can_inject(const conn_t* c) {
+    if (c == NULL || !c->hello_ok)
+        return false;
+    return (c->conn_flags & DESK_CONN_FLAG_INPUT_INJECT) != 0 || conn_is_shell(c);
+}
+
+static void broadcast_display_power(uint32_t state, uint32_t reason) {
+    desk_evt_display_power_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.display_index = 0;
+    ev.power_state = state;
+    ev.reason = reason;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        conn_t* c = &g_srv.conns[i];
+        if (c->used && c->hello_ok && conn_can2(c, DESK_CAP2_DISPLAY_POWER))
+            conn_push_event(c, DESK_EVT_DISPLAY_POWER, &ev, sizeof(ev), 0);
+    }
+}
+
+static void set_display_power(uint32_t state, uint32_t reason) {
+    if (state > DESK_POWER_OFF)
+        return;
+    if (g_power_state == state)
+        return;
+    g_power_state = state;
+    if (state == DESK_POWER_OFF) {
+        g_power_blank_pending = true;
+    } else {
+        g_power_blank_pending = false;
+        damage_all();
+    }
+    broadcast_display_power(state, reason);
+}
+
+static void broadcast_theme_changed(void) {
+    desk_evt_theme_changed_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.generation = g_theme_generation;
+    ev.color_scheme = g_color_scheme;
+    ev.accent_argb = g_accent_argb;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        conn_t* c = &g_srv.conns[i];
+        if (c->used && c->hello_ok && conn_can2(c, DESK_CAP2_THEME_EVENTS))
+            conn_push_event(c, DESK_EVT_THEME_CHANGED, &ev, sizeof(ev), 0);
+    }
+}
+
 static conn_t* find_ime_conn(void) {
     if (g_ime_conn != NULL && g_ime_conn->used && g_ime_conn->hello_ok)
         return g_ime_conn;
@@ -911,8 +1159,9 @@ static bool win_is_ancestor(int32_t maybe_ancestor_id, int32_t win_id) {
 
 static uint32_t eff_flags(uint32_t type, uint32_t req) {
     uint32_t f = req & DESK_WIN_FLAG_CLIENT_MASK;
-    if (type == DESK_WIN_TYPE_DESKTOP || type == DESK_WIN_TYPE_PANEL ||
-            type == DESK_WIN_TYPE_TOOLTIP || type == DESK_WIN_TYPE_NOTIFICATION) {
+    if (type == DESK_WIN_TYPE_DESKTOP || type == DESK_WIN_TYPE_WIDGET ||
+            type == DESK_WIN_TYPE_PANEL || type == DESK_WIN_TYPE_TOOLTIP ||
+            type == DESK_WIN_TYPE_NOTIFICATION) {
         f &= ~(DESK_WIN_FLAG_DECORATED | DESK_WIN_FLAG_RESIZABLE |
                DESK_WIN_FLAG_MAXIMIZABLE | DESK_WIN_FLAG_MINIMIZABLE);
     }
@@ -920,7 +1169,7 @@ static uint32_t eff_flags(uint32_t type, uint32_t req) {
             type == DESK_WIN_TYPE_TOOLTIP || type == DESK_WIN_TYPE_NOTIFICATION)
         f |= DESK_WIN_FLAG_NO_FOCUS;
     if (type == DESK_WIN_TYPE_POPUP || type == DESK_WIN_TYPE_TOOLTIP ||
-            type == DESK_WIN_TYPE_PANEL) {
+            type == DESK_WIN_TYPE_PANEL || type == DESK_WIN_TYPE_WIDGET) {
         if ((req & DESK_WIN_FLAG_POSITION_FIXED) == 0)
             f &= ~DESK_WIN_FLAG_POSITION_FIXED;
     } else {
@@ -1054,6 +1303,10 @@ static void win_emit_state(win_t* w) {
 
 /* Core state transition. Idempotent (returns without any event when the
  * requested state is already in effect). Returns DESK_OK / DESK_ERR_INVAL. */
+static void win_free_title_snap(win_t* w);
+static void win_capture_title_snap(win_t* w);
+static void find_dock_genie_target(const win_t* w, desk_rect_t* out);
+
 static int32_t win_change_state(win_t* w, uint32_t req) {
     if (w == NULL)
         return DESK_ERR_NOSUCH;
@@ -1091,15 +1344,32 @@ static int32_t win_change_state(win_t* w, uint32_t req) {
 
     if (ns == DESK_WIN_STATE_MINIMIZED) {
         bool had_focus = (g_focus_win == w);
+        bool animate = w->mapped &&
+                (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG);
+        desk_rect_t g_src, g_dst;
+        if (animate) {
+            if (desk_anim_is_zoom(&w->anim))
+                desk_anim_zoom_rect(&w->anim, &g_src);
+            else if (is_decorated(w))
+                win_outer_rect(w, &g_src);
+            else {
+                g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+            }
+            find_dock_genie_target(w, &g_dst);
+            win_capture_title_snap(w);
+        }
         w->prev_state = old;
         w->state = DESK_WIN_STATE_MINIMIZED;
-        w->mapped = false;          /* unmapped: no composition, no hit test */
+        w->mapped = false;          /* unmapped: no hit test / focus */
         w->epoch++;
         if (had_focus) {
             w->focused = false;
             release_lock_grab(w);
             win_send_simple(w, DESK_EVT_WIN_FOCUS_OUT, 0);
             g_focus_win = NULL;
+        }
+        if (animate) {
+            desk_anim_start_genie(&w->anim, true, &g_src, &g_dst, 420u, kernel_tic_ms(0));
         }
         win_emit_state(w);
         win_send_configure(w);
@@ -1108,6 +1378,20 @@ static int32_t win_change_state(win_t* w, uint32_t req) {
             focus_next();
         damage_all();
         return DESK_OK;
+    }
+
+    bool animate_zoom = !was_minimized && w->mapped &&
+            (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG);
+    desk_rect_t zoom_from = { 0, 0, 0, 0 };
+    if (animate_zoom) {
+        if (desk_anim_is_zoom(&w->anim)) {
+            desk_anim_zoom_rect(&w->anim, &zoom_from);
+        } else if (is_decorated(w)) {
+            win_outer_rect(w, &zoom_from);
+        } else {
+            zoom_from.x = w->x; zoom_from.y = w->y;
+            zoom_from.w = w->w; zoom_from.h = w->h;
+        }
     }
 
     if (ns == DESK_WIN_STATE_MAXIMIZED || ns == DESK_WIN_STATE_FULLSCREEN) {
@@ -1127,6 +1411,19 @@ static int32_t win_change_state(win_t* w, uint32_t req) {
             w->has_restore = false;
         }
     }
+    if (animate_zoom) {
+        desk_rect_t zoom_to;
+        if (is_decorated(w)) {
+            win_outer_rect(w, &zoom_to);
+        } else {
+            zoom_to.x = w->x; zoom_to.y = w->y;
+            zoom_to.w = w->w; zoom_to.h = w->h;
+        }
+        if (zoom_from.x != zoom_to.x || zoom_from.y != zoom_to.y ||
+                zoom_from.w != zoom_to.w || zoom_from.h != zoom_to.h) {
+            desk_anim_start_zoom(&w->anim, &zoom_from, &zoom_to, 260u, kernel_tic_ms(0));
+        }
+    }
     w->epoch++;
     if (was_minimized)
         win_raise(w);
@@ -1136,6 +1433,20 @@ static int32_t win_change_state(win_t* w, uint32_t req) {
     if (was_minimized && (w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0 &&
             (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG))
         set_focus(w);
+    if (was_minimized && (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG)) {
+        desk_rect_t g_src, g_dst;
+        if (is_decorated(w))
+            win_outer_rect(w, &g_src);
+        else {
+            g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+        }
+        if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
+            g_dst = w->anim.genie_dst;
+        else
+            find_dock_genie_target(w, &g_dst);
+        win_capture_title_snap(w);
+                    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
+    }
     damage_all();
     return DESK_OK;
 }
@@ -1148,12 +1459,14 @@ typedef struct {
     uint32_t edges; /* DESK_EDGE_* mask when part == HIT_RESIZE */
 } hit_t;
 
-#define HIT_CONTENT  0
-#define HIT_TITLE    1
-#define HIT_CLOSE    2
-#define HIT_MAXIMIZE 3
-#define HIT_MINIMIZE 4
-#define HIT_RESIZE   5
+#define HIT_CONTENT      0
+#define HIT_TITLE        1
+#define HIT_CLOSE        2
+#define HIT_MAXIMIZE     3
+#define HIT_MINIMIZE     4
+#define HIT_RESIZE       5
+#define HIT_WIDGET_BAR   6
+#define HIT_WIDGET_CLOSE 7
 
 #define RESIZE_OUTER_PAD 5
 #define RESIZE_INNER_PAD 4
@@ -1253,6 +1566,96 @@ static bool rr_contains(const desk_rect_t* r, int32_t radius, int32_t x, int32_t
     return dx * dx + dy * dy <= (2 * rad) * (2 * rad);
 }
 
+static inline const uint32_t* surface_front_pixels(const surface_t* s);
+
+static bool win_has_widget_bar(const win_t* w) {
+    return w != NULL && w->used && w->mapped &&
+           w->type == DESK_WIN_TYPE_WIDGET &&
+           (w->flags & (DESK_WIN_FLAG_NO_WIDGET_BAR | DESK_WIN_FLAG_NO_INPUT)) == 0 &&
+           w->state != DESK_WIN_STATE_FULLSCREEN;
+}
+
+static bool widget_bar_visible(const win_t* w) {
+    if (!win_has_widget_bar(w))
+        return false;
+    return w->focused ||
+           g_widget_hover_win == w ||
+           (g_dragging && g_drag_win == w) ||
+           g_widget_close_win == w;
+}
+
+static void widget_bar_layout_for(const win_t* w, desk_widget_layout_t* out) {
+    desk_rect_t wr = { w->x, w->y, w->w, w->h };
+    desk_rect_t wa = work_area();
+    desk_widget_compute_layout(&wr, &wa, out);
+}
+
+static void damage_widget_bar(const win_t* w) {
+    if (w == NULL || !w->used || w->type != DESK_WIN_TYPE_WIDGET)
+        return;
+    desk_widget_layout_t lo;
+    widget_bar_layout_for(w, &lo);
+    damage_rect(lo.damage.x, lo.damage.y, lo.damage.w, lo.damage.h);
+}
+
+/* Pixel-accurate hit test for windows: explicit input_region takes precedence;
+ * for alpha DESK_WIN_TYPE_WIDGET windows without an explicit input_region,
+ * automatically pass through near-transparent pixels (alpha < 16) so irregular
+ * shapes work with zero boilerplate. */
+static bool win_input_contains(const win_t* w, int32_t x, int32_t y) {
+    int32_t lx = x - w->x;
+    int32_t ly = y - w->y;
+    if (w->has_input_region) {
+        for (uint32_t i = 0; i < w->input_count; i++) {
+            if (rect_contains(&w->input_rects[i], lx, ly))
+                return true;
+        }
+        return false;
+    }
+    if (w->type == DESK_WIN_TYPE_WIDGET && w->w > 0 && w->h > 0) {
+        if (lx < 0 || ly < 0 || lx >= w->w || ly >= w->h)
+            return false;
+        const surface_t* s = find_surface(w->surface_id);
+        if (s != NULL && (s->flags & DESK_SURFACE_FLAG_OPAQUE) == 0 &&
+                s->format != DESK_FORMAT_NV12 && s->w > 0u && s->h > 0u) {
+            const uint32_t* px = surface_front_pixels(s);
+            if (px != NULL) {
+                uint32_t sx = ((uint32_t)lx * s->w) / (uint32_t)w->w;
+                uint32_t sy = ((uint32_t)ly * s->h) / (uint32_t)w->h;
+                if (sx >= s->w) sx = s->w - 1u;
+                if (sy >= s->h) sy = s->h - 1u;
+                uint32_t sp = px[sy * (s->stride / 4u) + sx];
+                return (sp >> 24) >= 16u;
+            }
+        }
+    }
+    return true;
+}
+
+static bool win_is_visually_transformed(const win_t* w) {
+    return w != NULL && (w->anim.tx != 0 || w->anim.ty != 0 ||
+            w->anim.sx != DESK_FIXED_ONE || w->anim.sy != DESK_FIXED_ONE);
+}
+
+/* Map a physical screen point (gx, gy) back into window `w`'s logical screen
+ * coordinate space when a v1.2 visual transform (e.g. Mission Control tile) is
+ * active so clicks & hover hit scaled/translated widgets accurately. */
+static void win_unmap_point(const win_t* w, int32_t gx, int32_t gy,
+        int32_t* out_x, int32_t* out_y) {
+    if (!win_is_visually_transformed(w)) {
+        *out_x = gx;
+        *out_y = gy;
+        return;
+    }
+    desk_rect_t logical = { w->x, w->y, w->w, w->h };
+    desk_rect_t vr;
+    desk_anim_visual_rect(&w->anim, &logical, &vr);
+    int64_t rx = (int64_t)(gx - vr.x) * (int64_t)logical.w;
+    int64_t ry = (int64_t)(gy - vr.y) * (int64_t)logical.h;
+    *out_x = logical.x + (int32_t)(rx / (vr.w > 0 ? vr.w : 1));
+    *out_y = logical.y + (int32_t)(ry / (vr.h > 0 ? vr.h : 1));
+}
+
 static hit_t hit_at(int32_t x, int32_t y) {
     hit_t res = { NULL, HIT_CONTENT, 0 };
     win_t* cand[MAX_WINDOWS];
@@ -1260,12 +1663,28 @@ static hit_t hit_at(int32_t x, int32_t y) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         win_t* w = &g_srv.wins[i];
         if (!w->used || !w->mapped) continue;
+        if (w->anim.opacity == 0u) continue;
         if (find_surface(w->surface_id) == NULL) continue;
+        if (win_is_visually_transformed(w)) {
+            desk_rect_t logical = { w->x, w->y, w->w, w->h };
+            desk_rect_t vr;
+            desk_anim_visual_rect(&w->anim, &logical, &vr);
+            if (rect_contains(&vr, x, y))
+                cand[n++] = w;
+            continue;
+        }
         desk_rect_t outer;
         win_outer_rect(w, &outer);
         bool in_outer = is_decorated(w) ? rr_contains(&outer, WIN_RADIUS, x, y)
                                         : rect_contains(&outer, x, y);
-        if (in_outer || resize_edges_at(w, x, y) != 0)
+        bool in_wbar = false;
+        if (!in_outer && widget_bar_visible(w)) {
+            desk_widget_layout_t wlo;
+            widget_bar_layout_for(w, &wlo);
+            int wh = desk_widget_hit_bar(&wlo, x, y);
+            in_wbar = (wh == DESK_WIDGET_HIT_CLOSE || wh == DESK_WIDGET_HIT_DRAG);
+        }
+        if (in_outer || in_wbar || resize_edges_at(w, x, y) != 0)
             cand[n++] = w;
     }
     /* sort topmost first: higher layer first, then higher z */
@@ -1284,6 +1703,13 @@ static hit_t hit_at(int32_t x, int32_t y) {
     }
     for (int i = 0; i < n; i++) {
         win_t* w = cand[i];
+        if (win_is_visually_transformed(w)) {
+            int32_t lx, ly;
+            win_unmap_point(w, x, y, &lx, &ly);
+            if (w->has_input_region && !win_input_contains(w, lx, ly))
+                continue;
+            res.win = w; res.part = HIT_CONTENT; res.edges = 0; return res;
+        }
         if (is_decorated(w)) {
             /* hit priority: CLOSE > MINIMIZE > MAXIMIZE > resize edges > titlebar > content.
              * Disabled buttons still swallow the hit so drag/resize never
@@ -1307,10 +1733,25 @@ static hit_t hit_at(int32_t x, int32_t y) {
                 res.win = w; res.part = HIT_TITLE; res.edges = 0; return res;
             }
         }
+        if (widget_bar_visible(w)) {
+            desk_widget_layout_t wlo;
+            widget_bar_layout_for(w, &wlo);
+            int wh = desk_widget_hit_bar(&wlo, x, y);
+            if (wh == DESK_WIDGET_HIT_CLOSE) {
+                res.win = w; res.part = HIT_WIDGET_CLOSE; res.edges = 0; return res;
+            }
+            if (wh == DESK_WIDGET_HIT_DRAG) {
+                res.win = w; res.part = HIT_WIDGET_BAR; res.edges = 0; return res;
+            }
+        }
         desk_rect_t content = { w->x, w->y, w->w, w->h };
         if (rect_contains(&content, x, y)) {
+            if (!win_input_contains(w, x, y))
+                continue;
             res.win = w; res.part = HIT_CONTENT; res.edges = 0; return res;
         }
+        if (w->has_input_region && !win_input_contains(w, x, y))
+            continue;
         res.win = w; res.part = HIT_TITLE; res.edges = 0; return res;
     }
     return res;
@@ -1331,36 +1772,126 @@ static win_t* pointer_target_at(int32_t x, int32_t y) {
 
 /* Everything a window paints: its frame and shadow when decorated. */
 static void win_extent(const win_t* w, desk_rect_t* r) {
-    if (!is_decorated(w)) {
-        r->x = w->x; r->y = w->y; r->w = w->w; r->h = w->h;
+    if (desk_anim_is_genie(&w->anim)) {
+        desk_anim_genie_bounds(&w->anim, NULL, NULL, NULL, r);
         return;
     }
-    int32_t blur = g_th.shadow_blur > 0 ? g_th.shadow_blur : 0;
-    int32_t dy = g_th.shadow_dy;
-    r->x = w->x - WIN_BORDER - blur;
-    r->y = w->y - TITLE_H - blur + (dy < 0 ? dy : 0);
-    r->w = w->w + 2 * WIN_BORDER + 2 * blur;
-    r->h = w->h + TITLE_H + WIN_BORDER + 2 * blur + (dy < 0 ? -dy : dy);
+    if (desk_anim_is_zoom(&w->anim)) {
+        desk_rect_t vr;
+        desk_anim_zoom_rect(&w->anim, &vr);
+        int32_t blur = (is_decorated(w) ||
+                (w->type == DESK_WIN_TYPE_NORMAL && w->backdrop_corner > 0))
+                ? (g_th.shadow_blur > 0 ? g_th.shadow_blur : 0) : 0;
+        int32_t dy = (blur > 0) ? g_th.shadow_dy : 0;
+        r->x = vr.x - blur;
+        r->y = vr.y - blur + (dy < 0 ? dy : 0);
+        r->w = vr.w + 2 * blur;
+        r->h = vr.h + 2 * blur + (dy < 0 ? -dy : dy);
+        return;
+    }
+    if (!is_decorated(w)) {
+        if (w->type == DESK_WIN_TYPE_NORMAL && w->backdrop_corner > 0) {
+            int32_t blur = g_th.shadow_blur > 0 ? g_th.shadow_blur : 0;
+            int32_t dy = g_th.shadow_dy;
+            r->x = w->x - blur;
+            r->y = w->y - blur + (dy < 0 ? dy : 0);
+            r->w = w->w + 2 * blur;
+            r->h = w->h + 2 * blur + (dy < 0 ? -dy : dy);
+        } else {
+            r->x = w->x; r->y = w->y; r->w = w->w; r->h = w->h;
+        }
+    } else {
+        int32_t blur = g_th.shadow_blur > 0 ? g_th.shadow_blur : 0;
+        int32_t dy = g_th.shadow_dy;
+        r->x = w->x - WIN_BORDER - blur;
+        r->y = w->y - TITLE_H - blur + (dy < 0 ? dy : 0);
+        r->w = w->w + 2 * WIN_BORDER + 2 * blur;
+        r->h = w->h + TITLE_H + WIN_BORDER + 2 * blur + (dy < 0 ? -dy : dy);
+    }
+    if (!desk_anim_is_identity(&w->anim)) {
+        desk_rect_t vr;
+        desk_anim_visual_rect(&w->anim, r, &vr);
+        *r = vr;
+    }
+    if (win_has_widget_bar(w)) {
+        desk_widget_layout_t wlo;
+        widget_bar_layout_for(w, &wlo);
+        int32_t x0 = i_min(r->x, wlo.damage.x);
+        int32_t y0 = i_min(r->y, wlo.damage.y);
+        int32_t x1 = i_max(r->x + r->w, wlo.damage.x + wlo.damage.w);
+        int32_t y1 = i_max(r->y + r->h, wlo.damage.y + wlo.damage.h);
+        r->x = x0; r->y = y0; r->w = x1 - x0; r->h = y1 - y0;
+    }
 }
 
 static void damage_win(const win_t* w) {
-    if (w == NULL || !w->mapped) return;
+    if (w == NULL || (!w->mapped && !desk_anim_is_genie(&w->anim))) return;
     desk_rect_t r;
     win_extent(w, &r);
     damage_rect(r.x, r.y, r.w, r.h);
 }
 
-/* The pointer glyph's box (offset by up to -8 px for centered resize cursors). */
-#define CURSOR_W 19
-#define CURSOR_H 19
+/* The anti-aliased 36x36 cursor sprite + soft drop shadow extent. */
+#define CURSOR_W 36
+#define CURSOR_H 36
 
 static void damage_cursor(int32_t x, int32_t y) {
-    damage_rect(x - 9, y - 9, CURSOR_W + 9, CURSOR_H + 9);
+    damage_rect(x - 20, y - 20, CURSOR_W + 20, CURSOR_H + 20);
 }
 
-/* A focused window's traffic lights follow the pointer (hover, glyphs). */
+/* Any visible decorated window's traffic lights follow the pointer (active or
+ * inactive hover illumination, glyph reveal, and press-and-release feedback). */
+static void update_widget_hover(int32_t x, int32_t y) {
+    win_t* new_hover = NULL;
+    bool new_close = false;
+
+    if (g_widget_close_win != NULL && win_has_widget_bar(g_widget_close_win)) {
+        desk_widget_layout_t lo;
+        widget_bar_layout_for(g_widget_close_win, &lo);
+        new_hover = g_widget_close_win;
+        new_close = (desk_widget_hit_bar(&lo, x, y) == DESK_WIDGET_HIT_CLOSE);
+    } else if (g_dragging && g_drag_win != NULL && win_has_widget_bar(g_drag_win)) {
+        new_hover = g_drag_win;
+        new_close = false;
+    } else {
+        hit_t h = hit_at(x, y);
+        if (h.win != NULL && win_has_widget_bar(h.win)) {
+            new_hover = h.win;
+            new_close = (h.part == HIT_WIDGET_CLOSE);
+        } else if (g_widget_hover_win != NULL && win_has_widget_bar(g_widget_hover_win) &&
+                (h.win == NULL || h.win->type == DESK_WIN_TYPE_DESKTOP)) {
+            desk_widget_layout_t lo;
+            widget_bar_layout_for(g_widget_hover_win, &lo);
+            int wh = desk_widget_hit_bar(&lo, x, y);
+            if (wh != DESK_WIDGET_HIT_NONE) {
+                new_hover = g_widget_hover_win;
+                new_close = (wh == DESK_WIDGET_HIT_CLOSE);
+            }
+        }
+    }
+
+    if (new_hover != g_widget_hover_win) {
+        if (g_widget_hover_win != NULL)
+            damage_widget_bar(g_widget_hover_win);
+        g_widget_hover_win = new_hover;
+        g_widget_close_hover = new_close;
+        if (g_widget_hover_win != NULL)
+            damage_widget_bar(g_widget_hover_win);
+    } else if (new_close != g_widget_close_hover) {
+        g_widget_close_hover = new_close;
+        if (g_widget_hover_win != NULL)
+            damage_widget_bar(g_widget_hover_win);
+    }
+}
+
 static void damage_title_hover(int32_t x, int32_t y) {
-    win_t* w = g_focus_win;
+    if (g_tl_press_win != NULL && g_tl_press_win->used && g_tl_press_win->mapped &&
+            is_decorated(g_tl_press_win)) {
+        win_t* pw = g_tl_press_win;
+        damage_rect(pw->x - WIN_BORDER, pw->y - TITLE_H, pw->w + 2 * WIN_BORDER, TITLE_H);
+    }
+    hit_t h = hit_at(x, y);
+    win_t* w = h.win;
     if (w == NULL || !w->mapped || !is_decorated(w)) return;
     if (y < w->y - TITLE_H || y >= w->y || x < w->x - WIN_BORDER || x >= w->x + w->w + WIN_BORDER)
         return;
@@ -1392,14 +1923,20 @@ static float d_sdf(float px, float py, float x, float y, float w, float h, float
 static inline uint32_t d_blend(uint32_t dst, uint32_t src) {
     uint32_t sa = src >> 24;
     if (sa == 0u) return dst;
-    uint32_t da = dst >> 24;
     if (sa == 255u) return src | 0xFF000000u;
+    uint32_t da = dst >> 24;
     uint32_t inv = 255u - sa;
-    uint32_t out_a = sa + da * inv / 255u;
-    if (out_a == 0u) return 0u;
     uint32_t sr = (src >> 16) & 0xFFu, sg = (src >> 8) & 0xFFu, sb = src & 0xFFu;
     uint32_t dr = (dst >> 16) & 0xFFu, dg = (dst >> 8) & 0xFFu, db = dst & 0xFFu;
-    uint32_t dw = da * inv / 255u;
+    if (da == 255u) {
+        uint32_t r = sr * sa + dr * inv + 128u; r = (r + (r >> 8)) >> 8;
+        uint32_t g = sg * sa + dg * inv + 128u; g = (g + (g >> 8)) >> 8;
+        uint32_t b = sb * sa + db * inv + 128u; b = (b + (b >> 8)) >> 8;
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    uint32_t dw = da * inv + 128u; dw = (dw + (dw >> 8)) >> 8;
+    uint32_t out_a = sa + dw;
+    if (out_a == 0u) return 0u;
     uint32_t r = (sr * sa + dr * dw) / out_a;
     uint32_t g = (sg * sa + dg * dw) / out_a;
     uint32_t b = (sb * sa + db * dw) / out_a;
@@ -1460,14 +1997,6 @@ static bool pointer_in_tl_group(const win_t* w) {
     return g_ptr_x >= cx0 - g_th.tl_hit / 2 && g_ptr_x < cx1 + g_th.tl_hit / 2;
 }
 
-static uint32_t brighten(uint32_t c, int pct) {
-    uint32_t r = (c >> 16) & 0xFFu, g = (c >> 8) & 0xFFu, b = c & 0xFFu;
-    r = r + (255u - r) * (uint32_t)pct / 100u;
-    g = g + (255u - g) * (uint32_t)pct / 100u;
-    b = b + (255u - b) * (uint32_t)pct / 100u;
-    return 0xFF000000u | (r << 16) | (g << 8) | b;
-}
-
 static bool button_enabled(const win_t* w, int part) {
     if (part == HIT_MAXIMIZE)
         return (w->flags & DESK_WIN_FLAG_MAXIMIZABLE) != 0;
@@ -1476,76 +2005,203 @@ static bool button_enabled(const win_t* w, int part) {
     return true;
 }
 
-static void glyph_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
-    for (int32_t i = 0; i < w; i++) {
-        blend_px(x + i, y, color, 256u);
-        blend_px(x + i, y + h - 1, color, 256u);
-    }
-    for (int32_t j = 0; j < h; j++) {
-        blend_px(x, y + j, color, 256u);
-        blend_px(x + w - 1, y + j, color, 256u);
-    }
+static float tl_sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = denom > 1e-6f ? d_clamp((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+    float dx = pax - bax * h;
+    float dy = pay - bay * h;
+    return __builtin_sqrtf(dx * dx + dy * dy);
 }
 
-static void draw_tl_glyph(int part, int32_t cx, int32_t cy, bool maximized,
-        uint32_t color) {
+/* Half-plane intersection SDF for a right isosceles triangle inside the
+ * macOS green zoom button (opposed diagonal triangles: ↗↙ or ↘↖). */
+static float tl_sd_corner_tri(float x, float y, float x0, float y0, float x1, float y1,
+        float x2, float y2) {
+    float e0x = x1 - x0, e0y = y1 - y0;
+    float e1x = x2 - x1, e1y = y2 - y1;
+    float e2x = x0 - x2, e2y = y0 - y2;
+    float v0x = x - x0, v0y = y - y0;
+    float v1x = x - x1, v1y = y - y1;
+    float v2x = x - x2, v2y = y - y2;
+
+    /* Winding-independent edge distances */
+    float d0 = tl_sd_segment(x, y, x0, y0, x1, y1);
+    float d1 = tl_sd_segment(x, y, x1, y1, x2, y2);
+    float d2 = tl_sd_segment(x, y, x2, y2, x0, y0);
+    float dist = d0 < d1 ? (d0 < d2 ? d0 : d2) : (d1 < d2 ? d1 : d2);
+
+    float c0 = e0x * v0y - e0y * v0x;
+    float c1 = e1x * v1y - e1y * v1x;
+    float c2 = e2x * v2y - e2y * v2x;
+    bool inside = (c0 >= 0.0f && c1 >= 0.0f && c2 >= 0.0f) ||
+                  (c0 <= 0.0f && c1 <= 0.0f && c2 <= 0.0f);
+    return inside ? -dist : dist;
+}
+
+static float tl_glyph_sdf(int part, float lx, float ly, bool maximized) {
     if (part == HIT_CLOSE) {
-        for (int i = -2; i <= 2; i++) {
-            blend_px(cx + i, cy + i, color, 256u);
-            blend_px(cx + i, cy - i, color, 256u);
-        }
-        blend_px(cx, cy, color, 256u);
-    } else if (part == HIT_MINIMIZE) {
-        for (int i = -3; i <= 3; i++)
-            blend_px(cx + i, cy, color, 256u);
-    } else if (!maximized) {
-        /* maximize: single frame */
-        glyph_rect(cx - 3, cy - 3, 7, 7, color);
-    } else {
-        /* restore: two overlapping frames (back top-left, front lower-right) */
-        glyph_rect(cx - 3, cy - 3, 5, 5, color);
-        glyph_rect(cx - 1, cy - 1, 5, 5, color);
+        float d1 = tl_sd_segment(lx, ly, -2.55f, -2.55f, 2.55f, 2.55f) - 0.68f;
+        float d2 = tl_sd_segment(lx, ly, -2.55f,  2.55f, 2.55f, -2.55f) - 0.68f;
+        return d1 < d2 ? d1 : d2;
     }
+    if (part == HIT_MINIMIZE) {
+        return tl_sd_segment(lx, ly, -3.35f, 0.0f, 3.35f, 0.0f) - 0.68f;
+    }
+    if (!maximized) {
+        /* macOS expand: opposed diagonal triangles pointing toward top-left & bottom-right */
+        float t1 = tl_sd_corner_tri(lx, ly, -2.75f, -2.75f,  1.25f, -2.75f, -2.75f,  1.25f);
+        float t2 = tl_sd_corner_tri(lx, ly,  2.75f,  2.75f, -1.25f,  2.75f,  2.75f, -1.25f);
+        return t1 < t2 ? t1 : t2;
+    }
+    /* macOS restore: inward-pointing diagonal triangles */
+    float t1 = tl_sd_corner_tri(lx, ly, -0.35f, -0.35f, -3.45f, -0.35f, -0.35f, -3.45f);
+    float t2 = tl_sd_corner_tri(lx, ly,  0.35f,  0.35f,  3.45f,  0.35f,  0.35f,  3.45f);
+    return t1 < t2 ? t1 : t2;
 }
 
-static void draw_traffic_lights(const win_t* w) {
+static void win_tl_visual_state(const win_t* w, bool* out_hover, int* out_pressed) {
+    bool group_hover = false;
+    if (g_tl_press_win != NULL) {
+        group_hover = (g_tl_press_win == w);
+    } else if (pointer_in_tl_group(w)) {
+        hit_t hh = hit_at(g_ptr_x, g_ptr_y);
+        group_hover = (hh.win == w);
+    }
+    int pressed_part = -1;
+    if (g_tl_press_win == w) {
+        for (int k = 0; k < 3; k++) {
+            int part = k_tl_parts[k];
+            if (g_tl_press_part == part && button_enabled(w, part)) {
+                desk_rect_t hit;
+                button_rect(w, part, &hit);
+                if (pointer_in_rect(&hit)) {
+                    pressed_part = part;
+                    break;
+                }
+            }
+        }
+    }
+    *out_hover = group_hover;
+    *out_pressed = pressed_part;
+}
+
+static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int pressed_part) {
     bool focused = w->focused;
-    bool group_hover = focused && pointer_in_tl_group(w);
-    int32_t title_y = w->y - TITLE_H;
+    bool colored_state = focused || group_hover;
+    float rad = (float)(g_th.tl_d > 0 ? g_th.tl_d : 14) * 0.5f;
+    int32_t box = (int32_t)(rad + 2.0f);
+
     for (int k = 0; k < 3; k++) {
         int part = k_tl_parts[k];
         int32_t cx, cy;
         button_center(w, part, &cx, &cy);
-        desk_rect_t hit;
-        button_rect(w, part, &hit);
-        bool hover = focused && pointer_in_rect(&hit);
         bool enabled = button_enabled(w, part);
+        bool pressed = enabled && (pressed_part == part);
 
         uint32_t fill, ring;
+        uint32_t glyph_rgb = 0x004D0000u;
+        float ga = pressed ? 0.94f : 0.84f;
         if (!enabled) {
             fill = g_th.tl_disabled_fill;
             ring = g_th.tl_disabled_ring;
-        } else if (!focused) {
+        } else if (!colored_state) {
             fill = g_th.tl_inactive_fill;
             ring = g_th.tl_inactive_ring;
+        } else if (pressed) {
+            if (part == HIT_CLOSE) {
+                fill = 0xFFBF4942u; ring = 0xFF99342Eu; glyph_rgb = 0x003D0000u;
+            } else if (part == HIT_MINIMIZE) {
+                fill = 0xFFBF8E22u; ring = 0xFF996F16u; glyph_rgb = 0x00663A00u;
+            } else {
+                fill = 0xFF1D9730u; ring = 0xFF137522u; glyph_rgb = 0x00004A00u;
+            }
         } else {
-            if (part == HIT_CLOSE) { fill = g_th.tl_close; ring = g_th.tl_close_ring; }
-            else if (part == HIT_MINIMIZE) { fill = g_th.tl_min; ring = g_th.tl_min_ring; }
-            else { fill = g_th.tl_max; ring = g_th.tl_max_ring; }
-            if (hover) fill = brighten(fill, g_th.tl_hover_pct);
+            if (part == HIT_CLOSE) {
+                fill = g_th.tl_close; ring = g_th.tl_close_ring; glyph_rgb = 0x004D0000u;
+            } else if (part == HIT_MINIMIZE) {
+                fill = g_th.tl_min; ring = g_th.tl_min_ring; glyph_rgb = 0x00995700u;
+                ga = 0.88f;
+            } else {
+                fill = g_th.tl_max; ring = g_th.tl_max_ring; glyph_rgb = 0x00006500u;
+                ga = 0.88f;
+            }
         }
-        /* 1px darker ring + fill + subtle top highlight */
-        dui_draw_circle_fill(&g_fb, cx, cy, g_th.tl_d / 2, 0xFF000000u | (ring & 0xFFFFFFu));
-        dui_draw_circle_fill(&g_fb, cx, cy, g_th.tl_d / 2 - 1, 0xFF000000u | (fill & 0xFFFFFFu));
-        dui_draw_circle_fill(&g_fb, cx, cy - 2, 3, g_th.tl_highlight);
 
-        if (group_hover) {
-            uint32_t glyph = enabled ? g_th.tl_glyph :
-                    (g_th.tl_glyph & 0x00FFFFFFu) |
-                    ((uint32_t)g_th.tl_glyph_alpha_disabled << 24);
-            draw_tl_glyph(part, cx, cy, w->state == DESK_WIN_STATE_MAXIMIZED, glyph);
+        float fr = (float)((fill >> 16) & 0xFFu);
+        float fg = (float)((fill >> 8) & 0xFFu);
+        float fb = (float)(fill & 0xFFu);
+        float rr = (float)((ring >> 16) & 0xFFu);
+        float rg = (float)((ring >> 8) & 0xFFu);
+        float rb = (float)(ring & 0xFFu);
+
+        float gr = (float)((glyph_rgb >> 16) & 0xFFu);
+        float gg = (float)((glyph_rgb >> 8) & 0xFFu);
+        float gb = (float)(glyph_rgb & 0xFFu);
+
+        int32_t x0 = i_max2(cx - box, g_clip_x0);
+        int32_t x1 = i_min2(cx + box + 1, g_clip_x1);
+        int32_t y0 = i_max2(cy - box, g_clip_y0);
+        int32_t y1 = i_min2(cy + box + 1, g_clip_y1);
+        float fcx = (float)cx + 0.5f;
+        float fcy = (float)cy + 0.5f;
+        bool is_max = (w->state == DESK_WIN_STATE_MAXIMIZED);
+
+        for (int32_t py = y0; py < y1; py++) {
+            float ly = (float)py + 0.5f - fcy;
+            for (int32_t px = x0; px < x1; px++) {
+                float lx = (float)px + 0.5f - fcx;
+                float dist = __builtin_sqrtf(lx * lx + ly * ly);
+                float d_out = dist - rad;
+                float cov = d_clamp(0.5f - d_out, 0.0f, 1.0f);
+                if (cov <= 0.0f)
+                    continue;
+
+                /* Modern macOS Sonoma/Sequoia subtle matte finish */
+                float shade = 1.0f - (ly / rad) * (colored_state && enabled ? 0.028f : 0.015f);
+                float cr = d_clamp(fr * shade, 0.0f, 255.0f);
+                float cg = d_clamp(fg * shade, 0.0f, 255.0f);
+                float cb = d_clamp(fb * shade, 0.0f, 255.0f);
+
+                /* Ultra-delicate top micro-sheen (skip when pressed) */
+                if (colored_state && enabled && !pressed && ly < 0.0f) {
+                    float rim_t = d_clamp(1.0f - __builtin_fabsf(dist - (rad - 1.25f)) * 0.95f, 0.0f, 1.0f);
+                    float up_t = d_clamp(-ly / rad, 0.0f, 1.0f);
+                    float spec = rim_t * up_t * 0.045f;
+                    cr += (255.0f - cr) * spec;
+                    cg += (255.0f - cg) * spec;
+                    cb += (255.0f - cb) * spec;
+                }
+
+                /* Crisp 0.65px anti-aliased macOS rim ring */
+                float ring_t = d_clamp(0.5f + (dist - (rad - 0.72f)), 0.0f, 1.0f);
+                if (ring_t > 0.0f) {
+                    float ra = ring_t * (colored_state && enabled ? 0.78f : 0.65f);
+                    cr = cr + (rr - cr) * ra;
+                    cg = cg + (rg - cg) * ra;
+                    cb = cb + (rb - cb) * ra;
+                }
+
+                /* Smooth SDF-antialiased macOS hover symbol (scaled proportionally to radius) */
+                if (group_hover && enabled) {
+                    float gs = rad / 7.0f;
+                    float gd = tl_glyph_sdf(part, lx / gs, ly / gs, is_max) * gs;
+                    float gcov = d_clamp(0.5f - gd, 0.0f, 1.0f) * ga;
+                    if (gcov > 0.0f) {
+                        cr = cr + (gr - cr) * gcov;
+                        cg = cg + (gg - cg) * gcov;
+                        cb = cb + (gb - cb) * gcov;
+                    }
+                }
+
+                uint32_t c_u = 0xFF000000u |
+                        ((uint32_t)(cr + 0.5f) << 16) |
+                        ((uint32_t)(cg + 0.5f) << 8) |
+                        (uint32_t)(cb + 0.5f);
+                blend_px(px, py, c_u, (uint32_t)(cov * 256.0f + 0.5f));
+            }
         }
-        (void)title_y;
     }
 }
 
@@ -1618,7 +2274,7 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
     title_text_box(f, px, x0, oy, avail, text, w->focused);
 }
 
-static void draw_window_frame(const win_t* w) {
+static void draw_window_frame(win_t* w) {
     if (!is_decorated(w))
         return;
     int32_t ox = w->x - WIN_BORDER;
@@ -1630,99 +2286,102 @@ static void draw_window_frame(const win_t* w) {
     if (!clip_touches(ext.x, ext.y, ext.w, ext.h))
         return;
 
-    /* soft translucent Gaussian drop shadow under the window (skipping the
-     * opaque window interior saves ~70% of shadow pixel work during drags) */
+    /* Soft translucent Gaussian drop shadow under the window (8-entry LRU
+     * 9-slice alpha mask cache blitted with ARM64 NEON — zero per-frame SDF). */
+    bool has_backdrop = (w->backdrop_style != DESK_BACKDROP_NONE);
     uint32_t sh_a = (uint32_t)(w->focused ? g_th.shadow_alpha_active : g_th.shadow_alpha_inactive);
     sh_a = sh_a * 2u;
-    if (sh_a > 96u) sh_a = 96u;
+    if (sh_a > 112u) sh_a = 112u;
+    int32_t sh_blur = w->focused ? g_th.shadow_blur : (g_th.shadow_blur * 55 / 100);
+    int32_t sh_dy   = w->focused ? g_th.shadow_dy   : (g_th.shadow_dy * 45 / 100);
+    if (sh_blur < 8 && g_th.shadow_blur > 0) sh_blur = 8;
     int32_t r = WIN_RADIUS;
-    dui_draw_shadow_outer(&g_fb, ox, oy, ow, oh, r, g_th.shadow_blur, g_th.shadow_dy,
-            ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu),
-            ox + r, oy + r, ow - 2 * r, oh - 2 * r);
+    uint32_t sh_col = ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu);
+    uint64_t st0 = perf_now_us();
+    desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+            ox, oy, ow, oh, r, sh_blur, sh_dy, sh_col);
+    g_perf.shadow_us += perf_now_us() - st0;
 
-    /* opaque body backing: fill full rounded rect for non-opaque surfaces;
-     * for full-bleed opaque client surfaces, back only the thin border strips
-     * and bottom corner band so corners are 100% airtight with zero hollow gap. */
+    /* opaque body backing: skipped when compositor backdrop blur or a
+     * click-through input region cutout (Portal mode) is active so frosted
+     * glass and transparent portals shine cleanly through the content area. */
     surface_t* s = find_surface(w->surface_id);
     bool opaque_content = (s != NULL && (s->flags & DESK_SURFACE_FLAG_OPAQUE) != 0 &&
             (int32_t)s->w >= w->w && (int32_t)s->h >= w->h);
-    uint32_t body_col = g_th.title_active_bottom | 0xFF000000u;
-    if (!opaque_content) {
-        dui_draw_rrect_fill(&g_fb, ox, oy, ow, oh, WIN_RADIUS, body_col);
-    } else {
-        if (WIN_BORDER > 0) {
-            int32_t side_h = w->h > r ? w->h - r : 0;
-            if (side_h > 0) {
-                fill_clipped(ox, w->y, WIN_BORDER, side_h, body_col);
-                fill_clipped(w->x + w->w, w->y, WIN_BORDER, side_h, body_col);
-            }
-        }
-        /* Solid rounded backing behind the bottom corner band (height = r + WIN_BORDER) */
-        int32_t by0 = i_max2(oy + oh - r - WIN_BORDER, g_clip_y0);
-        int32_t by1 = i_min2(oy + oh, g_clip_y1);
-        int32_t bx0 = i_max2(ox, g_clip_x0);
-        int32_t bx1 = i_min2(ox + ow, g_clip_x1);
-        float bfx = (float)ox, bfy = (float)oy, bfw = (float)ow, bfh = (float)oh, bfr = (float)r;
-        for (int32_t y = by0; y < by1; y++) {
-            int32_t s0, s1;
-            dui_rrect_inner_span(y, ox, oy, ow, oh, r, 1, &s0, &s1);
-            for (int32_t x = bx0; x < bx1; x++) {
-                if (x >= s0 && x < s1) {
-                    g_fb.px[(uint32_t)y * (uint32_t)g_fb.stride_px + (uint32_t)x] = body_col;
-                    continue;
+    uint32_t body_col = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
+    if (!has_backdrop && !w->has_input_region) {
+        if (!opaque_content) {
+            dui_draw_rrect_fill(&g_fb, ox, oy, ow, oh, WIN_RADIUS, body_col);
+        } else {
+            if (WIN_BORDER > 0) {
+                int32_t side_h = w->h > r ? w->h - r : 0;
+                if (side_h > 0) {
+                    fill_clipped(ox, w->y, WIN_BORDER, side_h, body_col);
+                    fill_clipped(w->x + w->w, w->y, WIN_BORDER, side_h, body_col);
                 }
-                float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, bfx, bfy, bfw, bfh, bfr);
-                float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
-                if (cov > 0.0f)
-                    blend_px(x, y, body_col, (uint32_t)(cov * 256.0f + 0.5f));
+            }
+            /* Solid rounded backing behind the bottom corner band (height = r + WIN_BORDER) */
+            int32_t by0 = i_max2(oy + oh - r - WIN_BORDER, g_clip_y0);
+            int32_t by1 = i_min2(oy + oh, g_clip_y1);
+            int32_t bx0 = i_max2(ox, g_clip_x0);
+            int32_t bx1 = i_min2(ox + ow, g_clip_x1);
+            float bfx = (float)ox, bfy = (float)oy, bfw = (float)ow, bfh = (float)oh, bfr = (float)r;
+            for (int32_t y = by0; y < by1; y++) {
+                int32_t s0, s1;
+                dui_rrect_inner_span(y, ox, oy, ow, oh, r, 1, &s0, &s1);
+                if (s0 < bx0) s0 = bx0;
+                if (s1 > bx1) s1 = bx1;
+                if (s1 < s0) s1 = s0;
+                for (int32_t x = bx0; x < s0; x++) {
+                    float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, bfx, bfy, bfw, bfh, bfr);
+                    float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
+                    if (cov > 0.0f)
+                        blend_px(x, y, body_col, (uint32_t)(cov * 256.0f + 0.5f));
+                }
+                if (s1 > s0) {
+                    desk_simd_fill32(
+                            &g_fb.px[(uint32_t)y * (uint32_t)g_fb.stride_px + (uint32_t)s0],
+                            body_col, (size_t)(s1 - s0));
+                }
+                for (int32_t x = s1; x < bx1; x++) {
+                    float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, bfx, bfy, bfw, bfh, bfr);
+                    float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
+                    if (cov > 0.0f)
+                        blend_px(x, y, body_col, (uint32_t)(cov * 256.0f + 0.5f));
+                }
             }
         }
     }
 
-    /* opaque titlebar vertical gradient clipped cleanly to the top rounded corners */
-    uint32_t ttop = (w->focused ? g_th.title_active_top : g_th.title_inactive_top) | 0xFF000000u;
-    uint32_t tbot = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
-    int32_t tr = (int32_t)((ttop >> 16) & 0xFFu), tg = (int32_t)((ttop >> 8) & 0xFFu),
-            tb = (int32_t)(ttop & 0xFFu);
-    int32_t br = (int32_t)((tbot >> 16) & 0xFFu), bg = (int32_t)((tbot >> 8) & 0xFFu),
-            bb = (int32_t)(tbot & 0xFFu);
-    float fx = (float)ox, fy = (float)oy, fw = (float)ow, fh = (float)oh, fr = (float)WIN_RADIUS;
+    /* Persistent per-window titlebar pixel cache (gradient + top rounded corners
+     * + separator hairline + SDF traffic lights + centered FreeType title),
+     * blitted into the clipped rect via ARM64 NEON with zero per-frame redraw. */
     int32_t gy0 = i_max2(oy, g_clip_y0), gy1 = i_min2(oy + TITLE_H, g_clip_y1);
     int32_t gx0 = i_max2(ox, g_clip_x0), gx1 = i_min2(ox + ow, g_clip_x1);
-    for (int32_t y = gy0; y < gy1; y++) {
-        float t = (TITLE_H > 1) ? (float)(y - oy) / (float)(TITLE_H - 1) : 0.0f;
-        int32_t rr = tr + (int32_t)((float)(br - tr) * t);
-        int32_t gg = tg + (int32_t)((float)(bg - tg) * t);
-        int32_t bl = tb + (int32_t)((float)(bb - tb) * t);
-        uint32_t col = 0xFF000000u | ((uint32_t)rr << 16) |
-                ((uint32_t)gg << 8) | (uint32_t)bl;
-        int32_t s0, s1;
-        dui_rrect_inner_span(y, ox, oy, ow, oh, WIN_RADIUS, 1, &s0, &s1);
-        for (int32_t x = gx0; x < gx1; x++) {
-            if (x >= s0 && x < s1) {
-                g_fb.px[(uint32_t)y * (uint32_t)g_fb.stride_px + (uint32_t)x] = col;
-                continue;
+    if (gx0 < gx1 && gy0 < gy1) {
+        win_capture_title_snap(w);
+        if (w->title_snap != NULL && w->title_snap_w == ow && w->title_snap_h == TITLE_H) {
+            size_t span = (size_t)(gx1 - gx0);
+            int32_t src_x = gx0 - ox;
+            for (int32_t y = gy0; y < gy1; y++) {
+                uint32_t* dst_row = g_fb.px + (size_t)y * (size_t)g_fb.stride_px + (size_t)gx0;
+                const uint32_t* src_row = w->title_snap + (size_t)(y - oy) * (size_t)ow + (size_t)src_x;
+                desk_simd_blend_over_opaque(dst_row, src_row, span);
             }
-            float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, fx, fy, fw, fh, fr);
-            float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
-            if (cov > 0.0f)
-                blend_px(x, y, col, (uint32_t)(cov * 256.0f + 0.5f));
         }
     }
-
-    /* 1px bottom titlebar separator hairline */
-    int32_t line_l = ox + WIN_BORDER;
-    int32_t line_r = ox + ow - WIN_BORDER - 1;
-    if (line_l <= line_r)
-        blend_hline(line_l, line_r, oy + TITLE_H - 1, g_th.title_hairline);
-
-    /* traffic lights + centred title */
-    draw_traffic_lights(w);
-    draw_title_text(w, ox, oy, ow);
 }
 
-/* Crisp macOS-style 1px outer dark stroke + 1px inner glass highlight drawn
- * AFTER blit_surface so all four rounded corners stay continuous and clean. */
+/* Crisp macOS-style 1px outer dark stroke + 1px continuous inner glass rim
+ * drawn AFTER blit_surface so all four rounded corners stay seamless (no
+ * straight-segment highlight seam). Inactive windows soften the rim so the
+ * focused window reads immediately as the frontmost plane. */
+static uint32_t scale_col_alpha(uint32_t c, uint32_t num, uint32_t den) {
+    uint32_t a = ((c >> 24) & 0xFFu) * num / den;
+    if (a > 255u) a = 255u;
+    return (a << 24) | (c & 0x00FFFFFFu);
+}
+
 static void draw_window_border(const win_t* w) {
     if (!is_decorated(w))
         return;
@@ -1732,10 +2391,17 @@ static void draw_window_border(const win_t* w) {
     int32_t oh = w->h + TITLE_H + WIN_BORDER;
     if (!clip_touches(ox, oy, ow, oh))
         return;
-    dui_draw_rrect_outline(&g_fb, ox, oy, ow, oh, WIN_RADIUS, 1, g_th.win_border_outer);
+    uint32_t bo = w->focused ? g_th.win_border_outer : scale_col_alpha(g_th.win_border_outer, 80u, 100u);
+    uint32_t bi = w->focused ? g_th.win_border_inner : scale_col_alpha(g_th.win_border_inner, 55u, 100u);
+    dui_draw_rrect_outline(&g_fb, ox, oy, ow, oh, WIN_RADIUS, 1, bo);
     if (ow > 2 && oh > 2 && WIN_RADIUS > 1)
-        dui_draw_rrect_outline(&g_fb, ox + 1, oy + 1, ow - 2, oh - 2, WIN_RADIUS - 1, 1,
-                g_th.win_border_inner);
+        dui_draw_rrect_outline(&g_fb, ox + 1, oy + 1, ow - 2, oh - 2, WIN_RADIUS - 1, 1, bi);
+}
+
+static inline int32_t surface_front_shm_id(const surface_t* s) {
+    if (s->double_buffered && s->back_px != NULL)
+        return (s->front_idx == 1u) ? s->back_shm_id : s->shm_id;
+    return (s->snap_valid && s->snap != NULL) ? s->snap_shm_id : s->shm_id;
 }
 
 static inline const uint32_t* surface_front_pixels(const surface_t* s) {
@@ -1757,14 +2423,200 @@ static inline uint32_t nv12_yuv_to_argb(int32_t y, int32_t u, int32_t v) {
     return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
-/* Blit a client surface with optional scaling, NV12 YUV->RGB conversion, and
- * rounded-outline clipping (used by both top-level windows and v1.1 subsurfaces). */
-static void blit_surface_scaled(const surface_t* s, int32_t dx, int32_t dy,
-        int32_t dw, int32_t dh, bool alpha,
+typedef struct {
+    const uint32_t* px;
+    int32_t         spx;
+    int32_t         dx, dy;
+    int32_t         x0, x1;
+    uint32_t        format;
+    bool            alpha;
+    bool            fade;
+    uint32_t        opacity;
+    const desk_rect_t* clip_rr;
+    int32_t         rr_radius;
+} blit_1to1_job_t;
+
+static void blit_1to1_strip(int32_t y0, int32_t y1, void* arg) {
+    const blit_1to1_job_t* j = (const blit_1to1_job_t*)arg;
+    const int32_t x0 = j->x0, x1 = j->x1, n = x1 - x0;
+    const int32_t dx = j->dx, dy = j->dy, spx = j->spx;
+    const bool alpha = j->alpha, fade = j->fade;
+    const uint32_t opacity = j->opacity;
+    const desk_rect_t* clip_rr = j->clip_rr;
+    const int32_t rr_radius = j->rr_radius;
+
+    for (int32_t yy = y0; yy < y1; yy++) {
+        const uint32_t* src = j->px + (size_t)(yy - dy) * (size_t)spx + (size_t)(x0 - dx);
+        uint32_t* dst = g_fb.px + (size_t)yy * (size_t)g_fb.stride_px + (size_t)x0;
+        int32_t in0 = 0, in1 = n;
+        if (clip_rr != NULL) {
+            int32_t s0, s1;
+            dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
+                    rr_radius, 1, &s0, &s1);
+            in0 = i_max(0, s0 - x0);
+            in1 = i_min(n, s1 - x0);
+            if (in1 < in0) in1 = in0;
+        }
+        if (!alpha && !fade && in0 == 0 && in1 == n) {
+            if (j->format == DESK_FORMAT_XRGB8888) {
+                desk_simd_memcpy(dst, src, (size_t)n * 4u);
+            } else {
+                desk_simd_or_alpha_ff(dst, src, (size_t)n);
+            }
+            continue;
+        }
+        /* Left rounded-corner AA fringe [0, in0) */
+        for (int32_t i = 0; i < in0; i++) {
+            uint32_t sp = src[i];
+            float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
+                    (float)clip_rr->x, (float)clip_rr->y,
+                    (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
+            uint32_t cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
+            if (cov == 0u) continue;
+            uint32_t sa = alpha ? (sp >> 24) : 255u;
+            if (sa == 0u) continue;
+            if (fade) sa = (sa * (opacity + 1u)) >> 8;
+            if (cov != 256u) sa = (sa * cov) >> 8;
+            if (sa == 0u) continue;
+            if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
+            dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
+        }
+        /* Straight interior span [in0, in1): ARM64 NEON fast path. */
+        if (in1 > in0) {
+            size_t span = (size_t)(in1 - in0);
+            if (!alpha && !fade) {
+                if (j->format == DESK_FORMAT_XRGB8888) {
+                    desk_simd_memcpy(dst + in0, src + in0, span * 4u);
+                } else {
+                    desk_simd_or_alpha_ff(dst + in0, src + in0, span);
+                }
+            } else if (!fade) {
+                desk_simd_blend_over_opaque(dst + in0, src + in0, span);
+            } else {
+                for (int32_t i = in0; i < in1; i++) {
+                    uint32_t sp = src[i];
+                    uint32_t sa = alpha ? (sp >> 24) : 255u;
+                    if (sa == 0u) continue;
+                    sa = (sa * (opacity + 1u)) >> 8;
+                    if (sa == 0u) continue;
+                    if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
+                    dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
+                }
+            }
+        }
+        /* Right rounded-corner AA fringe [in1, n) */
+        for (int32_t i = in1; i < n; i++) {
+            uint32_t sp = src[i];
+            float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
+                    (float)clip_rr->x, (float)clip_rr->y,
+                    (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
+            uint32_t cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
+            if (cov == 0u) continue;
+            uint32_t sa = alpha ? (sp >> 24) : 255u;
+            if (sa == 0u) continue;
+            if (fade) sa = (sa * (opacity + 1u)) >> 8;
+            if (cov != 256u) sa = (sa * cov) >> 8;
+            if (sa == 0u) continue;
+            if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
+            dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
+        }
+    }
+}
+
+typedef struct {
+    const uint32_t* px;
+    const uint16_t* sx_lut;
+    int32_t         spx;
+    uint32_t        sh;
+    int32_t         dy;
+    int32_t         x0;
+    int32_t         n;
+    uint32_t        step_y;
+    bool            alpha;
+    bool            fade;
+    uint32_t        opacity;
+    const desk_rect_t* clip_rr;
+    int32_t         rr_radius;
+} blit_scaled_job_t;
+
+static void blit_scaled_strip(int32_t y_begin, int32_t y_end, void* ctx) {
+    const blit_scaled_job_t* j = (const blit_scaled_job_t*)ctx;
+    const uint32_t* px = j->px;
+    const uint16_t* sx_lut = j->sx_lut;
+    int32_t spx = j->spx;
+    uint32_t sh = j->sh;
+    int32_t dy = j->dy;
+    int32_t x0 = j->x0;
+    int32_t n = j->n;
+    uint32_t step_y = j->step_y;
+    bool alpha = j->alpha;
+    bool fade = j->fade;
+    uint32_t opacity = j->opacity;
+    const desk_rect_t* clip_rr = j->clip_rr;
+    int32_t rr_radius = j->rr_radius;
+
+    for (int32_t yy = y_begin; yy < y_end; yy++) {
+        uint32_t sy = (((uint32_t)(yy - dy) * step_y) >> 16);
+        if (sy >= sh) sy = sh - 1u;
+        const uint32_t* srow = px + sy * (uint32_t)spx;
+        uint32_t* dst = g_fb.px + (uint32_t)yy * (uint32_t)g_fb.stride_px + (uint32_t)x0;
+        int32_t in0 = 0, in1 = n;
+        if (clip_rr != NULL) {
+            int32_t s0, s1;
+            dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
+                    rr_radius, 1, &s0, &s1);
+            in0 = i_max(0, s0 - x0);
+            in1 = i_min(n, s1 - x0);
+            if (in1 < in0) in1 = in0;
+        }
+        if (!alpha && !fade && in0 == 0 && in1 == n) {
+            int32_t i = 0;
+            for (; i + 3 < n; i += 4) {
+                dst[i + 0] = srow[sx_lut[i + 0]] | 0xFF000000u;
+                dst[i + 1] = srow[sx_lut[i + 1]] | 0xFF000000u;
+                dst[i + 2] = srow[sx_lut[i + 2]] | 0xFF000000u;
+                dst[i + 3] = srow[sx_lut[i + 3]] | 0xFF000000u;
+            }
+            for (; i < n; i++)
+                dst[i] = srow[sx_lut[i]] | 0xFF000000u;
+            continue;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t sp = srow[sx_lut[i]];
+            uint32_t cov = 256u;
+            if (clip_rr != NULL && (i < in0 || i >= in1)) {
+                float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
+                        (float)clip_rr->x, (float)clip_rr->y,
+                        (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
+                cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
+                if (cov == 0u) continue;
+            }
+            if (!alpha && !fade && cov == 256u) {
+                dst[i] = sp | 0xFF000000u;
+                continue;
+            }
+            uint32_t sa = alpha ? (sp >> 24) : 255u;
+            if (sa == 0u) continue;
+            if (fade) sa = (sa * (opacity + 1u)) >> 8;
+            if (cov != 256u) sa = (sa * cov) >> 8;
+            if (sa == 0u) continue;
+            if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
+            dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
+        }
+    }
+}
+
+/* Blit a client surface with optional scaling, opacity modulation, NV12
+ * YUV->RGB conversion, and rounded-outline clipping (used by top-level windows,
+ * v1.1 subsurfaces, and v1.2 visual transforms). */
+static void blit_surface_scaled_op(const surface_t* s, int32_t dx, int32_t dy,
+        int32_t dw, int32_t dh, bool alpha, uint32_t opacity,
         const desk_rect_t* clip_rr, int32_t rr_radius,
         const desk_rect_t* clip_box) {
-    if (dw <= 0 || dh <= 0 || s->w == 0 || s->h == 0)
+    if (dw <= 0 || dh <= 0 || s->w == 0 || s->h == 0 || opacity == 0u)
         return;
+    if (opacity > 255u) opacity = 255u;
+    bool fade = (opacity < 255u);
     int32_t x0 = i_max(dx, g_clip_x0);
     int32_t y0 = i_max(dy, g_clip_y0);
     int32_t x1 = i_min(dx + dw, g_clip_x1);
@@ -1837,100 +2689,108 @@ static void blit_surface_scaled(const surface_t* s, int32_t dx, int32_t dy,
     const uint32_t* px = (const uint32_t*)raw;
     bool scaled = ((uint32_t)dw != s->w || (uint32_t)dh != s->h);
     if (!scaled) {
-        for (int32_t yy = y0; yy < y1; yy++) {
-            const uint32_t* src = px + (uint32_t)(yy - dy) * (uint32_t)spx + (uint32_t)(x0 - dx);
-            uint32_t* dst = g_fb.px + (uint32_t)yy * (uint32_t)g_fb.stride_px + (uint32_t)x0;
-            int32_t n = x1 - x0;
-            int32_t in0 = 0, in1 = n;
-            if (clip_rr != NULL) {
-                int32_t s0, s1;
-                dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
-                        rr_radius, 1, &s0, &s1);
-                in0 = i_max(0, s0 - x0);
-                in1 = i_min(n, s1 - x0);
-                if (in1 < in0) in1 = in0;
+        /* Hardware /dev/g2d blit fast path for unclipped rectangular 1:1 surfaces
+         * (only when composing directly into the SHM display graph). */
+        int32_t bw = x1 - x0;
+        int32_t bh = y1 - y0;
+        int32_t src_shm = surface_front_shm_id(s);
+        if (g_g2d_available && g_g2d_blit_supported && !fade && clip_rr == NULL &&
+                g_disp_graph != NULL && g_fb.px == g_disp_graph->buffer &&
+                g_disp_graph->shm_id > 0 && src_shm > 0 &&
+                s->stride == s->w * 4u && (int64_t)bw * (int64_t)bh >= 4096) {
+            g2d_canvas_t dst_c, src_c;
+            memset(&dst_c, 0, sizeof(dst_c));
+            memset(&src_c, 0, sizeof(src_c));
+            dst_c.shm_id = g_disp_graph->shm_id;
+            dst_c.size = (uint32_t)g_w * (uint32_t)g_h * 4u;
+            dst_c.w = (uint32_t)g_w;
+            dst_c.h = (uint32_t)g_h;
+            src_c.shm_id = src_shm;
+            src_c.size = s->w * s->h * 4u;
+            src_c.w = s->w;
+            src_c.h = s->h;
+            g2d_rect_t sr = { x0 - dx, y0 - dy, bw, bh };
+            g2d_rect_t dr = { x0, y0, bw, bh };
+            g2d_blit_req_t req;
+            g2d_blit_req_init(&req, dst_c, src_c, sr, dr, 0xFF);
+            int gr = alpha ? g2d_blit_alpha(&req) : g2d_blit(&req);
+            if (gr == G2D_OK) {
+                g_g2d_blits++;
+                return;
             }
-            if (!alpha && in0 == 0 && in1 == n) {
-                if (s->format == DESK_FORMAT_XRGB8888) {
-                    memcpy(dst, src, (size_t)n * 4u);
-                } else {
-                    for (int32_t i = 0; i < n; i++) dst[i] = src[i] | 0xFF000000u;
-                }
-                continue;
-            }
-            for (int32_t i = 0; i < n; i++) {
-                uint32_t sp = src[i];
-                uint32_t cov = 256u;
-                if (clip_rr != NULL && (i < in0 || i >= in1)) {
-                    float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
-                            (float)clip_rr->x, (float)clip_rr->y,
-                            (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
-                    cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
-                    if (cov == 0u) continue;
-                }
-                if (!alpha && cov == 256u) {
-                    dst[i] = sp | 0xFF000000u;
-                    continue;
-                }
-                uint32_t sa = sp >> 24;
-                if (sa == 0u) continue;
-                if (cov != 256u) sa = (sa * cov) >> 8;
-                if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
-                dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
-            }
+            if (gr == G2D_ERR_NOT_SUPPORTED)
+                g_g2d_blit_supported = false;
+        }
+        g_cpu_blits++;
+        blit_1to1_job_t job = {
+            .px        = px,
+            .spx       = spx,
+            .dx        = dx,
+            .dy        = dy,
+            .x0        = x0,
+            .x1        = x1,
+            .format    = s->format,
+            .alpha     = alpha,
+            .fade      = fade,
+            .opacity   = opacity,
+            .clip_rr   = clip_rr,
+            .rr_radius = rr_radius,
+        };
+        if ((int64_t)(x1 - x0) * (int64_t)(y1 - y0) >= 131072) {
+            desk_mt_parallel_rows(y0, y1, 16, blit_1to1_strip, &job);
+        } else {
+            blit_1to1_strip(y0, y1, &job);
         }
         return;
     }
 
+    g_cpu_blits++;
+    int32_t n = x1 - x0;
     uint32_t step_x = ((uint32_t)s->w << 16) / (uint32_t)dw;
     uint32_t step_y = ((uint32_t)s->h << 16) / (uint32_t)dh;
-    for (int32_t yy = y0; yy < y1; yy++) {
-        uint32_t sy = (((uint32_t)(yy - dy) * step_y) >> 16);
-        if (sy >= s->h) sy = s->h - 1u;
-        const uint32_t* srow = px + sy * (uint32_t)spx;
-        uint32_t* dst = g_fb.px + (uint32_t)yy * (uint32_t)g_fb.stride_px + (uint32_t)x0;
-        int32_t n = x1 - x0;
-        int32_t in0 = 0, in1 = n;
-        if (clip_rr != NULL) {
-            int32_t s0, s1;
-            dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
-                    rr_radius, 1, &s0, &s1);
-            in0 = i_max(0, s0 - x0);
-            in1 = i_min(n, s1 - x0);
-            if (in1 < in0) in1 = in0;
-        }
-        uint32_t fx = (uint32_t)(x0 - dx) * step_x;
-        if (!alpha && in0 == 0 && in1 == n) {
-            for (int32_t i = 0; i < n; i++, fx += step_x) {
-                uint32_t sx = fx >> 16;
-                if (sx >= s->w) sx = s->w - 1u;
-                dst[i] = srow[sx] | 0xFF000000u;
-            }
-            continue;
-        }
-        for (int32_t i = 0; i < n; i++, fx += step_x) {
-            uint32_t sx = fx >> 16;
-            if (sx >= s->w) sx = s->w - 1u;
-            uint32_t sp = srow[sx];
-            uint32_t cov = 256u;
-            if (clip_rr != NULL && (i < in0 || i >= in1)) {
-                float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
-                        (float)clip_rr->x, (float)clip_rr->y,
-                        (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
-                cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
-                if (cov == 0u) continue;
-            }
-            if (!alpha && cov == 256u) {
-                dst[i] = sp | 0xFF000000u;
-                continue;
-            }
-            uint32_t sa = sp >> 24;
-            if (sa == 0u) continue;
-            if (cov != 256u) sa = (sa * cov) >> 8;
-            if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
-            dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
-        }
+    uint16_t stack_lut[4096];
+    uint16_t* sx_lut = stack_lut;
+    if (n > 4096) {
+        sx_lut = (uint16_t*)malloc((size_t)n * sizeof(uint16_t));
+        if (sx_lut == NULL) return;
     }
+    uint32_t fx = (uint32_t)(x0 - dx) * step_x;
+    for (int32_t i = 0; i < n; i++, fx += step_x) {
+        uint32_t sx = fx >> 16;
+        if (sx >= s->w) sx = s->w - 1u;
+        sx_lut[i] = (uint16_t)sx;
+    }
+
+    blit_scaled_job_t sjob = {
+        .px        = px,
+        .sx_lut    = sx_lut,
+        .spx       = spx,
+        .sh        = s->h,
+        .dy        = dy,
+        .x0        = x0,
+        .n         = n,
+        .step_y    = step_y,
+        .alpha     = alpha,
+        .fade      = fade,
+        .opacity   = opacity,
+        .clip_rr   = clip_rr,
+        .rr_radius = rr_radius,
+    };
+    if ((int64_t)n * (int64_t)(y1 - y0) >= 65536) {
+        desk_mt_parallel_rows(y0, y1, 16, blit_scaled_strip, &sjob);
+    } else {
+        blit_scaled_strip(y0, y1, &sjob);
+    }
+    if (sx_lut != stack_lut)
+        free(sx_lut);
+}
+
+static void blit_surface_scaled(const surface_t* s, int32_t dx, int32_t dy,
+        int32_t dw, int32_t dh, bool alpha,
+        const desk_rect_t* clip_rr, int32_t rr_radius,
+        const desk_rect_t* clip_box) {
+    blit_surface_scaled_op(s, dx, dy, dw, dh, alpha, 255u,
+            clip_rr, rr_radius, clip_box);
 }
 
 /* Blit a client surface 1:1 with optional rounded-outline clipping. */
@@ -1975,117 +2835,13 @@ static void compose_window_subsurfaces(const win_t* w, bool above_parent,
     }
 }
 
-static const char* k_cursor_rows[] = {
-    "X          ",
-    "XX         ",
-    "X.X        ",
-    "X..X       ",
-    "X...X      ",
-    "X....X     ",
-    "X.....X    ",
-    "X......X   ",
-    "X.......X  ",
-    "X........X ",
-    "X.....XXXXX",
-    "X..X.X     ",
-    "X.X X.X    ",
-    "XX  X.X    ",
-    "X    X.X   ",
-    "     X.X   ",
-    "      X.X  ",
-    "      X.X  ",
-    "       XX  "
-};
-
-static const char* k_cursor_h[] = {
-    "   X         X   ",
-    "  XX         XX  ",
-    " X.X         X.X ",
-    "X..XXXXXXXXXXX..X",
-    "X...............X",
-    "X..XXXXXXXXXXX..X",
-    " X.X         X.X ",
-    "  XX         XX  ",
-    "   X         X   "
-};
-
-static const char* k_cursor_v[] = {
-    "    X    ",
-    "   X.X   ",
-    "  X...X  ",
-    " X.....X ",
-    "XXX...XXX",
-    "  X...X  ",
-    "  X...X  ",
-    "  X...X  ",
-    "  X...X  ",
-    "  X...X  ",
-    "  X...X  ",
-    "  X...X  ",
-    "XXX...XXX",
-    " X.....X ",
-    "  X...X  ",
-    "   X.X   ",
-    "    X    "
-};
-
-static const char* k_cursor_d1[] = {
-    "XXXXXX       ",
-    "X....X       ",
-    "X...X        ",
-    "X..X.X       ",
-    "X.X X.X      ",
-    "XX   X.X     ",
-    "      X.X    ",
-    "     X.X   XX",
-    "      X.X X.X",
-    "       X.X..X",
-    "        X...X",
-    "       X....X",
-    "       XXXXXX"
-};
-
-static const char* k_cursor_d2[] = {
-    "       XXXXXX",
-    "       X....X",
-    "        X...X",
-    "       X.X..X",
-    "      X.X X.X",
-    "     X.X   XX",
-    "    X.X      ",
-    "XX   X.X     ",
-    "X.X X.X      ",
-    "X..X.X       ",
-    "X...X        ",
-    "X....X       ",
-    "XXXXXX       "
-};
-
-static void draw_glyph_rows(const char* const* rows, int n_rows, int32_t ox, int32_t oy) {
-    if (!clip_touches(ox, oy, 20, n_rows))
-        return;
-    for (int r = 0; r < n_rows; r++) {
-        const char* row = rows[r];
-        for (int c = 0; row[c] != 0; c++) {
-            int32_t x = ox + c;
-            int32_t y = oy + r;
-            if (x < g_clip_x0 || y < g_clip_y0 || x >= g_clip_x1 || y >= g_clip_y1) continue;
-            if (row[c] == '.')
-                g_fb.px[(uint32_t)y * (uint32_t)g_fb.stride_px + (uint32_t)x] =
-                        GFX_ARGB(255, 255, 255, 255);
-            else if (row[c] == 'X')
-                g_fb.px[(uint32_t)y * (uint32_t)g_fb.stride_px + (uint32_t)x] =
-                        GFX_ARGB(255, 0, 0, 0);
-        }
-    }
-}
-
 static void draw_cursor(void) {
-    if (g_lock_win != NULL)
+    if (!g_cursor_visible || g_lock_win != NULL)
         return;
     if (g_ptr_win != NULL && (g_ptr_win->flags & DESK_WIN_FLAG_HIDE_CURSOR) != 0)
         return;
 
+    uint32_t cid = DESK_CURSOR_DEFAULT;
     uint32_t redges = 0;
     if (g_resizing && g_resize_edges != 0) {
         redges = g_resize_edges;
@@ -2099,16 +2855,20 @@ static void draw_cursor(void) {
         if (horiz && vert) {
             bool nw_se = ((redges & DESK_EDGE_LEFT) && (redges & DESK_EDGE_TOP)) ||
                          ((redges & DESK_EDGE_RIGHT) && (redges & DESK_EDGE_BOTTOM));
-            if (nw_se) draw_glyph_rows(k_cursor_d1, 13, g_ptr_x - 6, g_ptr_y - 6);
-            else       draw_glyph_rows(k_cursor_d2, 13, g_ptr_x - 6, g_ptr_y - 6);
+            cid = nw_se ? DESK_CURSOR_RESIZE_D1 : DESK_CURSOR_RESIZE_D2;
         } else if (horiz) {
-            draw_glyph_rows(k_cursor_h, 9, g_ptr_x - 8, g_ptr_y - 4);
+            cid = DESK_CURSOR_RESIZE_H;
         } else {
-            draw_glyph_rows(k_cursor_v, 17, g_ptr_x - 4, g_ptr_y - 8);
+            cid = DESK_CURSOR_RESIZE_V;
         }
-        return;
+    } else if (g_ptr_win != NULL) {
+        cid = g_ptr_win->cursor_id;
     }
-    draw_glyph_rows(k_cursor_rows, 19, g_ptr_x, g_ptr_y);
+    if (cid == DESK_CURSOR_HIDDEN)
+        return;
+    desk_cursor_draw(g_fb.px, (int32_t)g_fb.stride_px,
+            g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+            cid, g_ptr_x, g_ptr_y);
 }
 
 /* Per display row, the columns inside a non-rectangular panel: [x0, x1). */
@@ -2140,9 +2900,536 @@ static void mask_shape(void) {
     }
 }
 
+/* True when opaque rectangle (ox, oy, ow, oh) completely covers [rx0,rx1)x[ry0,ry1). */
+static inline bool rect_covers_box(int32_t ox, int32_t oy, int32_t ow, int32_t oh,
+        int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+    return ow > 0 && oh > 0 && ox <= rx0 && oy <= ry0 &&
+           ox + ow >= rx1 && oy + oh >= ry1;
+}
+
+/* Check if window `w` (clipped to the current compose region) is completely
+ * occluded by a higher opaque window in order[idx+1..n-1]. */
+static bool win_occluded_by_above(win_t* const* order, int idx, int n) {
+    const win_t* w = order[idx];
+    desk_rect_t ext;
+    win_extent(w, &ext);
+    int32_t rx0 = i_max(ext.x, g_clip_x0);
+    int32_t ry0 = i_max(ext.y, g_clip_y0);
+    int32_t rx1 = i_min(ext.x + ext.w, g_clip_x1);
+    int32_t ry1 = i_min(ext.y + ext.h, g_clip_y1);
+    if (rx0 >= rx1 || ry0 >= ry1)
+        return true;
+
+    for (int j = idx + 1; j < n; j++) {
+        const win_t* hi = order[j];
+        if (!desk_anim_is_identity(&hi->anim))
+            continue;
+        if (hi->backdrop_style != DESK_BACKDROP_NONE)
+            continue;
+        surface_t* hs = find_surface(hi->surface_id);
+        if (hs == NULL)
+            continue;
+        if (hi->opaque_count > 0) {
+            for (uint32_t k = 0; k < hi->opaque_count; k++) {
+                const desk_rect_t* o = &hi->opaque_rects[k];
+                if (rect_covers_box(hi->x + o->x, hi->y + o->y, o->w, o->h,
+                        rx0, ry0, rx1, ry1))
+                    return true;
+            }
+        } else if ((hs->flags & DESK_SURFACE_FLAG_OPAQUE) != 0) {
+            /* For decorated rounded windows, inset vertically by WIN_RADIUS so
+             * rounded corners never falsely claim occlusion. */
+            int32_t oy = hi->y;
+            int32_t oh = hi->h;
+            if (is_decorated(hi)) {
+                oh -= WIN_RADIUS;
+            }
+            if (rect_covers_box(hi->x, oy, hi->w, oh, rx0, ry0, rx1, ry1))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void win_free_title_snap(win_t* w) {
+    if (w == NULL) return;
+    if (w->title_snap != NULL) {
+        free(w->title_snap);
+        w->title_snap = NULL;
+    }
+    w->title_snap_w = 0;
+    w->title_snap_h = 0;
+    w->title_snap_key = 0;
+}
+
+static void win_free_resize_snap(win_t* w) {
+    if (w == NULL) return;
+    if (w->resize_snap != NULL) {
+        free(w->resize_snap);
+        w->resize_snap = NULL;
+    }
+    w->resize_snap_w = 0;
+    w->resize_snap_h = 0;
+    w->resize_snap_alpha = false;
+}
+
+static void win_capture_resize_snap(win_t* w, const surface_t* old) {
+    win_free_resize_snap(w);
+    if (w == NULL || old == NULL || old->w == 0u || old->h == 0u ||
+            old->format == DESK_FORMAT_NV12)
+        return;
+    const uint32_t* src = surface_front_pixels(old);
+    if (src == NULL) return;
+    size_t npix = (size_t)old->w * (size_t)old->h;
+    uint32_t* buf = (uint32_t*)malloc(npix * sizeof(uint32_t));
+    if (buf == NULL) return;
+    uint32_t spx = old->stride / 4u;
+    if (spx == old->w) {
+        memcpy(buf, src, npix * sizeof(uint32_t));
+    } else {
+        for (uint32_t y = 0; y < old->h; y++)
+            memcpy(buf + (size_t)y * old->w, src + (size_t)y * spx,
+                    (size_t)old->w * sizeof(uint32_t));
+    }
+    w->resize_snap = buf;
+    w->resize_snap_w = old->w;
+    w->resize_snap_h = old->h;
+    w->resize_snap_alpha = (old->flags & DESK_SURFACE_FLAG_OPAQUE) == 0;
+}
+
+/* Pre-renders a window's exact themed native titlebar (gradient, rounded top
+ * corners, traffic lights, centered title, hairline) into a compact ARGB8888
+ * strip (~180 KB) once at animation start so macOS Genie & Open animations
+ * smoothly warp/scale the full window frame at 60-120 fps. */
+static uint64_t compute_titlebar_key(const win_t* w, int32_t ow, int32_t th,
+        bool group_hover, int pressed_part) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t words[9] = {
+        (uint32_t)ow,
+        (uint32_t)th,
+        (uint32_t)WIN_RADIUS,
+        (uint32_t)(w->focused ? 1u : 0u)
+            | ((w->backdrop_style != DESK_BACKDROP_NONE) ? 2u : 0u)
+            | (group_hover ? 4u : 0u)
+            | ((w->state == DESK_WIN_STATE_MAXIMIZED) ? 8u : 0u),
+        (uint32_t)pressed_part,
+        w->flags & (DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_MAXIMIZABLE),
+        g_theme_generation,
+        (uint32_t)g_th.title_font_px,
+        (uint32_t)g_th.tl_d,
+    };
+    for (int i = 0; i < 9; i++) {
+        h ^= (uint64_t)words[i];
+        h *= 0x100000001b3ull;
+    }
+    for (const unsigned char* p = (const unsigned char*)w->title; *p != 0; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 0x100000001b3ull;
+    }
+    return h == 0u ? 1u : h;
+}
+
+static void win_capture_title_snap(win_t* w) {
+    if (w == NULL || !is_decorated(w) || TITLE_H <= 0 || w->w <= 0)
+        return;
+    int32_t ow = w->w + 2 * WIN_BORDER;
+    int32_t oh = w->h + TITLE_H + WIN_BORDER;
+    int32_t th = TITLE_H;
+    if (ow <= 0 || th <= 0 || ow > 4096 || th > 128)
+        return;
+
+    bool group_hover = false;
+    int pressed_part = -1;
+    win_tl_visual_state(w, &group_hover, &pressed_part);
+    uint64_t key = compute_titlebar_key(w, ow, th, group_hover, pressed_part);
+    if (w->title_snap != NULL && w->title_snap_w == ow &&
+            w->title_snap_h == th && w->title_snap_key == key) {
+        return;
+    }
+
+    size_t npix = (size_t)ow * (size_t)th;
+    uint32_t* buf = w->title_snap;
+    if (buf == NULL || w->title_snap_w != ow || w->title_snap_h != th) {
+        free(buf);
+        buf = (uint32_t*)malloc(npix * sizeof(uint32_t));
+        if (buf == NULL) {
+            w->title_snap = NULL;
+            w->title_snap_w = 0;
+            w->title_snap_h = 0;
+            w->title_snap_key = 0;
+            return;
+        }
+    }
+    desk_simd_fill32(buf, 0u, npix);
+
+    /* Temporarily target `g_fb` at `buf` and render the exact titlebar strip. */
+    gfx_t saved_fb = g_fb;
+    int32_t scx0 = g_clip_x0, scy0 = g_clip_y0, scx1 = g_clip_x1, scy1 = g_clip_y1;
+    g_fb.px = buf;
+    g_fb.w = ow;
+    g_fb.h = th;
+    g_fb.stride_px = ow;
+    set_clip(0, 0, ow, th);
+
+    bool has_backdrop = (w->backdrop_style != DESK_BACKDROP_NONE);
+    uint32_t raw_top = w->focused ? g_th.title_active_top : g_th.title_inactive_top;
+    uint32_t raw_bot = w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom;
+    uint32_t ta = has_backdrop ? ((raw_top >> 24) & 0xFFu) : 255u;
+    uint32_t ba = has_backdrop ? ((raw_bot >> 24) & 0xFFu) : 255u;
+    if (has_backdrop && ta > 210u) ta = 172u;
+    if (has_backdrop && ba > 210u) ba = 156u;
+    int32_t tr = (int32_t)((raw_top >> 16) & 0xFFu), tg = (int32_t)((raw_top >> 8) & 0xFFu),
+            tb = (int32_t)(raw_top & 0xFFu);
+    int32_t br = (int32_t)((raw_bot >> 16) & 0xFFu), bg = (int32_t)((raw_bot >> 8) & 0xFFu),
+            bb = (int32_t)(raw_bot & 0xFFu);
+    float fw = (float)ow, fh = (float)oh, fr = (float)WIN_RADIUS;
+
+    for (int32_t y = 0; y < th; y++) {
+        float t = (th > 1) ? (float)y / (float)(th - 1) : 0.0f;
+        int32_t rr = tr + (int32_t)((float)(br - tr) * t);
+        int32_t gg = tg + (int32_t)((float)(bg - tg) * t);
+        int32_t bl = tb + (int32_t)((float)(bb - tb) * t);
+        uint32_t aa = (uint32_t)((int32_t)ta + (int32_t)((float)((int32_t)ba - (int32_t)ta) * t));
+        uint32_t rgb = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bl;
+        uint32_t solid_col = (aa << 24) | rgb;
+        int32_t s0, s1;
+        dui_rrect_inner_span(y, 0, 0, ow, oh, WIN_RADIUS, 1, &s0, &s1);
+        if (s0 < 0) s0 = 0;
+        if (s1 > ow) s1 = ow;
+        if (s1 < s0) s1 = s0;
+        uint32_t* dst = buf + (uint32_t)y * (uint32_t)ow;
+        for (int32_t x = 0; x < s0; x++) {
+            float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, 0.0f, 0.0f, fw, fh, fr);
+            float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
+            if (cov > 0.0f) {
+                uint32_t ea = (uint32_t)(cov * (float)aa + 0.5f);
+                if (ea > 255u) ea = 255u;
+                dst[x] = (ea << 24) | rgb;
+            }
+        }
+        if (s1 > s0) {
+            desk_simd_fill32(dst + s0, solid_col, (size_t)(s1 - s0));
+        }
+        for (int32_t x = s1; x < ow; x++) {
+            float d = d_sdf((float)x + 0.5f, (float)y + 0.5f, 0.0f, 0.0f, fw, fh, fr);
+            float cov = d_clamp(0.5f - d, 0.0f, 1.0f);
+            if (cov > 0.0f) {
+                uint32_t ea = (uint32_t)(cov * (float)aa + 0.5f);
+                if (ea > 255u) ea = 255u;
+                dst[x] = (ea << 24) | rgb;
+            }
+        }
+    }
+
+    int32_t line_l = WIN_BORDER;
+    int32_t line_r = ow - WIN_BORDER - 1;
+    if (line_l <= line_r)
+        blend_hline(line_l, line_r, th - 1, g_th.title_hairline);
+
+    win_t tmp = *w;
+    tmp.x = WIN_BORDER;
+    tmp.y = th;
+    tmp.title_snap = NULL;
+    draw_traffic_lights_ex(&tmp, group_hover, pressed_part);
+    draw_title_text(&tmp, 0, 0, ow);
+
+    g_fb = saved_fb;
+    set_clip(scx0, scy0, scx1, scy1);
+    w->title_snap = buf;
+    w->title_snap_w = ow;
+    w->title_snap_h = th;
+    w->title_snap_key = key;
+}
+
+/* Locate the bottom Dock panel's right-side minimized tray slot as the target
+ * for macOS Genie Effect minimize & restore animations. */
+static void find_dock_genie_target(const win_t* w, desk_rect_t* out) {
+    (void)w;
+    const win_t* dock = NULL;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const win_t* p = &g_srv.wins[i];
+        if (!p->used || !p->mapped || p->type != DESK_WIN_TYPE_PANEL)
+            continue;
+        if (p->y > g_h / 2 && p->w > 120 && p->h >= 40) {
+            dock = p;
+            break;
+        }
+    }
+    if (dock != NULL) {
+        int32_t dw = 76;
+        int32_t dh = dock->h - 28;
+        if (dh < 44) dh = 44;
+        if (dh > 84) dh = 84;
+        if (dw > dock->w / 3) dw = dock->w / 3;
+        if (dw < 40) dw = 40;
+        /* Aim into the right minimized-window tray area of the Dock pill. */
+        int32_t dx = dock->x + dock->w - dw - 24;
+        if (dx < dock->x + 12) dx = dock->x + (dock->w - dw) / 2;
+        int32_t dy = dock->y + (dock->h - dh) / 2;
+        out->x = dx;
+        out->y = dy;
+        out->w = dw;
+        out->h = dh;
+        return;
+    }
+    out->w = 80;
+    out->h = 64;
+    out->x = (g_w - out->w) / 2;
+    out->y = g_h - out->h - 48;
+}
+
+static void blit_title_snap_scaled(const win_t* w, int32_t dx, int32_t dy,
+        int32_t dw, int32_t dh, uint32_t opacity,
+        const desk_rect_t* clip_rr, int32_t rr_radius) {
+    if (w->title_snap == NULL || w->title_snap_w <= 0 || w->title_snap_h <= 0 ||
+            dw <= 0 || dh <= 0 || opacity == 0u)
+        return;
+    if (opacity > 255u) opacity = 255u;
+    int32_t x0 = i_max(dx, g_clip_x0);
+    int32_t y0 = i_max(dy, g_clip_y0);
+    int32_t x1 = i_min(dx + dw, g_clip_x1);
+    int32_t y1 = i_min(dy + dh, g_clip_y1);
+    if (clip_rr != NULL) {
+        x0 = i_max(x0, clip_rr->x);
+        y0 = i_max(y0, clip_rr->y);
+        x1 = i_min(x1, clip_rr->x + clip_rr->w);
+        y1 = i_min(y1, clip_rr->y + clip_rr->h);
+    }
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    uint32_t sw = (uint32_t)w->title_snap_w;
+    uint32_t sh = (uint32_t)w->title_snap_h;
+    uint32_t step_x = (sw << 16) / (uint32_t)dw;
+    uint32_t step_y = (sh << 16) / (uint32_t)dh;
+    bool fade = (opacity < 255u);
+    for (int32_t yy = y0; yy < y1; yy++) {
+        uint32_t sy = ((uint32_t)(yy - dy) * step_y) >> 16;
+        if (sy >= sh) sy = sh - 1u;
+        const uint32_t* srow = w->title_snap + sy * sw;
+        uint32_t* dst = g_fb.px + (uint32_t)yy * (uint32_t)g_fb.stride_px + (uint32_t)x0;
+        int32_t n = x1 - x0;
+        int32_t in0 = 0, in1 = n;
+        if (clip_rr != NULL && rr_radius > 0) {
+            int32_t s0, s1;
+            dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
+                    rr_radius, 1, &s0, &s1);
+            in0 = i_max(0, s0 - x0);
+            in1 = i_min(n, s1 - x0);
+            if (in1 < in0) in1 = in0;
+        }
+        uint32_t fx = (uint32_t)(x0 - dx) * step_x;
+        for (int32_t i = 0; i < n; i++, fx += step_x) {
+            uint32_t sx = fx >> 16;
+            if (sx >= sw) sx = sw - 1u;
+            uint32_t sp = srow[sx];
+            uint32_t sa = sp >> 24;
+            if (sa == 0u) continue;
+            if (fade) sa = (sa * (opacity + 1u)) >> 8;
+            if (clip_rr != NULL && rr_radius > 0 && (i < in0 || i >= in1)) {
+                float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
+                        (float)clip_rr->x, (float)clip_rr->y,
+                        (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
+                uint32_t cov = (uint32_t)(d_clamp(0.5f - d, 0.0f, 1.0f) * 256.0f + 0.5f);
+                if (cov == 0u) continue;
+                sa = (sa * cov) >> 8;
+            }
+            if (sa == 0u) continue;
+            if (sa >= 255u) dst[i] = sp | 0xFF000000u;
+            else dst[i] = d_blend(dst[i], (sp & 0x00FFFFFFu) | (sa << 24));
+        }
+    }
+}
+
+/* High-speed integer scanline warper for the macOS Genie Effect (神奇效果).
+ * Samples the cached native titlebar for top rows and the live SHM client
+ * surface for body rows along the smooth S-curve funnel with subpixel AA edges. */
+static void blit_genie_window(win_t* w, const surface_t* s) {
+    const uint32_t* s_px = surface_front_pixels(s);
+    if (s_px == NULL || s->w == 0 || s->h == 0)
+        return;
+
+    int32_t top_y = 0, bot_y = 0;
+    uint32_t op = 255u;
+    desk_anim_genie_bounds(&w->anim, &top_y, &bot_y, &op, NULL);
+    if (op == 0u || bot_y <= top_y)
+        return;
+
+    int32_t y0 = i_max(top_y, g_clip_y0);
+    int32_t y1 = i_min(bot_y, g_clip_y1);
+    if (y0 >= y1)
+        return;
+
+    bool has_title = is_decorated(w) && w->title_snap != NULL && w->title_snap_h > 0;
+    int32_t th = has_title ? w->title_snap_h : 0;
+    int32_t total_h = th + (int32_t)s->h;
+    int32_t spx = (int32_t)(s->stride / 4u);
+    int32_t span_y = bot_y - top_y;
+    if (span_y < 1) span_y = 1;
+
+    bool is_glass = (w->backdrop_style != DESK_BACKDROP_NONE);
+    bool alpha = (s->flags & DESK_SURFACE_FLAG_OPAQUE) == 0;
+    uint32_t glass_base = 0u;
+    if (is_glass) {
+        uint32_t ga = (w->backdrop_tint >> 24) & 0xFFu;
+        if (ga < 110u) ga = 110u;
+        if (ga > 185u) ga = 185u;
+        glass_base = (ga << 24) | (w->backdrop_tint & 0x00FFFFFFu);
+    }
+    uint32_t rim_col = g_th.win_border_inner;
+
+    for (int32_t yy = y0; yy < y1; yy++) {
+        int32_t lx_q8, rx_q8;
+        desk_anim_genie_row(&w->anim, yy, &lx_q8, &rx_q8);
+        int32_t raw_x0 = lx_q8 >> 8;
+        int32_t raw_x1 = (rx_q8 + 255) >> 8;
+        if (raw_x1 <= raw_x0)
+            continue;
+        int32_t x0 = i_max(raw_x0, g_clip_x0);
+        int32_t x1 = i_min(raw_x1, g_clip_x1);
+        if (x0 >= x1)
+            continue;
+
+        int32_t sy = (int32_t)(((int64_t)(yy - top_y) * (int64_t)total_h) / (int64_t)span_y);
+        if (sy < 0) sy = 0;
+        if (sy >= total_h) sy = total_h - 1;
+
+        const uint32_t* srow;
+        uint32_t src_w;
+        bool row_is_title = (has_title && sy < th);
+        if (row_is_title) {
+            srow = w->title_snap + (uint32_t)sy * (uint32_t)w->title_snap_w;
+            src_w = (uint32_t)w->title_snap_w;
+        } else {
+            int32_t cy = sy - th;
+            if (cy < 0) cy = 0;
+            if ((uint32_t)cy >= s->h) cy = (int32_t)s->h - 1;
+            srow = s_px + (uint32_t)cy * (uint32_t)spx;
+            src_w = s->w;
+        }
+
+        uint32_t span_w = (uint32_t)(raw_x1 - raw_x0);
+        uint32_t step_x = (src_w << 16) / span_w;
+        uint32_t fx = (uint32_t)(x0 - raw_x0) * step_x;
+        uint32_t* dst = g_fb.px + (uint32_t)yy * (uint32_t)g_fb.stride_px;
+
+        uint32_t cov_l = 256u - (uint32_t)(lx_q8 & 0xFF);
+        uint32_t cov_r = (uint32_t)(rx_q8 & 0xFF);
+        if (cov_r == 0u) cov_r = 256u;
+
+        bool fast_opaque = (!row_is_title && !alpha && !is_glass && op >= 255u);
+        for (int32_t x = x0; x < x1; x++, fx += step_x) {
+            uint32_t sx = fx >> 16;
+            if (sx >= src_w) sx = src_w - 1u;
+            uint32_t sp = srow[sx];
+
+            uint32_t edge_cov = 256u;
+            bool is_edge = false;
+            if (x == raw_x0) { edge_cov = cov_l; is_edge = true; }
+            else if (x == raw_x1 - 1) { edge_cov = cov_r; is_edge = true; }
+
+            if (fast_opaque && !is_edge) {
+                dst[x] = sp | 0xFF000000u;
+                continue;
+            }
+
+            if (is_glass && !row_is_title) {
+                uint32_t ga = ((glass_base >> 24) * (op + 1u)) >> 8;
+                if (edge_cov < 256u) ga = (ga * edge_cov) >> 8;
+                if (ga > 0u)
+                    dst[x] = d_blend(dst[x], (glass_base & 0x00FFFFFFu) | (ga << 24));
+            }
+
+            uint32_t sa = (row_is_title || alpha) ? (sp >> 24) : 255u;
+            if (sa > 0u) {
+                if (op < 255u) sa = (sa * (op + 1u)) >> 8;
+                if (edge_cov < 256u) sa = (sa * edge_cov) >> 8;
+                if (sa >= 255u)
+                    dst[x] = sp | 0xFF000000u;
+                else if (sa > 0u)
+                    dst[x] = d_blend(dst[x], (sp & 0x00FFFFFFu) | (sa << 24));
+            }
+
+            if (is_edge && (rim_col >> 24) > 0u && op > 80u) {
+                uint32_t ra = (((rim_col >> 24) * (op + 1u)) >> 8);
+                if (edge_cov < 256u) ra = (ra * edge_cov) >> 8;
+                if (ra > 0u)
+                    dst[x] = d_blend(dst[x], (rim_col & 0x00FFFFFFu) | (ra << 24));
+            }
+        }
+    }
+}
+
+/* Apply backdrop blur for window order[idx] over rectangle `bd` (corner radius
+ * `cr`). When ONLY the desktop wallpaper sits behind `bd` (clipped to the
+ * active damage rect), use the pre-blurred world-space wallpaper cache for
+ * zero blur cost and zero partial-clip edge seams. */
+static void apply_win_backdrop(win_t* const* order, int idx,
+        const desk_rect_t* bd, int32_t cr) {
+    win_t* w = order[idx];
+    if (w->backdrop_style == DESK_BACKDROP_NONE)
+        return;
+    int32_t rx0 = i_max2(bd->x, g_clip_x0);
+    int32_t ry0 = i_max2(bd->y, g_clip_y0);
+    int32_t rx1 = i_min2(bd->x + bd->w, g_clip_x1);
+    int32_t ry1 = i_min2(bd->y + bd->h, g_clip_y1);
+    if (rx0 >= rx1 || ry0 >= ry1)
+        return;
+
+    int32_t pad = desk_fx_backdrop_halo(w->backdrop_radius);
+    int32_t check_x0 = rx0 - pad;
+    int32_t check_y0 = ry0 - pad;
+    int32_t check_x1 = rx1 + pad;
+    int32_t check_y1 = ry1 + pad;
+
+    const surface_t* wp_surf = NULL;
+    bool has_lower_window = false;
+    for (int j = 0; j < idx; j++) {
+        const win_t* lo = order[j];
+        if (lo->type == DESK_WIN_TYPE_DESKTOP) {
+            if (lo->x == 0 && lo->y == 0 && lo->w == g_w && lo->h == g_h) {
+                const surface_t* ls = find_surface(lo->surface_id);
+                if (ls != NULL && (int32_t)ls->w == g_w && (int32_t)ls->h == g_h &&
+                        ls->format != DESK_FORMAT_NV12)
+                    wp_surf = ls;
+            }
+            continue;
+        }
+        desk_rect_t ext;
+        win_extent(lo, &ext);
+        if (ext.x < check_x1 && ext.x + ext.w > check_x0 &&
+                ext.y < check_y1 && ext.y + ext.h > check_y0) {
+            has_lower_window = true;
+            break;
+        }
+    }
+
+    uint64_t bt0 = perf_now_us();
+    if (!has_lower_window && wp_surf != NULL) {
+        const uint32_t* wp_px = surface_front_pixels(wp_surf);
+        if (wp_px != NULL && desk_fx_apply_backdrop_from_wp(
+                g_fb.px, (int32_t)g_fb.stride_px, g_w, g_h,
+                g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                bd->x, bd->y, bd->w, bd->h,
+                w->backdrop_style, w->backdrop_radius, w->backdrop_tint, cr,
+                wp_px, (int32_t)(wp_surf->stride / 4u),
+                (int32_t)wp_surf->w, (int32_t)wp_surf->h, g_wp_gen)) {
+            g_perf.wp_blur_hits++;
+            g_perf.backdrop_us += perf_now_us() - bt0;
+            return;
+        }
+    }
+
+    desk_fx_apply_backdrop(g_fb.px, (int32_t)g_fb.stride_px, g_w, g_h,
+            g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+            bd->x, bd->y, bd->w, bd->h,
+            w->backdrop_style, w->backdrop_radius, w->backdrop_tint, cr);
+    g_perf.live_blur_hits++;
+    g_perf.backdrop_us += perf_now_us() - bt0;
+}
+
 /* Recomposes the region [x0, x1) x [y0, y1): the background, every mapped
  * window that paints into it bottom to top, the pointer, the panel shape. */
-static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     set_clip(x0, y0, x1, y1);
     fill_clipped(x0, y0, x1 - x0, y1 - y0, GFX_ARGB(255, 18, 21, 26));
 
@@ -2151,7 +3438,11 @@ static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     int n = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         win_t* w = &g_srv.wins[i];
-        if (!w->used || !w->mapped) continue;
+        if (!w->used) continue;
+        if (w->pending_open_anim) continue;
+        bool genie = desk_anim_is_genie(&w->anim);
+        if (!w->mapped && !genie) continue;
+        if (!genie && w->anim.opacity == 0u) continue;
         if (find_surface(w->surface_id) == NULL) continue;
         desk_rect_t ext;
         win_extent(w, &ext);
@@ -2174,12 +3465,179 @@ static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
 
     for (int i = 0; i < n; i++) {
         win_t* w = order[i];
+        if (win_occluded_by_above(order, i, n))
+            continue;
         surface_t* s = find_surface(w->surface_id);
         if (s == NULL) continue;
+        surface_t snap_s;
+        if (!s->committed && w->resize_snap != NULL) {
+            snap_s = *s;
+            snap_s.w = w->resize_snap_w;
+            snap_s.h = w->resize_snap_h;
+            snap_s.stride = w->resize_snap_w * 4u;
+            snap_s.format = DESK_FORMAT_ARGB8888;
+            snap_s.flags = w->resize_snap_alpha ? DESK_SURFACE_FLAG_ALPHA : DESK_SURFACE_FLAG_OPAQUE;
+            snap_s.px = w->resize_snap;
+            snap_s.back_px = NULL;
+            snap_s.double_buffered = false;
+            snap_s.snap = NULL;
+            snap_s.snap_valid = false;
+            snap_s.shm_id = -1;
+            s = &snap_s;
+        }
+        bool alpha = (s->flags & DESK_SURFACE_FLAG_OPAQUE) == 0;
+        if (desk_anim_is_genie(&w->anim)) {
+            blit_genie_window(w, s);
+            continue;
+        }
+        if (desk_anim_is_zoom(&w->anim)) {
+            desk_rect_t vr;
+            desk_anim_zoom_rect(&w->anim, &vr);
+            if (is_decorated(w)) {
+                if (w->backdrop_style != DESK_BACKDROP_NONE) {
+                    apply_win_backdrop(order, i, &vr, WIN_RADIUS);
+                }
+                win_t zw = *w;
+                zw.x = vr.x + WIN_BORDER;
+                zw.y = vr.y + TITLE_H;
+                zw.w = i_max(1, vr.w - 2 * WIN_BORDER);
+                zw.h = i_max(1, vr.h - TITLE_H - WIN_BORDER);
+                desk_anim_init(&zw.anim);
+                draw_window_frame(&zw);
+                blit_surface_scaled_op(s, zw.x, zw.y, zw.w, zw.h, alpha,
+                        255u, &vr, WIN_RADIUS, NULL);
+                draw_window_border(&zw);
+            } else {
+                int32_t cr = (int32_t)w->backdrop_corner;
+                if (w->backdrop_style != DESK_BACKDROP_NONE) {
+                    apply_win_backdrop(order, i, &vr, cr);
+                    if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                        uint32_t sh_a = (uint32_t)(w->focused ? g_th.shadow_alpha_active
+                                                              : g_th.shadow_alpha_inactive);
+                        sh_a = sh_a * 2u;
+                        if (sh_a > 96u) sh_a = 96u;
+                        desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                                vr.x, vr.y, vr.w, vr.h, cr,
+                                g_th.shadow_blur, g_th.shadow_dy,
+                                ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu));
+                    }
+                } else if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                    uint32_t sh_a = (uint32_t)(w->focused ? g_th.shadow_alpha_active
+                                                          : g_th.shadow_alpha_inactive);
+                    sh_a = sh_a * 2u;
+                    if (sh_a > 96u) sh_a = 96u;
+                    desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                            vr.x, vr.y, vr.w, vr.h, cr,
+                            g_th.shadow_blur, g_th.shadow_dy,
+                            ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu));
+                }
+                blit_surface_scaled_op(s, vr.x, vr.y, vr.w, vr.h, alpha,
+                        255u, cr > 0 ? &vr : NULL, cr, NULL);
+                if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                    dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, cr, 1,
+                            g_th.win_border_outer);
+                    if (vr.w > 2 && vr.h > 2 && cr > 1)
+                        dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1,
+                                vr.w - 2, vr.h - 2, cr - 1, 1, g_th.win_border_inner);
+                }
+            }
+            continue;
+        }
+        bool identity = desk_anim_is_identity(&w->anim);
+
+        if (!identity) {
+            if (is_decorated(w)) {
+                desk_rect_t outer;
+                win_outer_rect(w, &outer);
+                desk_rect_t vr;
+                desk_anim_visual_rect(&w->anim, &outer, &vr);
+                int32_t scaled_cr = (WIN_RADIUS > 0 && outer.w > 0)
+                        ? (int32_t)(((int64_t)WIN_RADIUS * (int64_t)vr.w) / (int64_t)outer.w)
+                        : 0;
+                if (scaled_cr < 0) scaled_cr = 0;
+                if (w->backdrop_style != DESK_BACKDROP_NONE && w->anim.opacity >= 140u) {
+                    apply_win_backdrop(order, i, &vr, scaled_cr);
+                }
+                if (w->title_snap == NULL)
+                    win_capture_title_snap(w);
+                int32_t vr_th = (outer.h > 0)
+                        ? (int32_t)(((int64_t)TITLE_H * (int64_t)vr.h + outer.h / 2) / (int64_t)outer.h)
+                        : 0;
+                if (vr_th < 1 && TITLE_H > 0) vr_th = 1;
+                if (vr_th > vr.h) vr_th = vr.h;
+                blit_title_snap_scaled(w, vr.x, vr.y, vr.w, vr_th,
+                        w->anim.opacity, scaled_cr > 0 ? &vr : NULL, scaled_cr);
+                int32_t body_h = vr.h - vr_th;
+                if (body_h > 0) {
+                    blit_surface_scaled_op(s, vr.x, vr.y + vr_th, vr.w, body_h, alpha,
+                            w->anim.opacity, scaled_cr > 0 ? &vr : NULL, scaled_cr, NULL);
+                }
+                if (scaled_cr > 0 && w->anim.opacity >= 120u) {
+                    uint32_t bo = w->anim.opacity < 255u
+                            ? (((((g_th.win_border_outer >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
+                               (g_th.win_border_outer & 0x00FFFFFFu))
+                            : g_th.win_border_outer;
+                    uint32_t bi = w->anim.opacity < 255u
+                            ? (((((g_th.win_border_inner >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
+                               (g_th.win_border_inner & 0x00FFFFFFu))
+                            : g_th.win_border_inner;
+                    dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, scaled_cr, 1, bo);
+                    if (vr.w > 2 && vr.h > 2 && scaled_cr > 1)
+                        dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1, vr.w - 2, vr.h - 2,
+                                scaled_cr - 1, 1, bi);
+                }
+            } else {
+                desk_rect_t logical = { w->x, w->y, w->w, w->h };
+                desk_rect_t vr;
+                desk_anim_visual_rect(&w->anim, &logical, &vr);
+                int32_t base_cr = (int32_t)w->backdrop_corner;
+                int32_t scaled_cr = (base_cr > 0 && w->w > 0)
+                        ? (int32_t)(((int64_t)base_cr * (int64_t)vr.w) / (int64_t)w->w)
+                        : 0;
+                if (scaled_cr < 0) scaled_cr = 0;
+                if (w->backdrop_style != DESK_BACKDROP_NONE && w->anim.opacity >= 200u) {
+                    apply_win_backdrop(order, i, &vr, scaled_cr);
+                }
+                blit_surface_scaled_op(s, vr.x, vr.y, vr.w, vr.h, alpha,
+                        w->anim.opacity, scaled_cr > 0 ? &vr : NULL, scaled_cr, NULL);
+                if (scaled_cr > 0 && w->type == DESK_WIN_TYPE_NORMAL && w->anim.opacity >= 200u) {
+                    dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, scaled_cr, 1,
+                            g_th.win_border_outer);
+                    if (vr.w > 2 && vr.h > 2 && scaled_cr > 1)
+                        dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1, vr.w - 2, vr.h - 2,
+                                scaled_cr - 1, 1, g_th.win_border_inner);
+                }
+            }
+            continue;
+        }
+
+        if (w->backdrop_style != DESK_BACKDROP_NONE) {
+            desk_rect_t bd;
+            int32_t cr = (int32_t)w->backdrop_corner;
+            if (is_decorated(w)) {
+                win_outer_rect(w, &bd);
+                if (cr <= 0) cr = WIN_RADIUS;
+            } else {
+                bd.x = w->x; bd.y = w->y; bd.w = w->w; bd.h = w->h;
+            }
+            apply_win_backdrop(order, i, &bd, cr);
+            if (!is_decorated(w) && cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                uint32_t sh_a = (uint32_t)(w->focused ? g_th.shadow_alpha_active
+                                                      : g_th.shadow_alpha_inactive);
+                sh_a = sh_a * 2u;
+                if (sh_a > 96u) sh_a = 96u;
+                uint64_t st0 = perf_now_us();
+                desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                        bd.x, bd.y, bd.w, bd.h, cr,
+                        g_th.shadow_blur, g_th.shadow_dy,
+                        ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu));
+                g_perf.shadow_us += perf_now_us() - st0;
+            }
+        }
+
         draw_window_frame(w);
         if (w->w > (int32_t)s->w || w->h > (int32_t)s->h)
             fill_clipped(w->x, w->y, w->w, w->h, GFX_ARGB(255, 16, 20, 28));
-        bool alpha = (s->flags & DESK_SURFACE_FLAG_OPAQUE) == 0;
         if (is_decorated(w)) {
             desk_rect_t outer;
             win_outer_rect(w, &outer);
@@ -2188,9 +3646,47 @@ static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
             compose_window_subsurfaces(w, true, &outer, WIN_RADIUS);
             draw_window_border(w);
         } else {
-            compose_window_subsurfaces(w, false, NULL, 0);
-            blit_surface(s, w->x, w->y, alpha, NULL, 0);
-            compose_window_subsurfaces(w, true, NULL, 0);
+            int32_t cr = (int32_t)w->backdrop_corner;
+            desk_rect_t cbox = { w->x, w->y, w->w, w->h };
+            if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL &&
+                    w->backdrop_style == DESK_BACKDROP_NONE) {
+                uint32_t sh_a = (uint32_t)(w->focused ? g_th.shadow_alpha_active
+                                                      : g_th.shadow_alpha_inactive);
+                sh_a = sh_a * 2u;
+                if (sh_a > 96u) sh_a = 96u;
+                desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                        cbox.x, cbox.y, cbox.w, cbox.h, cr,
+                        g_th.shadow_blur, g_th.shadow_dy,
+                        ((sh_a & 0xFFu) << 24) | (g_th.shadow_color & 0xFFFFFFu));
+            }
+            const desk_rect_t* clip_rr = (cr > 0) ? &cbox : NULL;
+            compose_window_subsurfaces(w, false, clip_rr, cr);
+            blit_surface(s, w->x, w->y, alpha, clip_rr, cr);
+            compose_window_subsurfaces(w, true, clip_rr, cr);
+            if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                dui_draw_rrect_outline(&g_fb, cbox.x, cbox.y, cbox.w, cbox.h, cr, 1,
+                        g_th.win_border_outer);
+                if (cbox.w > 2 && cbox.h > 2 && cr > 1)
+                    dui_draw_rrect_outline(&g_fb, cbox.x + 1, cbox.y + 1,
+                            cbox.w - 2, cbox.h - 2, cr - 1, 1, g_th.win_border_inner);
+            }
+            if (widget_bar_visible(w)) {
+                desk_widget_layout_t wlo;
+                widget_bar_layout_for(w, &wlo);
+                if (clip_touches(wlo.damage.x, wlo.damage.y, wlo.damage.w, wlo.damage.h)) {
+                    desk_widget_style_t wst;
+                    bool is_glass = (w->backdrop_style != DESK_BACKDROP_NONE) ||
+                            ((g_th.title_active_top >> 24) < 230u);
+                    desk_widget_style_from_theme(g_th.tl_close, g_th.shadow_color,
+                            g_color_scheme == DESK_COLOR_SCHEME_DARK,
+                            is_glass, &wst);
+                    bool ch = (g_widget_hover_win == w && g_widget_close_hover);
+                    bool cp = (g_widget_close_win == w && ch);
+                    desk_widget_draw_bar(&g_fb,
+                            g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                            &wlo, &wst, ch, cp, true);
+                }
+            }
         }
     }
 
@@ -2199,11 +3695,230 @@ static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     set_clip(0, 0, g_w, g_h);
 }
 
+/* Scratch buffer saving the E \ D border strips when a partial damage rect D
+ * touches a Glass window that uses live backdrop blur (another window sits
+ * behind it). Expanding the internal compose to 4px-aligned E = D + halo and
+ * restoring E \ D afterwards guarantees that every pixel inside D gets the
+ * exact same full-support 2-pass blur as a full-screen compose (zero cursor
+ * trail mosaics, zero drag seams) while leaving all pixels outside D untouched. */
+static uint32_t* g_halo_save = NULL;
+static size_t    g_halo_save_cap = 0;
+static uint64_t  g_halo_save_last_us = 0;
+
+static void free_halo_save(void) {
+    if (g_halo_save != NULL) {
+        free(g_halo_save);
+        g_halo_save = NULL;
+        g_halo_save_cap = 0;
+    }
+}
+
+static bool ensure_halo_save(size_t pixels) {
+    g_halo_save_last_us = perf_now_us();
+    if (pixels <= g_halo_save_cap)
+        return true;
+    uint32_t* nb = (uint32_t*)realloc(g_halo_save, pixels * sizeof(uint32_t));
+    if (nb == NULL)
+        return false;
+    g_halo_save = nb;
+    g_halo_save_cap = pixels;
+    return true;
+}
+
+static void fb_save_strip(uint32_t** dst_p, int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+    if (rx0 >= rx1 || ry0 >= ry1) return;
+    size_t row_w = (size_t)(rx1 - rx0);
+    uint32_t* dst = *dst_p;
+    for (int32_t y = ry0; y < ry1; y++) {
+        const uint32_t* src = g_fb.px + (size_t)y * (size_t)g_fb.stride_px + (size_t)rx0;
+        memcpy(dst, src, row_w * sizeof(uint32_t));
+        dst += row_w;
+    }
+    *dst_p = dst;
+}
+
+static void fb_restore_strip(const uint32_t** src_p, int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+    if (rx0 >= rx1 || ry0 >= ry1) return;
+    size_t row_w = (size_t)(rx1 - rx0);
+    const uint32_t* src = *src_p;
+    for (int32_t y = ry0; y < ry1; y++) {
+        uint32_t* dst = g_fb.px + (size_t)y * (size_t)g_fb.stride_px + (size_t)rx0;
+        memcpy(dst, src, row_w * sizeof(uint32_t));
+        src += row_w;
+    }
+    *src_p = src;
+}
+
+/* Computes the expanded 4px-world-aligned compose rect [ex0, ex1) x [ey0, ey1)
+ * needed when D = [x0, x1) x [y0, y1) touches any Glass window that falls back
+ * to live backdrop blur. Returns true if expansion is needed. */
+static bool compute_live_backdrop_expand(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+        int32_t* out_x0, int32_t* out_y0, int32_t* out_x1, int32_t* out_y1) {
+    if (x0 == 0 && y0 == 0 && x1 == g_w && y1 == g_h)
+        return false;
+
+    win_t* order[MAX_WINDOWS];
+    int n = 0;
+    bool has_backdrop_any = false;
+    bool has_wp = false;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        win_t* w = &g_srv.wins[i];
+        if (!w->used || w->pending_open_anim || !w->mapped) continue;
+        if (desk_anim_is_genie(&w->anim) || w->anim.opacity == 0u) continue;
+        const surface_t* s = find_surface(w->surface_id);
+        if (s == NULL) continue;
+        if (w->backdrop_style != DESK_BACKDROP_NONE)
+            has_backdrop_any = true;
+        if (w->type == DESK_WIN_TYPE_DESKTOP &&
+                w->x == 0 && w->y == 0 && w->w == g_w && w->h == g_h &&
+                (int32_t)s->w == g_w && (int32_t)s->h == g_h &&
+                s->format != DESK_FORMAT_NV12)
+            has_wp = true;
+        order[n++] = w;
+    }
+    if (!has_backdrop_any)
+        return false;
+
+    for (int i = 1; i < n; i++) {
+        win_t* key = order[i];
+        uint32_t kl = win_layer(key);
+        int j = i - 1;
+        while (j >= 0) {
+            uint32_t jl = win_layer(order[j]);
+            if (jl < kl || (jl == kl && order[j]->z <= key->z))
+                break;
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = key;
+    }
+
+    int32_t ex0 = x0, ey0 = y0, ex1 = x1, ey1 = y1;
+    int32_t total_halo = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        const win_t* w = order[i];
+        if (w->backdrop_style == DESK_BACKDROP_NONE)
+            continue;
+        desk_rect_t bd;
+        if (!desk_anim_is_identity(&w->anim)) {
+            win_extent(w, &bd);
+        } else if (is_decorated(w)) {
+            win_outer_rect(w, &bd);
+        } else {
+            bd.x = w->x; bd.y = w->y; bd.w = w->w; bd.h = w->h;
+        }
+        int32_t rx0 = i_max2(bd.x, ex0);
+        int32_t ry0 = i_max2(bd.y, ey0);
+        int32_t rx1 = i_min2(bd.x + bd.w, ex1);
+        int32_t ry1 = i_min2(bd.y + bd.h, ey1);
+        if (rx0 >= rx1 || ry0 >= ry1)
+            continue;
+
+        int32_t wh = desk_fx_backdrop_halo(w->backdrop_radius);
+        bool needs_live = !has_wp;
+        if (!needs_live) {
+            int32_t cx0 = rx0 - wh, cy0 = ry0 - wh;
+            int32_t cx1 = rx1 + wh, cy1 = ry1 + wh;
+            for (int j = 0; j < i; j++) {
+                const win_t* lo = order[j];
+                if (lo->type == DESK_WIN_TYPE_DESKTOP)
+                    continue;
+                desk_rect_t ext;
+                win_extent(lo, &ext);
+                if (ext.x < cx1 && ext.x + ext.w > cx0 &&
+                        ext.y < cy1 && ext.y + ext.h > cy0) {
+                    needs_live = true;
+                    break;
+                }
+            }
+        }
+        if (!needs_live)
+            continue;
+
+        total_halo += wh;
+        if (total_halo > 192) total_halo = 192;
+        ex0 = i_clamp((x0 - total_halo) & ~3, 0, g_w);
+        ey0 = i_clamp((y0 - total_halo) & ~3, 0, g_h);
+        ex1 = i_clamp((x1 + total_halo + 3) & ~3, 0, g_w);
+        ey1 = i_clamp((y1 + total_halo + 3) & ~3, 0, g_h);
+    }
+
+    if (total_halo == 0 || (ex0 == x0 && ey0 == y0 && ex1 == x1 && ey1 == y1))
+        return false;
+    *out_x0 = ex0; *out_y0 = ey0; *out_x1 = ex1; *out_y1 = ey1;
+    return true;
+}
+
+static void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    x0 = i_clamp(x0, 0, g_w);
+    y0 = i_clamp(y0, 0, g_h);
+    x1 = i_clamp(x1, 0, g_w);
+    y1 = i_clamp(y1, 0, g_h);
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    int32_t ex0, ey0, ex1, ey1;
+    if (!compute_live_backdrop_expand(x0, y0, x1, y1, &ex0, &ey0, &ex1, &ey1)) {
+        compose_region_inner(x0, y0, x1, y1);
+        return;
+    }
+
+    size_t top_px = (size_t)(ex1 - ex0) * (size_t)(y0 - ey0);
+    size_t bot_px = (size_t)(ex1 - ex0) * (size_t)(ey1 - y1);
+    size_t lft_px = (size_t)(x0 - ex0)  * (size_t)(y1 - y0);
+    size_t rgt_px = (size_t)(ex1 - x1)  * (size_t)(y1 - y0);
+    size_t total_px = top_px + bot_px + lft_px + rgt_px;
+    if (total_px == 0u || !ensure_halo_save(total_px)) {
+        compose_region_inner(x0, y0, x1, y1);
+        return;
+    }
+
+    uint32_t* wptr = g_halo_save;
+    fb_save_strip(&wptr, ex0, ey0, ex1, y0);
+    fb_save_strip(&wptr, ex0, y1,  ex1, ey1);
+    fb_save_strip(&wptr, ex0, y0,  x0,  y1);
+    fb_save_strip(&wptr, x1,  y0,  ex1, y1);
+
+    compose_region_inner(ex0, ey0, ex1, ey1);
+
+    const uint32_t* rptr = g_halo_save;
+    fb_restore_strip(&rptr, ex0, ey0, ex1, y0);
+    fb_restore_strip(&rptr, ex0, y1,  ex1, ey1);
+    fb_restore_strip(&rptr, ex0, y0,  x0,  y1);
+    fb_restore_strip(&rptr, x1,  y0,  ex1, y1);
+}
+
+/* Emit coalesced damage for an active interactive drag: only the last actually
+ * composited rect and the current window rect are damaged, avoiding bloated
+ * bounding boxes from intermediate undrawn mouse motion samples. */
+static void drag_flush_damage(void) {
+    if (!g_drag_dirty)
+        return;
+    if (g_drag_drawn_valid)
+        damage_rect(g_drag_drawn_rect.x, g_drag_drawn_rect.y,
+                g_drag_drawn_rect.w, g_drag_drawn_rect.h);
+    if (g_drag_win != NULL && g_drag_win->used && g_drag_win->mapped) {
+        damage_win(g_drag_win);
+        win_extent(g_drag_win, &g_drag_drawn_rect);
+        g_drag_drawn_valid = true;
+    } else {
+        g_drag_drawn_valid = false;
+    }
+    g_drag_dirty = false;
+}
+
 /* Composes the damage and queues it for the display; true when there is
  * something to flush. */
 static bool compose_damage(void) {
+    drag_flush_damage();
     if (g_damage_all) {
+        uint64_t ct0 = perf_now_us();
         compose_region(0, 0, g_w, g_h);
+        sync_cpu_fb_to_disp(0, 0, g_w, g_h);
+        uint64_t dt = perf_now_us() - ct0;
+        g_perf.compose_us += dt;
+        g_perf.frames++;
+        if (dt > g_perf.max_frame_us) g_perf.max_frame_us = dt;
         g_damage_all = false;
         g_damage_n = 0;
         g_flush_all = true;
@@ -2211,9 +3926,11 @@ static bool compose_damage(void) {
         return true;
     }
     if (g_damage_n == 0) return false;
+    uint64_t ct0 = perf_now_us();
     for (int i = 0; i < g_damage_n; i++) {
         const desk_rect_t* r = &g_damage[i];
         compose_region(r->x, r->y, r->x + r->w, r->y + r->h);
+        sync_cpu_fb_to_disp(r->x, r->y, r->x + r->w, r->y + r->h);
         if (g_flush_all) continue;
         if (g_flush_n < DAMAGE_MAX) {
             grect_t* f = &g_flush_rects[g_flush_n++];
@@ -2222,6 +3939,10 @@ static bool compose_damage(void) {
             g_flush_all = true;
         }
     }
+    uint64_t dt = perf_now_us() - ct0;
+    g_perf.compose_us += dt;
+    g_perf.frames++;
+    if (dt > g_perf.max_frame_us) g_perf.max_frame_us = dt;
     g_damage_n = 0;
     return true;
 }
@@ -2260,8 +3981,7 @@ static void pointer_send_enter(win_t* w) {
     if (w == NULL) return;
     desk_evt_pointer_enter_t ev;
     ev.win_id = w->id;
-    ev.x = g_ptr_x;
-    ev.y = g_ptr_y;
+    win_unmap_point(w, g_ptr_x, g_ptr_y, &ev.x, &ev.y);
     ev.reserved = 0;
     conn_push_event(w->conn, DESK_EVT_POINTER_ENTER, &ev, sizeof(ev),
             DESK_EVT_FLAG_PHYSICAL);
@@ -2299,8 +4019,7 @@ static void pointer_update_hover(bool send_motion, int32_t oldx, int32_t oldy,
         desk_evt_pointer_motion_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.win_id = target->id;
-        ev.x = g_ptr_x;
-        ev.y = g_ptr_y;
+        win_unmap_point(target, g_ptr_x, g_ptr_y, &ev.x, &ev.y);
         ev.dx = g_lock_win != NULL ? relx : (g_ptr_x - oldx);
         ev.dy = g_lock_win != NULL ? rely : (g_ptr_y - oldy);
         ev.modifiers = g_mods;
@@ -2313,8 +4032,7 @@ static void pointer_send_button(win_t* w, uint32_t button) {
     desk_evt_pointer_button_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.win_id = w->id;
-    ev.x = g_ptr_x;
-    ev.y = g_ptr_y;
+    win_unmap_point(w, g_ptr_x, g_ptr_y, &ev.x, &ev.y);
     ev.button = button;
     ev.buttons = g_buttons;
     ev.modifiers = g_mods;
@@ -2327,8 +4045,7 @@ static void pointer_send_axis(win_t* w, uint32_t axis, int32_t value) {
     desk_evt_pointer_axis_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.win_id = w->id;
-    ev.x = g_ptr_x;
-    ev.y = g_ptr_y;
+    win_unmap_point(w, g_ptr_x, g_ptr_y, &ev.x, &ev.y);
     ev.axis = axis;
     ev.value = value;
     ev.modifiers = g_mods;
@@ -2479,13 +4196,15 @@ static void handle_mouse_event(const mouse_evt_t* m) {
             int32_t ny = g_resize_orig_y;
             int32_t nw = g_resize_orig_w;
             int32_t nh = g_resize_orig_h;
-            const int32_t min_w = 240;
-            const int32_t min_h = 160;
+            int32_t min_w = (w->min_w > 0) ? i_max(32, w->min_w) : 240;
+            int32_t min_h = (w->min_h > 0) ? i_max(32, w->min_h) : 160;
             int32_t pad_x = is_decorated(w) ? WIN_BORDER : 0;
             int32_t pad_t = is_decorated(w) ? TITLE_H : 0;
             int32_t pad_b = is_decorated(w) ? WIN_BORDER : 0;
             int32_t max_w = i_max(min_w, wa.w - 2 * pad_x);
             int32_t max_h = i_max(min_h, wa.h - pad_t - pad_b);
+            if (w->max_w > 0 && w->max_w < max_w) max_w = i_max(min_w, w->max_w);
+            if (w->max_h > 0 && w->max_h < max_h) max_h = i_max(min_h, w->max_h);
             if ((g_resize_edges & DESK_EDGE_RIGHT) != 0)
                 nw = i_clamp(g_resize_orig_w + dx, min_w, i_max(min_w, wa.x + wa.w - pad_x - nx));
             if ((g_resize_edges & DESK_EDGE_BOTTOM) != 0)
@@ -2502,15 +4221,35 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                 ny = i_clamp(g_resize_orig_y + dy, min_ny, max_ny);
                 nh = g_resize_orig_y + g_resize_orig_h - ny;
             }
-            if (nw > max_w) nw = max_w;
-            if (nh > max_h) nh = max_h;
+            if (nw > max_w) {
+                if ((g_resize_edges & DESK_EDGE_LEFT) != 0)
+                    nx = g_resize_orig_x + g_resize_orig_w - max_w;
+                nw = max_w;
+            }
+            if (nh > max_h) {
+                if ((g_resize_edges & DESK_EDGE_TOP) != 0)
+                    ny = g_resize_orig_y + g_resize_orig_h - max_h;
+                nh = max_h;
+            }
+            if (w->step_w > 1) {
+                int32_t snapped = min_w + ((nw - min_w) / w->step_w) * w->step_w;
+                if ((g_resize_edges & DESK_EDGE_LEFT) != 0)
+                    nx += (nw - snapped);
+                nw = snapped;
+            }
+            if (w->step_h > 1) {
+                int32_t snapped = min_h + ((nh - min_h) / w->step_h) * w->step_h;
+                if ((g_resize_edges & DESK_EDGE_TOP) != 0)
+                    ny += (nh - snapped);
+                nh = snapped;
+            }
             if (nx != w->x || ny != w->y || nw != w->w || nh != w->h) {
                 damage_win(w);
                 w->x = nx;
                 w->y = ny;
                 w->w = nw;
                 w->h = nh;
-                win_touch(w);
+                w->epoch++;
                 damage_win(w);
                 uint64_t now = kernel_tic_ms(0);
                 if (now - g_last_resize_cfg_ms >= 33u) {
@@ -2529,7 +4268,10 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                 int32_t offx = g_drag_max_offx;
                 int32_t offy = g_drag_max_offy;
                 if (w->state == DESK_WIN_STATE_MAXIMIZED) {
+                    damage_win(w);
                     win_change_state(w, DESK_WIN_STATE_NORMAL);
+                    if (desk_anim_is_zoom(&w->anim))
+                        desk_anim_init(&w->anim);
                     int32_t new_outer_w = w->w + 2 * WIN_BORDER;
                     int32_t relx = old_outer_w > 0 ?
                             (offx * new_outer_w) / old_outer_w : 0;
@@ -2544,6 +4286,10 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                     w->y = (maxy >= miny) ? i_clamp(ny, miny, maxy) : miny;
                     win_touch(w);
                     win_info_changed(w);
+                    damage_win(w);
+                    win_extent(w, &g_drag_drawn_rect);
+                    g_drag_drawn_valid = true;
+                    g_drag_dirty = false;
                 }
                 g_drag_dx = g_ptr_x - w->x;
                 g_drag_dy = g_ptr_y - w->y;
@@ -2559,11 +4305,19 @@ static void handle_mouse_event(const mouse_evt_t* m) {
             nx = (maxx >= minx) ? i_clamp(nx, minx, maxx) : minx;
             ny = (maxy >= miny) ? i_clamp(ny, miny, maxy) : miny;
             if (nx != w->x || ny != w->y) {
-                damage_win(w);
+                if (desk_anim_is_zoom(&w->anim)) {
+                    damage_win(w);
+                    desk_anim_init(&w->anim);
+                }
+                if (!g_drag_drawn_valid) {
+                    win_extent(w, &g_drag_drawn_rect);
+                    g_drag_drawn_valid = true;
+                }
                 w->x = nx;
                 w->y = ny;
                 win_touch(w);
-                damage_win(w);
+                g_drag_dirty = true;
+                wake_compositor_locked();
             }
         }
         pointer_update_hover(true, oldx, oldy, relx, rely);
@@ -2571,6 +4325,7 @@ static void handle_mouse_event(const mouse_evt_t* m) {
         damage_cursor(g_ptr_x, g_ptr_y);
         damage_title_hover(oldx, oldy);
         damage_title_hover(g_ptr_x, g_ptr_y);
+        update_widget_hover(g_ptr_x, g_ptr_y);
     }
 
     if (m->state == MOUSE_STATE_DOWN || m->state == MOUSE_STATE_UP) {
@@ -2591,28 +4346,46 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                 win_t* w = h.win;
                 if (h.part != HIT_CONTENT) {
                     /* L1 decoration: close / maximize-restore / minimize / titlebar */
-                    if ((w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
-                        set_focus(w);
-                    win_raise(w);
+                    bool is_tl = (h.part == HIT_CLOSE || h.part == HIT_MINIMIZE || h.part == HIT_MAXIMIZE);
+                    if (!is_tl) {
+                        if ((w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
+                            set_focus(w);
+                        win_raise(w);
+                    }
                     g_wm_button_down = true;
-                    if (h.part == HIT_CLOSE) {
-                        win_send_simple(w, DESK_EVT_WIN_CLOSE, DESK_WIN_CLOSE_USER);
+                    if (is_tl) {
                         g_last_title_win = NULL;
-                    } else if (h.part == HIT_MAXIMIZE) {
-                        if ((w->flags & DESK_WIN_FLAG_MAXIMIZABLE) != 0) {
-                            uint32_t target = (w->state == DESK_WIN_STATE_MAXIMIZED) ?
-                                    DESK_WIN_STATE_NORMAL : DESK_WIN_STATE_MAXIMIZED;
-                            win_change_state(w, target);
-                            g_last_title_win = NULL;
+                        if (bit == DESK_BTN_LEFT && button_enabled(w, h.part)) {
+                            g_tl_press_win = w;
+                            g_tl_press_part = h.part;
                         }
-                    } else if (h.part == HIT_MINIMIZE) {
-                        if ((w->flags & DESK_WIN_FLAG_MINIMIZABLE) != 0) {
-                            win_change_state(w, DESK_WIN_STATE_MINIMIZED);
-                            g_last_title_win = NULL;
+                    } else if (h.part == HIT_WIDGET_CLOSE) {
+                        g_last_title_win = NULL;
+                        if (bit == DESK_BTN_LEFT) {
+                            g_widget_close_win = w;
+                            g_widget_hover_win = w;
+                            g_widget_close_hover = true;
+                        }
+                    } else if (h.part == HIT_WIDGET_BAR) {
+                        g_last_title_win = NULL;
+                        if (bit == DESK_BTN_LEFT && w->state != DESK_WIN_STATE_MINIMIZED) {
+                            g_dragging = true;
+                            g_drag_win = w;
+                            win_extent(w, &g_drag_drawn_rect);
+                            g_drag_drawn_valid = true;
+                            g_drag_dirty = false;
+                            g_drag_dx = g_ptr_x - w->x;
+                            g_drag_dy = g_ptr_y - w->y;
+                            g_drag_from_max = false;
                         }
                     } else if (h.part == HIT_RESIZE) {
                         g_last_title_win = NULL;
                         if (bit == DESK_BTN_LEFT && can_border_resize(w) && h.edges != 0) {
+                            if (desk_anim_is_zoom(&w->anim)) {
+                                damage_win(w);
+                                desk_anim_init(&w->anim);
+                                damage_win(w);
+                            }
                             g_dragging = false;
                             g_drag_win = NULL;
                             g_resizing = true;
@@ -2624,7 +4397,7 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                             g_resize_orig_y = w->y;
                             g_resize_orig_w = w->w;
                             g_resize_orig_h = w->h;
-                            g_last_resize_cfg_ms = kernel_tic_ms(0);
+                            g_last_resize_cfg_ms = 0;
                         }
                     } else if (h.part == HIT_TITLE) {
                         uint64_t now = kernel_tic_ms(0);
@@ -2650,6 +4423,9 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                             if (bit == DESK_BTN_LEFT && w->state != DESK_WIN_STATE_MINIMIZED) {
                                 g_dragging = true;
                                 g_drag_win = w;
+                                win_extent(w, &g_drag_drawn_rect);
+                                g_drag_drawn_valid = true;
+                                g_drag_dirty = false;
                                 g_drag_dx = g_ptr_x - w->x;
                                 g_drag_dy = g_ptr_y - w->y;
                                 g_drag_from_max = (w->state == DESK_WIN_STATE_MAXIMIZED);
@@ -2668,19 +4444,77 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                     if ((w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
                         set_focus(w);
                     win_raise(w);
-                    if (g_ptr_win != w) {
-                        if (g_ptr_win != NULL) pointer_send_leave(g_ptr_win);
-                        g_ptr_win = w;
-                        pointer_send_enter(w);
+                    if (bit == DESK_BTN_LEFT &&
+                            w->type == DESK_WIN_TYPE_WIDGET &&
+                            (w->flags & DESK_WIN_FLAG_BODY_DRAG) != 0 &&
+                            w->state != DESK_WIN_STATE_MINIMIZED &&
+                            w->state != DESK_WIN_STATE_FULLSCREEN) {
+                        g_wm_button_down = true;
+                        g_dragging = true;
+                        g_drag_win = w;
+                        win_extent(w, &g_drag_drawn_rect);
+                        g_drag_drawn_valid = true;
+                        g_drag_dirty = false;
+                        g_drag_dx = g_ptr_x - w->x;
+                        g_drag_dy = g_ptr_y - w->y;
+                        g_drag_from_max = false;
+                        damage_widget_bar(w);
+                    } else {
+                        if (g_ptr_win != w) {
+                            if (g_ptr_win != NULL) pointer_send_leave(g_ptr_win);
+                            g_ptr_win = w;
+                            pointer_send_enter(w);
+                        }
+                        pointer_send_button(w, bit);
                     }
-                    pointer_send_button(w, bit);
                 }
             }
         } else {
             if (g_dnd_active) {
                 dnd_finish_drop();
             } else if (g_wm_button_down) {
+                if (g_tl_press_win != NULL && g_tl_press_win->used && g_tl_press_win->mapped) {
+                    win_t* tw = g_tl_press_win;
+                    int tpart = g_tl_press_part;
+                    g_tl_press_win = NULL;
+                    g_tl_press_part = 0;
+                    desk_rect_t thit;
+                    button_rect(tw, tpart, &thit);
+                    if (bit == DESK_BTN_LEFT && pointer_in_rect(&thit) && button_enabled(tw, tpart)) {
+                        if (tpart == HIT_CLOSE) {
+                            win_send_simple(tw, DESK_EVT_WIN_CLOSE, DESK_WIN_CLOSE_USER);
+                        } else if (tpart == HIT_MINIMIZE) {
+                            win_change_state(tw, DESK_WIN_STATE_MINIMIZED);
+                        } else if (tpart == HIT_MAXIMIZE) {
+                            if ((tw->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
+                                set_focus(tw);
+                            win_raise(tw);
+                            uint32_t target = (tw->state == DESK_WIN_STATE_MAXIMIZED) ?
+                                    DESK_WIN_STATE_NORMAL : DESK_WIN_STATE_MAXIMIZED;
+                            win_change_state(tw, target);
+                        }
+                    }
+                    damage_rect(tw->x - WIN_BORDER, tw->y - TITLE_H,
+                            tw->w + 2 * WIN_BORDER, TITLE_H);
+                } else {
+                    g_tl_press_win = NULL;
+                    g_tl_press_part = 0;
+                }
+                if (g_widget_close_win != NULL && g_widget_close_win->used && g_widget_close_win->mapped) {
+                    win_t* cw = g_widget_close_win;
+                    g_widget_close_win = NULL;
+                    desk_widget_layout_t clo;
+                    widget_bar_layout_for(cw, &clo);
+                    if (bit == DESK_BTN_LEFT &&
+                            desk_widget_hit_bar(&clo, g_ptr_x, g_ptr_y) == DESK_WIDGET_HIT_CLOSE) {
+                        win_send_simple(cw, DESK_EVT_WIN_CLOSE, DESK_WIN_CLOSE_USER);
+                    }
+                    damage_rect(clo.damage.x, clo.damage.y, clo.damage.w, clo.damage.h);
+                } else {
+                    g_widget_close_win = NULL;
+                }
                 if (g_dragging && g_drag_win != NULL && g_drag_win->used) {
+                    drag_flush_damage();
                     win_send_configure(g_drag_win);
                     win_info_changed(g_drag_win);
                 }
@@ -2691,6 +4525,8 @@ static void handle_mouse_event(const mouse_evt_t* m) {
                 g_wm_button_down = false;
                 g_dragging = false;
                 g_drag_win = NULL;
+                g_drag_dirty = false;
+                g_drag_drawn_valid = false;
                 g_drag_from_max = false;
                 g_resizing = false;
                 g_resize_win = NULL;
@@ -3112,9 +4948,12 @@ static void destroy_window(win_t* w, bool send_focus_next) {
     if (g_ptr_win == w) g_ptr_win = NULL;
     if (g_grab_win == w) g_grab_win = NULL;
     if (g_lock_win == w) g_lock_win = NULL;
-    if (g_drag_win == w) { g_drag_win = NULL; g_dragging = false; }
+    if (g_drag_win == w) { drag_flush_damage(); g_drag_win = NULL; g_dragging = false; g_drag_drawn_valid = false; g_drag_dirty = false; }
     if (g_resize_win == w) { g_resize_win = NULL; g_resizing = false; g_resize_edges = 0; }
     if (g_last_title_win == w) g_last_title_win = NULL;
+    if (g_tl_press_win == w) { g_tl_press_win = NULL; g_tl_press_part = 0; }
+    if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
+    if (g_widget_close_win == w) { g_widget_close_win = NULL; }
     for (int i = 0; i < DESK_TOUCH_MAX; i++) {
         if (g_touch_slots[i].target == w)
             g_touch_slots[i].target = NULL;
@@ -3125,6 +4964,10 @@ static void destroy_window(win_t* w, bool send_focus_next) {
             g_srv.wins[i].parent_flags = 0;
         }
     }
+    win_free_title_snap(w);
+    win_free_resize_snap(w);
+    w->anim.active = false;
+    w->anim.mode = DESK_ANIM_NONE;
     win_info_removed(w);
     w->used = false;
     if (had_focus && send_focus_next)
@@ -3266,9 +5109,35 @@ static desk_rect_t work_area(void) {
     return out;
 }
 
+static bool win_pos_collides(const win_t* self, int32_t x, int32_t y) {
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const win_t* o = &g_srv.wins[i];
+        if (!o->used || !o->mapped || o == self)
+            continue;
+        if (o->type != DESK_WIN_TYPE_NORMAL || o->state != DESK_WIN_STATE_NORMAL)
+            continue;
+        int32_t dx = o->x - x;
+        int32_t dy = o->y - y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx < 16 && dy < 16)
+            return true;
+    }
+    return false;
+}
+
 static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
     int32_t x = 0, y = 0;
     desk_rect_t wa = work_area();
+    int32_t padx   = is_decorated(w) ? WIN_BORDER : 0;
+    int32_t padtop = is_decorated(w) ? TITLE_H : 0;
+    int32_t padbot = is_decorated(w) ? WIN_BORDER : 0;
+    int32_t free_w = wa.w - (w->w + 2 * padx);
+    int32_t free_h = wa.h - (w->h + padtop + padbot);
+    /* macOS AppKit NSWindow.center() optical golden ratio:
+     * horizontally centered, vertically ~40% from top / ~60% above Dock. */
+    int32_t center_x = wa.x + padx + (free_w > 0 ? free_w / 2 : 0);
+    int32_t center_y = wa.y + padtop + (free_h > 0 ? (free_h * 2) / 5 : 0);
 
     if (w->type == DESK_WIN_TYPE_DESKTOP) {
         x = 0; y = 0;
@@ -3279,7 +5148,8 @@ static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
             x = (g_w - w->w) / 2;
             y = g_safe.y;
         }
-    } else if ((w->type == DESK_WIN_TYPE_POPUP || w->type == DESK_WIN_TYPE_TOOLTIP) &&
+    } else if ((w->type == DESK_WIN_TYPE_POPUP || w->type == DESK_WIN_TYPE_TOOLTIP ||
+                w->type == DESK_WIN_TYPE_WIDGET) &&
             (w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0) {
         x = r->x; y = r->y;
     } else if (w->type == DESK_WIN_TYPE_NOTIFICATION) {
@@ -3288,27 +5158,52 @@ static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
     } else if (r->x >= 0 && r->y >= 0) {
         x = r->x; y = r->y;
     } else if (w->type == DESK_WIN_TYPE_DIALOG) {
-        int32_t padtop = is_decorated(w) ? TITLE_H : 0;
-        x = wa.x + (wa.w - w->w) / 2;
-        y = wa.y + padtop + (wa.h - padtop - w->h) / 2;
+        x = center_x;
+        y = center_y;
     } else {
-        int cascade = 0;
+        /* macOS cascadeTopLeft(from:): first normal window opens optically centered;
+         * subsequent windows cascade down-right by one titlebar height from the
+         * topmost visible normal window so every titlebar remains accessible. */
+        win_t* anchor = NULL;
         for (int i = 0; i < MAX_WINDOWS; i++) {
             win_t* o = &g_srv.wins[i];
-            if (o->used && o->mapped &&
-                    (o->type == DESK_WIN_TYPE_NORMAL || o->type == DESK_WIN_TYPE_DIALOG))
-                cascade++;
+            if (!o->used || !o->mapped || o == w)
+                continue;
+            if (o->type != DESK_WIN_TYPE_NORMAL || o->state != DESK_WIN_STATE_NORMAL)
+                continue;
+            if (anchor == NULL || o->z > anchor->z)
+                anchor = o;
         }
-        int idx = cascade % 4;
-        int col = idx % 2;
-        int row = (idx / 2) % 2;
-        x = wa.x + (wa.w / 4) * (col == 0 ? 1 : 3) - w->w / 2;
-        y = wa.y + wa.h / 6 + col * 40 + row * 90;
+        int32_t step = (padtop >= 24) ? padtop : 36;
+        int32_t fx0 = wa.x + padx;
+        int32_t fx1 = wa.x + wa.w - w->w - padx;
+        int32_t fy0 = wa.y + padtop;
+        int32_t fy1 = wa.y + wa.h - w->h - padbot;
+
+        if (anchor == NULL) {
+            x = center_x;
+            y = center_y;
+        } else {
+            x = anchor->x + step;
+            y = anchor->y + step;
+        }
+
+        for (int tries = 0; tries < 8; tries++) {
+            if (fx1 >= fx0 && fy1 >= fy0 &&
+                    (x > fx1 - 12 || y > fy1 - 12)) {
+                int32_t wrap_x = center_x - step * 2 + (tries % 3) * step;
+                int32_t wrap_y = wa.y + padtop + (free_h > 0 ? free_h / 6 : 16);
+                if (wrap_x < fx0 + 24) wrap_x = fx0 + 24;
+                x = wrap_x;
+                y = wrap_y;
+            }
+            if (!win_pos_collides(w, x, y))
+                break;
+            x += step;
+            y += step;
+        }
     }
     if (w->type != DESK_WIN_TYPE_DESKTOP) {
-        int32_t padx = is_decorated(w) ? WIN_BORDER : 0;
-        int32_t padtop = is_decorated(w) ? TITLE_H : 0;
-        int32_t padbot = is_decorated(w) ? WIN_BORDER : 0;
         desk_rect_t lim = (w->type == DESK_WIN_TYPE_PANEL) ? g_safe : wa;
         int32_t fx0 = lim.x + padx;
         int32_t fx1 = lim.x + lim.w - w->w - padx;
@@ -3321,6 +5216,121 @@ static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
     }
     w->x = x;
     w->y = y;
+}
+
+/* Live runtime resolution switch: updates /dev/disp0 (QEMU ramfb + SHM),
+ * reattaches the display graph, recomputes safe area & panel shape spans,
+ * re-fits open windows inside the new work area, and notifies all clients
+ * via DESK_EVT_DISPLAY_CHANGED (DESK_DISPLAY_CHG_MODE). */
+static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
+    uint32_t new_w = req_w & ~1u;
+    uint32_t new_h = req_h & ~1u;
+    if (new_w < 640u || new_w > 3840u || new_h < 480u || new_h > 3840u ||
+        (uint64_t)new_w * (uint64_t)new_h > (uint64_t)(3840u * 2160u))
+        return DESK_ERR_INVAL;
+    if ((int32_t)new_w == g_w && (int32_t)new_h == g_h)
+        return DESK_OK;
+
+    /* Wait briefly for any in-flight scan-out flush to complete. */
+    for (int guard = 0; guard < 200 && display_busy(&g_display); guard++)
+        usleep(1000);
+
+    if (display_set("/dev/disp0", (int)new_w, (int)new_h, 32) != 0) {
+        klog("deskd: display_set(%u, %u) failed\n", new_w, new_h);
+        return DESK_ERR_STATE;
+    }
+
+    graph_t* g = display_fetch_graph(&g_display);
+    if (g == NULL || g->buffer == NULL || g->w <= 0 || g->h <= 0) {
+        klog("deskd: display_fetch_graph failed after mode switch\n");
+        return DESK_ERR_NOMEM;
+    }
+
+    g_disp_graph = g;
+    g_w = g->w;
+    g_h = g->h;
+    uint32_t chg_mask = DESK_DISPLAY_CHG_MODE;
+    uint32_t old_scale = g_scale;
+    uint32_t new_scale = default_scale_for_mode(g_w, g_h);
+    if (g_scale != new_scale) {
+        g_scale = new_scale;
+        theme_apply_tokens();
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            if (g_srv.wins[i].used)
+                win_free_title_snap(&g_srv.wins[i]);
+        }
+        chg_mask |= DESK_DISPLAY_CHG_SCALE;
+    }
+    init_fb_buffers();
+    desk_shape_safe_rect(&g_shape, g_w, g_h, &g_safe);
+    shape_spans_init();
+    set_clip(0, 0, g_w, g_h);
+
+    g_ptr_x = i_clamp(g_ptr_x, 0, g_w - 1);
+    g_ptr_y = i_clamp(g_ptr_y, 0, g_h - 1);
+    g_flush_pending = false;
+    g_flush_all = true;
+    g_flush_n = 0;
+
+    /* Broadcast display/scale change first so clients update ui_scale before
+     * processing the resized WIN_CONFIGURE frames below. */
+    broadcast_display_changed(chg_mask);
+
+    /* Re-fit mapped application windows so none become stranded off-screen
+     * and open windows preserve their logical size across HiDPI scale changes. */
+    desk_rect_t wa = work_area();
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        win_t* w = &g_srv.wins[i];
+        if (!w->used || !w->mapped)
+            continue;
+        if (w->type == DESK_WIN_TYPE_PANEL)
+            continue;
+
+        int32_t ox = w->x, oy = w->y, ow = w->w, oh = w->h;
+        if (w->type == DESK_WIN_TYPE_DESKTOP) {
+            w->x = 0;
+            w->y = 0;
+            w->w = g_w;
+            w->h = g_h;
+        } else if (w->state == DESK_WIN_STATE_FULLSCREEN) {
+            apply_fullscreen_geom(w);
+        } else if (w->state == DESK_WIN_STATE_MAXIMIZED) {
+            apply_maximized_geom(w);
+        } else {
+            if (old_scale != new_scale && old_scale >= 250u && new_scale >= 250u) {
+                w->w = (int32_t)(((int64_t)w->w * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->h = (int32_t)(((int64_t)w->h * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->x = (int32_t)(((int64_t)w->x * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->y = (int32_t)(((int64_t)w->y * (int64_t)new_scale + old_scale / 2) / old_scale);
+                if (w->min_w > 0) w->min_w = (int32_t)(((int64_t)w->min_w * (int64_t)new_scale + old_scale / 2) / old_scale);
+                if (w->min_h > 0) w->min_h = (int32_t)(((int64_t)w->min_h * (int64_t)new_scale + old_scale / 2) / old_scale);
+                if (w->max_w > 0) w->max_w = (int32_t)(((int64_t)w->max_w * (int64_t)new_scale + old_scale / 2) / old_scale);
+                if (w->max_h > 0) w->max_h = (int32_t)(((int64_t)w->max_h * (int64_t)new_scale + old_scale / 2) / old_scale);
+            }
+            int32_t padx   = is_decorated(w) ? WIN_BORDER : 0;
+            int32_t padtop = is_decorated(w) ? TITLE_H : 0;
+            int32_t padbot = is_decorated(w) ? WIN_BORDER : 0;
+            int32_t max_w  = i_max(160, wa.w - 2 * padx);
+            int32_t max_h  = i_max(120, wa.h - padtop - padbot);
+            if (w->w > max_w) w->w = max_w;
+            if (w->h > max_h) w->h = max_h;
+            int32_t min_x = wa.x + padx;
+            int32_t max_x = wa.x + wa.w - w->w - padx;
+            int32_t min_y = wa.y + padtop;
+            int32_t max_y = wa.y + wa.h - w->h - padbot;
+            w->x = (max_x >= min_x) ? i_clamp(w->x, min_x, max_x) : min_x;
+            w->y = (max_y >= min_y) ? i_clamp(w->y, min_y, max_y) : min_y;
+        }
+        if (w->x != ox || w->y != oy || w->w != ow || w->h != oh) {
+            w->epoch++;
+            win_send_configure(w);
+        }
+    }
+
+    damage_all();
+    klog("deskd: display mode switched to %dx%d scale=%u (safe=%d,%d %dx%d)\n",
+            g_w, g_h, g_scale, g_safe.x, g_safe.y, g_safe.w, g_safe.h);
+    return DESK_OK;
 }
 
 static int32_t handle_request(conn_t* c, uint16_t type,
@@ -3342,23 +5352,30 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             return DESK_ERR_VERSION;
         c->version = desk_version_negotiate(DESK_VERSION, r->client_version);
         c->conn_flags = 0;
+        bool priv = conn_is_privileged(c);
         if ((r->conn_flags & DESK_CONN_FLAG_WANT_TOUCH) != 0)
             c->conn_flags |= DESK_CONN_FLAG_WANT_TOUCH;
-        if ((r->conn_flags & DESK_CONN_FLAG_SHELL) != 0)
+        if ((r->conn_flags & DESK_CONN_FLAG_SHELL) != 0 && priv)
             c->conn_flags |= DESK_CONN_FLAG_SHELL;
-        if ((r->conn_flags & DESK_CONN_FLAG_IME) != 0) {
+        if ((r->conn_flags & DESK_CONN_FLAG_IME) != 0 && priv) {
             c->conn_flags |= DESK_CONN_FLAG_IME;
             g_ime_conn = c;
         }
+        if ((r->conn_flags & DESK_CONN_FLAG_CAPTURE) != 0 && priv)
+            c->conn_flags |= DESK_CONN_FLAG_CAPTURE;
+        if ((r->conn_flags & DESK_CONN_FLAG_INPUT_INJECT) != 0 && priv)
+            c->conn_flags |= DESK_CONN_FLAG_INPUT_INJECT;
         c->caps = SERVER_CAPS_V11;
         if (!g_g2d_available)
             c->caps &= ~(DESK_CAP_G2D_ACCEL | DESK_CAP_GPU_BUFFER_SHARING);
+        c->caps_hi = DESK_CAP2_ALL_V12;
         c->subscribed = false;
         c->sub_filter = 0;
         desk_rep_hello_t* out = (desk_rep_hello_t*)rep;
         memset(out, 0, sizeof(*out));
         out->server_version = DESK_VERSION;
         out->server_caps = c->caps;
+        out->server_caps_hi = c->caps_hi;
         out->conn_flags = c->conn_flags;
         out->display_count = 1;
         out->max_windows = DESK_MAX_WINDOWS;
@@ -3367,6 +5384,19 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         fill_display_desc(&out->primary);
         c->hello_ok = true;
         *rep_len = sizeof(*out);
+        return DESK_OK;
+    }
+    case DESK_REQ_SET_DISPLAY_POWER: {
+        if (!conn_is_shell(c) && !conn_is_privileged(c))
+            return DESK_ERR_ACCESS;
+        if (plen < sizeof(desk_req_set_display_power_t))
+            return DESK_ERR_INVAL;
+        const desk_req_set_display_power_t* r = (const desk_req_set_display_power_t*)p;
+        if (r->display_index != 0)
+            return DESK_ERR_NOSUCH;
+        if (r->power_state > DESK_POWER_OFF)
+            return DESK_ERR_INVAL;
+        set_display_power(r->power_state, 0);
         return DESK_OK;
     }
     case DESK_REQ_GET_DISPLAY: {
@@ -3405,6 +5435,11 @@ static int32_t handle_request(conn_t* c, uint16_t type,
                 return DESK_ERR_INVAL;
             if (g_scale != r->scale) {
                 g_scale = r->scale;
+                theme_apply_tokens();
+                for (int i = 0; i < MAX_WINDOWS; i++) {
+                    if (g_srv.wins[i].used)
+                        win_free_title_snap(&g_srv.wins[i]);
+                }
                 changed |= DESK_DISPLAY_CHG_SCALE;
             }
         }
@@ -3413,6 +5448,14 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             damage_all();
         }
         return DESK_OK;
+    }
+    case DESK_REQ_SET_DISPLAY_MODE: {
+        if (plen < sizeof(desk_req_set_display_mode_t))
+            return DESK_ERR_INVAL;
+        const desk_req_set_display_mode_t* r = (const desk_req_set_display_mode_t*)p;
+        if (r->display_index != 0)
+            return DESK_ERR_NOSUCH;
+        return apply_display_mode(r->width, r->height);
     }
 
     case DESK_REQ_SURFACE_CREATE: {
@@ -3509,7 +5552,7 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         s->h = r->height;
         s->stride = stride;
         s->format = fmt;
-        s->flags = (r->flags & (DESK_SURFACE_FLAG_OPAQUE | DESK_SURFACE_FLAG_ALPHA));
+        s->flags = (r->flags & (DESK_SURFACE_FLAG_OPAQUE | DESK_SURFACE_FLAG_ALPHA | DESK_SURFACE_FLAG_NO_SNAPSHOT));
         if (want_dbl) s->flags |= DESK_SURFACE_FLAG_DOUBLE_BUFFER;
         if (gpu_dma) s->flags |= DESK_SURFACE_FLAG_GPU_DMA;
         s->shm_id = shm_id;
@@ -3524,6 +5567,7 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         s->snap_shm_id = -1;
         s->snap = NULL;
         s->snap_valid = false;
+        s->committed = false;
         s->bound_win = -1;
         s->bound_subsurf = -1;
         desk_rep_surface_create_t* out = (desk_rep_surface_create_t*)rep;
@@ -3562,21 +5606,38 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         if (s->double_buffered && s->back_px != NULL) {
             /* Zero-copy swapchain flip: client committed buffer 0 or 1. */
             s->front_idx = (r->reserved & 1u);
-        } else {
+        } else if ((s->flags & DESK_SURFACE_FLAG_NO_SNAPSHOT) == 0u) {
             /* Snapshot single-buffered surface before composing. */
             surface_snapshot(s);
         }
+        s->committed = true;
         s->pending_frame = true;
         s->pending_frame_id = r->frame_id;
         g_frames_pending = true;
+        wake_compositor_locked();
         win_t* w = win_for_surface(s->id);
-        if (w != NULL && w->mapped) {
-            if (r->damage_count == 0) {
-                damage_rect(w->x, w->y, w->w, w->h);
-            } else {
-                for (uint32_t i = 0; i < r->damage_count; i++) {
-                    const desk_rect_t* d = &r->damage[i];
-                    damage_rect(w->x + d->x, w->y + d->y, d->w, d->h);
+        if (w != NULL) {
+            win_free_resize_snap(w);
+            if (w->type == DESK_WIN_TYPE_DESKTOP) {
+                g_wp_gen++;
+                desk_fx_wp_invalidate();
+            }
+            w->has_committed = true;
+            if (w->mapped && w->pending_open_anim) {
+                w->pending_open_anim = false;
+                win_capture_title_snap(w);
+                desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                damage_win(w);
+            } else if (w->mapped) {
+                if (!desk_anim_is_identity(&w->anim)) {
+                    damage_win(w);
+                } else if (r->damage_count == 0) {
+                    damage_rect(w->x, w->y, w->w, w->h);
+                } else {
+                    for (uint32_t i = 0; i < r->damage_count; i++) {
+                        const desk_rect_t* d = &r->damage[i];
+                        damage_rect(w->x + d->x, w->y + d->y, d->w, d->h);
+                    }
                 }
             }
         } else {
@@ -3707,7 +5768,7 @@ static int32_t handle_request(conn_t* c, uint16_t type,
                 rep_cap < sizeof(desk_win_configure_t))
             return DESK_ERR_INVAL;
         const desk_req_win_create_t* r = (const desk_req_win_create_t*)p;
-        if (r->type > DESK_WIN_TYPE_NOTIFICATION)
+        if (r->type > DESK_WIN_TYPE_WIDGET)
             return DESK_ERR_INVAL;
         surface_t* s = find_surface(r->surface_id);
         if (s == NULL || s->conn != c)
@@ -3734,8 +5795,10 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         w->w = (int32_t)s->w;
         w->h = (int32_t)s->h;
         w->epoch = 1;
+        w->acked_epoch = 1;
         w->z = ++g_srv.next_z;
         w->cursor_id = DESK_CURSOR_DEFAULT;
+        desk_anim_init(&w->anim);
         copy_field(w->title, sizeof(w->title), r->title);
         copy_field(w->app_id, sizeof(w->app_id), r->app_id);
         place_new_window(w, r);
@@ -3765,8 +5828,9 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             return DESK_ERR_NOSUCH;
         bool show = r->show != 0;
         if (show && !w->mapped) {
+            bool was_min = (w->state == DESK_WIN_STATE_MINIMIZED);
             w->mapped = true;
-            if (w->state == DESK_WIN_STATE_MINIMIZED) {
+            if (was_min) {
                 w->state = w->prev_state;
                 if (w->state == DESK_WIN_STATE_MAXIMIZED)
                     apply_maximized_geom(w);
@@ -3780,11 +5844,36 @@ static int32_t handle_request(conn_t* c, uint16_t type,
                 win_raise(w);
                 if (g_focus_win == NULL || (w->flags & DESK_WIN_FLAG_TAKE_FOCUS) != 0)
                     set_focus(w);
+                if (was_min) {
+                    desk_rect_t g_src, g_dst;
+                    if (is_decorated(w))
+                        win_outer_rect(w, &g_src);
+                    else {
+                        g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+                    }
+                    if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
+                        g_dst = w->anim.genie_dst;
+                    else
+                        find_dock_genie_target(w, &g_dst);
+                    win_capture_title_snap(w);
+                    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
+                } else if (w->has_committed) {
+                    win_capture_title_snap(w);
+                    desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                } else {
+                    w->pending_open_anim = true;
+                }
             }
             win_info_changed(w);
             damage_all();
         } else if (!show && w->mapped) {
             w->mapped = false;
+            w->pending_open_anim = false;
+            if (!desk_anim_is_genie(&w->anim)) {
+                w->anim.active = false;
+                w->anim.mode = DESK_ANIM_NONE;
+                win_free_title_snap(w);
+            }
             if (g_focus_win == w) {
                 w->focused = false;
                 release_lock_grab(w);
@@ -3795,6 +5884,8 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             } else {
                 win_info_changed(w);
             }
+            if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
+            if (g_widget_close_win == w) { g_widget_close_win = NULL; }
             damage_all();
         }
         return DESK_OK;
@@ -4024,9 +6115,10 @@ static int32_t handle_request(conn_t* c, uint16_t type,
                 (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG)) {
             allowed = true;
         } else if (w->conn == c &&
-                (w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0 &&
-                (w->type == DESK_WIN_TYPE_PANEL || w->type == DESK_WIN_TYPE_POPUP ||
-                 w->type == DESK_WIN_TYPE_TOOLTIP)) {
+                ((w->type == DESK_WIN_TYPE_DESKTOP) ||
+                 ((w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0 &&
+                  (w->type == DESK_WIN_TYPE_PANEL || w->type == DESK_WIN_TYPE_POPUP ||
+                   w->type == DESK_WIN_TYPE_TOOLTIP || w->type == DESK_WIN_TYPE_WIDGET)))) {
             allowed = true;
         }
         if (!allowed)
@@ -4117,6 +6209,9 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         g_wm_button_down = true;
         g_dragging = true;
         g_drag_win = w;
+        win_extent(w, &g_drag_drawn_rect);
+        g_drag_drawn_valid = true;
+        g_drag_dirty = false;
         g_drag_dx = g_ptr_x - w->x;
         g_drag_dy = g_ptr_y - w->y;
         g_drag_from_max = (w->state == DESK_WIN_STATE_MAXIMIZED);
@@ -4126,6 +6221,8 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             g_drag_max_offy = 0;
         }
         win_raise(w);
+        if (win_has_widget_bar(w))
+            damage_widget_bar(w);
         return DESK_OK;
     }
     case DESK_REQ_WIN_INTERACTIVE_RESIZE: {
@@ -4161,6 +6258,7 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         g_resize_orig_y = w->y;
         g_resize_orig_w = w->w;
         g_resize_orig_h = w->h;
+        g_last_resize_cfg_ms = 0;
         win_raise(w);
         return DESK_OK;
     }
@@ -4177,6 +6275,12 @@ static int32_t handle_request(conn_t* c, uint16_t type,
         if (ns->bound_win > 0 && ns->bound_win != w->id)
             return DESK_ERR_BUSY;
         surface_t* old = find_surface(w->surface_id);
+        if (old != NULL && old != ns && w->mapped && !ns->committed) {
+            if (old->committed)
+                win_capture_resize_snap(w, old);
+        } else if (ns->committed) {
+            win_free_resize_snap(w);
+        }
         if (old != NULL && old->bound_win == w->id)
             old->bound_win = -1;
         ns->bound_win = w->id;
@@ -4188,7 +6292,11 @@ static int32_t handle_request(conn_t* c, uint16_t type,
             w->w = (int32_t)ns->w;
             w->h = (int32_t)ns->h;
         }
-        win_touch(w);
+        if ((int32_t)ns->w != w->w || (int32_t)ns->h != w->h) {
+            win_touch(w);
+        } else {
+            w->epoch++;
+        }
         win_info_changed(w);
         damage_all();
         return DESK_OK;
@@ -4553,6 +6661,268 @@ static int32_t handle_request(conn_t* c, uint16_t type,
                 DESK_EVT_FLAG_SYNTHETIC);
         return DESK_OK;
     }
+    case DESK_REQ_WIN_ACK_CONFIGURE: {
+        if (plen < sizeof(desk_req_win_ack_configure_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_ack_configure_t* r = (const desk_req_win_ack_configure_t*)p;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || w->conn != c)
+            return DESK_ERR_NOSUCH;
+        if (r->epoch > w->acked_epoch)
+            w->acked_epoch = r->epoch;
+        return DESK_OK;
+    }
+    case DESK_REQ_WIN_SET_SIZE_HINTS: {
+        if (plen < sizeof(desk_req_win_set_size_hints_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_set_size_hints_t* r = (const desk_req_win_set_size_hints_t*)p;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || (w->conn != c && !conn_is_shell(c)))
+            return DESK_ERR_NOSUCH;
+        w->min_w = r->min_w > 0 ? r->min_w : 0;
+        w->min_h = r->min_h > 0 ? r->min_h : 0;
+        w->max_w = r->max_w > 0 ? r->max_w : 0;
+        w->max_h = r->max_h > 0 ? r->max_h : 0;
+        w->step_w = r->step_w > 0 ? r->step_w : 0;
+        w->step_h = r->step_h > 0 ? r->step_h : 0;
+        return DESK_OK;
+    }
+    case DESK_REQ_WIN_SET_BACKDROP: {
+        if (plen < sizeof(desk_req_win_set_backdrop_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_set_backdrop_t* r = (const desk_req_win_set_backdrop_t*)p;
+        if (r->style > DESK_BACKDROP_ACRYLIC)
+            return DESK_ERR_INVAL;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || (w->conn != c && !conn_is_shell(c)))
+            return DESK_ERR_NOSUCH;
+        w->backdrop_style = r->style;
+        w->backdrop_radius = r->radius;
+        w->backdrop_tint = r->tint_argb;
+        w->backdrop_corner = r->corner_radius;
+        g_theme_reload_requested = true;
+        damage_win(w);
+        return DESK_OK;
+    }
+    case DESK_REQ_WIN_SET_REGIONS: {
+        if (plen < sizeof(desk_req_win_set_regions_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_set_regions_t* r = (const desk_req_win_set_regions_t*)p;
+        if (r->opaque_count > DESK_REGION_MAX || r->input_count > DESK_REGION_MAX)
+            return DESK_ERR_INVAL;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || (w->conn != c && !conn_is_shell(c)))
+            return DESK_ERR_NOSUCH;
+        if ((r->flags & DESK_REGION_SET_OPAQUE) != 0) {
+            w->opaque_count = r->opaque_count;
+            if (r->opaque_count > 0)
+                memcpy(w->opaque_rects, r->opaque, r->opaque_count * sizeof(desk_rect_t));
+        }
+        if ((r->flags & DESK_REGION_SET_INPUT) != 0) {
+            if (r->input_count == 0) {
+                w->has_input_region = false;
+                w->input_count = 0;
+            } else {
+                w->has_input_region = true;
+                w->input_count = r->input_count;
+                memcpy(w->input_rects, r->input, r->input_count * sizeof(desk_rect_t));
+            }
+        }
+        damage_win(w);
+        return DESK_OK;
+    }
+    case DESK_REQ_WIN_SET_TRANSFORM: {
+        if (plen < sizeof(desk_req_win_set_transform_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_set_transform_t* r = (const desk_req_win_set_transform_t*)p;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || (w->conn != c && !conn_is_shell(c)))
+            return DESK_ERR_NOSUCH;
+        damage_win(w);
+        desk_anim_set(&w->anim, r->flags, r->tx, r->ty, r->scale_x, r->scale_y,
+                r->opacity, r->duration_ms, kernel_tic_ms(0));
+        damage_win(w);
+        return DESK_OK;
+    }
+    case DESK_REQ_INJECT_INPUT: {
+        if (!conn_can_inject(c))
+            return DESK_ERR_ACCESS;
+        if (plen < sizeof(desk_req_inject_input_t))
+            return DESK_ERR_INVAL;
+        const desk_req_inject_input_t* r = (const desk_req_inject_input_t*)p;
+        if (g_power_state == DESK_POWER_OFF)
+            set_display_power(DESK_POWER_ON, 1);
+        switch (r->kind) {
+        case DESK_INJECT_PTR_MOTION: {
+            int32_t oldx = g_ptr_x, oldy = g_ptr_y;
+            g_ptr_x = i_clamp(r->a, 0, g_w - 1);
+            g_ptr_y = i_clamp(r->b, 0, g_h - 1);
+            if (g_ptr_x != oldx || g_ptr_y != oldy) {
+                damage_cursor(oldx, oldy);
+                damage_cursor(g_ptr_x, g_ptr_y);
+                pointer_update_hover(true, oldx, oldy, r->c, r->d);
+            }
+            return DESK_OK;
+        }
+        case DESK_INJECT_PTR_BUTTON: {
+            mouse_evt_t me;
+            memset(&me, 0, sizeof(me));
+            me.type = MOUSE_TYPE_ABS;
+            int32_t px = i_clamp(r->c, 0, g_w - 1);
+            int32_t py = i_clamp(r->d, 0, g_h - 1);
+            me.x = (g_w > 0) ? (int32_t)(((int64_t)px * 32768) / g_w) : 0;
+            me.y = (g_h > 0) ? (int32_t)(((int64_t)py * 32768) / g_h) : 0;
+            me.state = r->b ? MOUSE_STATE_DOWN : MOUSE_STATE_UP;
+            if (r->a == DESK_BTN_RIGHT) me.button = MOUSE_BUTTON_RIGHT;
+            else if (r->a == DESK_BTN_MIDDLE) me.button = MOUSE_BUTTON_MID;
+            else me.button = MOUSE_BUTTON_LEFT;
+            handle_mouse_event(&me);
+            return DESK_OK;
+        }
+        case DESK_INJECT_PTR_AXIS: {
+            win_t* target = current_route_target();
+            if (target != NULL)
+                pointer_send_axis(target, (uint32_t)r->a, r->b);
+            return DESK_OK;
+        }
+        case DESK_INJECT_KEY: {
+            win_t* target = g_focus_win;
+            if (target != NULL && target->used) {
+                desk_evt_key_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.win_id = target->id;
+                ev.keycode = (uint32_t)r->a;
+                ev.modifiers = (uint32_t)r->c;
+                conn_push_event(target->conn,
+                        r->b ? DESK_EVT_KEY_PRESS : DESK_EVT_KEY_RELEASE,
+                        &ev, sizeof(ev), DESK_EVT_FLAG_SYNTHETIC);
+                if (r->b && r->d >= 0x20 && r->d < 0x7f) {
+                    desk_evt_text_input_t te;
+                    memset(&te, 0, sizeof(te));
+                    te.win_id = target->id;
+                    te.len = 1;
+                    te.text[0] = (char)r->d;
+                    conn_push_event(target->conn, DESK_EVT_TEXT_INPUT,
+                            &te, sizeof(te), DESK_EVT_FLAG_SYNTHETIC);
+                }
+            }
+            return DESK_OK;
+        }
+        case DESK_INJECT_TOUCH: {
+            touch_mt_evt_t frame;
+            memset(&frame, 0, sizeof(frame));
+            frame.x_max = (uint16_t)(g_w > 0 ? g_w : 1);
+            frame.y_max = (uint16_t)(g_h > 0 ? g_h : 1);
+            frame.contact_count = 1;
+            frame.contacts[0].id = (uint8_t)i_clamp(r->a, 0, DESK_TOUCH_MAX - 1);
+            frame.contacts[0].tip = (uint8_t)(r->b != 0 ? 1 : 0);
+            frame.contacts[0].x = (uint16_t)i_clamp(r->c, 0, g_w > 0 ? g_w - 1 : 0);
+            frame.contacts[0].y = (uint16_t)i_clamp(r->d, 0, g_h > 0 ? g_h - 1 : 0);
+            handle_touch_frame(&frame);
+            return DESK_OK;
+        }
+        default:
+            return DESK_ERR_INVAL;
+        }
+    }
+    case DESK_REQ_CAPTURE_FRAME: {
+        if (!conn_can_capture(c))
+            return DESK_ERR_ACCESS;
+        if (plen < sizeof(desk_req_capture_frame_t) ||
+                rep_cap < sizeof(desk_rep_capture_frame_t))
+            return DESK_ERR_INVAL;
+        const desk_req_capture_frame_t* r = (const desk_req_capture_frame_t*)p;
+        if (r->display_index != 0)
+            return DESK_ERR_NOSUCH;
+        const uint32_t* src_px = NULL;
+        uint32_t src_w = 0, src_h = 0, src_stride_px = 0;
+        uint32_t src_fmt = DESK_FORMAT_XRGB8888;
+        if (r->target_win_id <= 0) {
+            src_px = g_fb.px;
+            src_w = (uint32_t)g_w;
+            src_h = (uint32_t)g_h;
+            src_stride_px = (uint32_t)g_fb.stride_px;
+        } else {
+            win_t* w = find_win(r->target_win_id);
+            if (w == NULL || !w->used)
+                return DESK_ERR_NOSUCH;
+            surface_t* s = find_surface(w->surface_id);
+            if (s == NULL || s->format == DESK_FORMAT_NV12)
+                return DESK_ERR_NOSUCH;
+            src_px = surface_front_pixels(s);
+            src_w = s->w;
+            src_h = s->h;
+            src_stride_px = s->stride / 4u;
+            src_fmt = s->format;
+        }
+        if (src_px == NULL || src_w == 0 || src_h == 0)
+            return DESK_ERR_STATE;
+
+        uint32_t dst_w = src_w, dst_h = src_h;
+        if (r->max_w > 0 && dst_w > r->max_w) {
+            dst_h = (uint32_t)(((uint64_t)dst_h * r->max_w) / dst_w);
+            dst_w = r->max_w;
+            if (dst_h == 0) dst_h = 1;
+        }
+        if (r->max_h > 0 && dst_h > r->max_h) {
+            dst_w = (uint32_t)(((uint64_t)dst_w * r->max_h) / dst_h);
+            dst_h = r->max_h;
+            if (dst_w == 0) dst_w = 1;
+        }
+        uint32_t bytes = dst_w * dst_h * 4u;
+        if (c->cap_shm_px == NULL || bytes > c->cap_shm_bytes ||
+                (c->cap_shm_bytes >= (256u * 1024u) && bytes <= c->cap_shm_bytes / 2u)) {
+            if (c->cap_shm_px != NULL || c->cap_shm_id > 0) {
+                shm_free(c->cap_shm_id, c->cap_shm_px);
+                c->cap_shm_px = NULL;
+                c->cap_shm_id = -1;
+                c->cap_shm_bytes = 0;
+            }
+            int32_t sid = shm_alloc(bytes);
+            if (sid <= 0)
+                return DESK_ERR_NOMEM;
+            uint32_t* ptr = (uint32_t*)shmat(sid, 0, 0);
+            if (ptr == NULL || ptr == (void*)-1) {
+                shm_free(sid, NULL);
+                return DESK_ERR_NOMEM;
+            }
+            c->cap_shm_id = sid;
+            c->cap_shm_px = ptr;
+            c->cap_shm_bytes = bytes;
+        }
+        c->cap_shm_last_us = perf_now_us();
+        if (dst_w == src_w && dst_h == src_h) {
+            for (uint32_t y = 0; y < dst_h; y++) {
+                memcpy(c->cap_shm_px + y * dst_w,
+                       src_px + y * src_stride_px,
+                       (size_t)dst_w * 4u);
+            }
+        } else {
+            uint32_t step_x = (src_w << 16) / dst_w;
+            uint32_t step_y = (src_h << 16) / dst_h;
+            for (uint32_t y = 0; y < dst_h; y++) {
+                uint32_t sy = (y * step_y) >> 16;
+                if (sy >= src_h) sy = src_h - 1u;
+                const uint32_t* sr = src_px + sy * src_stride_px;
+                uint32_t* dr = c->cap_shm_px + y * dst_w;
+                uint32_t fx = 0;
+                for (uint32_t x = 0; x < dst_w; x++, fx += step_x) {
+                    uint32_t sx = fx >> 16;
+                    if (sx >= src_w) sx = src_w - 1u;
+                    dr[x] = sr[sx];
+                }
+            }
+        }
+        desk_rep_capture_frame_t* out = (desk_rep_capture_frame_t*)rep;
+        memset(out, 0, sizeof(*out));
+        out->shm_id = c->cap_shm_id;
+        out->width = dst_w;
+        out->height = dst_h;
+        out->stride = dst_w * 4u;
+        out->format = src_fmt;
+        *rep_len = sizeof(*out);
+        return DESK_OK;
+    }
     case DESK_REQ_NOTIFY:
     case DESK_REQ_MENU_SET:
     default:
@@ -4597,8 +6967,14 @@ static conn_t* conn_alloc(int fd, int from_pid) {
         c->used = true;
         c->fd = fd;
         c->main_pid = main_pid_of(from_pid);
+        procinfo_t pinfo;
+        if (proc_info(c->main_pid, &pinfo) == 0)
+            c->uid = pinfo.uid;
+        else
+            c->uid = 65534;
         c->uuid = proc_get_uuid(c->main_pid);
         c->ring_shm_id = -1;
+        c->cap_shm_id = -1;
         return c;
     }
     return NULL;
@@ -4654,9 +7030,12 @@ static void teardown_conn(conn_t* c) {
         if (g_ptr_win == w) g_ptr_win = NULL;
         if (g_grab_win == w) g_grab_win = NULL;
         if (g_lock_win == w) g_lock_win = NULL;
-        if (g_drag_win == w) { g_drag_win = NULL; g_dragging = false; }
+        if (g_drag_win == w) { drag_flush_damage(); g_drag_win = NULL; g_dragging = false; g_drag_drawn_valid = false; g_drag_dirty = false; }
         if (g_resize_win == w) { g_resize_win = NULL; g_resizing = false; g_resize_edges = 0; }
         if (g_last_title_win == w) g_last_title_win = NULL;
+        if (g_tl_press_win == w) { g_tl_press_win = NULL; g_tl_press_part = 0; }
+        if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
+        if (g_widget_close_win == w) { g_widget_close_win = NULL; }
         for (int t = 0; t < DESK_TOUCH_MAX; t++) {
             if (g_touch_slots[t].target == w)
                 g_touch_slots[t].target = NULL;
@@ -4678,6 +7057,12 @@ static void teardown_conn(conn_t* c) {
         surface_t* s = &g_srv.surfaces[i];
         if (!s->used || s->conn != c) continue;
         release_surface_locked(s, false);
+    }
+    if (c->cap_shm_px != NULL || c->cap_shm_id > 0) {
+        shm_free(c->cap_shm_id, c->cap_shm_px);
+        c->cap_shm_px = NULL;
+        c->cap_shm_id = -1;
+        c->cap_shm_bytes = 0;
     }
     conn_free_ring(c);
     c->used = false;
@@ -4777,115 +7162,297 @@ static int desk_fcntl(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
     return ret;
 }
 
-/* ---- input threads --------------------------------------------------------- */
+/* ---- input threads (multi-device + hotplug re-scan) ------------------------ */
 
 static void* mouse_thread(void* arg) {
     (void)arg;
-    int fd = -1;
-    while (fd < 0) {
-        fd = open("/dev/mouse0", O_RDONLY);
-        if (fd < 0) usleep(100000);
-    }
+    int fds[4] = { -1, -1, -1, -1 };
+    uint32_t probe_tick = 0;
     for (;;) {
-        mouse_evt_t ev;
-        int r = mouse_read(fd, &ev);
-        if (r == 1) {
-            pthread_mutex_lock(&g_lock);
-            handle_mouse_event(&ev);
-            pthread_mutex_unlock(&g_lock);
-        } else {
-            usleep(2000);
+        if ((probe_tick++ & 0xFFu) == 0u) {
+            for (int i = 0; i < 4; i++) {
+                if (fds[i] >= 0) continue;
+                char path[32];
+                snprintf(path, sizeof(path), "/dev/mouse%d", i);
+                fds[i] = open(path, O_RDONLY);
+            }
         }
+        bool got = false;
+        for (int i = 0; i < 4; i++) {
+            if (fds[i] < 0) continue;
+            mouse_evt_t ev;
+            int r = mouse_read(fds[i], &ev);
+            if (r == 1) {
+                got = true;
+                pthread_mutex_lock(&g_lock);
+                if (g_power_state == DESK_POWER_OFF)
+                    set_display_power(DESK_POWER_ON, 1);
+                handle_mouse_event(&ev);
+                pthread_mutex_unlock(&g_lock);
+            }
+        }
+        if (!got)
+            usleep((g_dragging || g_resizing) ? 500u : 1000u);
     }
     return NULL;
 }
 
 static void* kbd_thread(void* arg) {
     (void)arg;
-    int fd = -1;
-    while (fd < 0) {
-        fd = open("/dev/keyb0", O_RDONLY);
-        if (fd < 0) usleep(100000);
-    }
+    int fds[4] = { -1, -1, -1, -1 };
+    uint32_t probe_tick = 0;
     for (;;) {
-        keyb_evt_t evs[KEYB_EVT_MAX];
-        int n = keyb_read(fd, evs, KEYB_EVT_MAX);
-        if (n > 0) {
-            pthread_mutex_lock(&g_lock);
-            for (int i = 0; i < n; i++)
-                handle_key_event(&evs[i]);
-            pthread_mutex_unlock(&g_lock);
-        } else {
-            usleep(2000);
+        if ((probe_tick++ & 0xFFu) == 0u) {
+            for (int i = 0; i < 4; i++) {
+                if (fds[i] >= 0) continue;
+                char path[32];
+                snprintf(path, sizeof(path), "/dev/keyb%d", i);
+                fds[i] = open(path, O_RDONLY);
+            }
         }
+        bool got = false;
+        for (int i = 0; i < 4; i++) {
+            if (fds[i] < 0) continue;
+            keyb_evt_t evs[KEYB_EVT_MAX];
+            int n = keyb_read(fds[i], evs, KEYB_EVT_MAX);
+            if (n > 0) {
+                got = true;
+                pthread_mutex_lock(&g_lock);
+                if (g_power_state == DESK_POWER_OFF)
+                    set_display_power(DESK_POWER_ON, 1);
+                for (int k = 0; k < n; k++)
+                    handle_key_event(&evs[k]);
+                pthread_mutex_unlock(&g_lock);
+            }
+            /* libkeyb keeps global key state; poll primary open keyboard only */
+            break;
+        }
+        if (!got)
+            usleep(2000);
     }
     return NULL;
 }
 
 static void* touch_thread(void* arg) {
     (void)arg;
-    int fd = -1;
-    while (fd < 0) {
-        fd = open("/dev/touch0", O_RDONLY);
-        if (fd < 0) usleep(500000);
-    }
-    pthread_mutex_lock(&g_lock);
-    g_has_touch = true;
-    pthread_mutex_unlock(&g_lock);
+    int fds[2] = { -1, -1 };
+    uint32_t probe_tick = 0;
     for (;;) {
-        touch_mt_evt_t frame;
-        int r = read(fd, &frame, sizeof(frame));
-        if (r == (int)sizeof(frame)) {
-            pthread_mutex_lock(&g_lock);
-            handle_touch_frame(&frame);
-            pthread_mutex_unlock(&g_lock);
-        } else {
-            usleep(4000);
+        if ((probe_tick++ & 0x7Fu) == 0u) {
+            for (int i = 0; i < 2; i++) {
+                if (fds[i] >= 0) continue;
+                char path[32];
+                snprintf(path, sizeof(path), "/dev/touch%d", i);
+                fds[i] = open(path, O_RDONLY);
+                if (fds[i] >= 0) {
+                    pthread_mutex_lock(&g_lock);
+                    g_has_touch = true;
+                    pthread_mutex_unlock(&g_lock);
+                }
+            }
         }
+        bool got = false;
+        for (int i = 0; i < 2; i++) {
+            if (fds[i] < 0) continue;
+            touch_mt_evt_t frame;
+            int r = read(fds[i], &frame, sizeof(frame));
+            if (r == (int)sizeof(frame)) {
+                got = true;
+                pthread_mutex_lock(&g_lock);
+                if (g_power_state == DESK_POWER_OFF)
+                    set_display_power(DESK_POWER_ON, 1);
+                handle_touch_frame(&frame);
+                pthread_mutex_unlock(&g_lock);
+            } else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(fds[i]);
+                fds[i] = -1;
+            }
+        }
+        if (!got)
+            usleep(4000);
     }
     return NULL;
 }
 
 /* ---- compositor loop ------------------------------------------------------- */
 
+static uint32_t fnv1a_32(const uint8_t* data, int sz) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < sz; i++) {
+        h ^= (uint32_t)data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static void maybe_reload_theme(uint64_t now_ms) {
     static uint64_t s_last_check_ms = 0;
     static char s_last_name[64] = {0};
-    if (now_ms - s_last_check_ms < 250u)
+    static uint32_t s_last_settings_hash = 0;
+    static bool s_boot_polled = false;
+    bool forced = g_theme_reload_requested;
+    if (!forced && now_ms - s_last_check_ms < 80u)
         return;
+    g_theme_reload_requested = false;
     s_last_check_ms = now_ms;
+
+    char nm[64] = {0};
+    bool theme_changed = false;
     int sz = 0;
     uint8_t* data = vfs_readfile("/tmp/desk-theme.txt", &sz);
-    if (data == NULL || sz <= 0) {
-        if (data != NULL) free(data);
-        return;
+    if (data != NULL && sz > 0) {
+        int n = (sz < (int)sizeof(nm) - 1) ? sz : (int)sizeof(nm) - 1;
+        memcpy(nm, data, (size_t)n);
+        nm[n] = 0;
+        while (n > 0 && (nm[n - 1] == '\n' || nm[n - 1] == '\r' || nm[n - 1] == ' '))
+            nm[--n] = 0;
+        if (n > 0 && strcmp(nm, s_last_name) != 0)
+            theme_changed = true;
     }
-    char nm[64];
-    int n = (sz < (int)sizeof(nm) - 1) ? sz : (int)sizeof(nm) - 1;
-    memcpy(nm, data, (size_t)n);
-    nm[n] = 0;
-    free(data);
-    while (n > 0 && (nm[n - 1] == '\n' || nm[n - 1] == '\r' || nm[n - 1] == ' '))
-        nm[--n] = 0;
-    if (n == 0 || strcmp(nm, s_last_name) == 0)
+    if (data != NULL) free(data);
+
+    /* Also watch /tmp/desk-settings.json (live RAM mirror from settings.broadcast,
+     * falling back to /etc/desk/settings.json) so accent color or Prism Glass
+     * blur/tint changes broadcast DESK_EVT_THEME_CHANGED immediately. */
+    bool settings_changed = false;
+    int ssz = 0;
+    uint8_t* sdata = vfs_readfile("/tmp/desk-settings.json", &ssz);
+    if (sdata == NULL || ssz <= 0) {
+        if (sdata != NULL) free(sdata);
+        ssz = 0;
+        sdata = vfs_readfile("/etc/desk/settings.json", &ssz);
+    }
+    if (sdata != NULL && ssz > 0) {
+        uint32_t h = fnv1a_32(sdata, ssz);
+        if (s_boot_polled && h != s_last_settings_hash)
+            settings_changed = true;
+        s_last_settings_hash = h;
+    }
+    s_boot_polled = true;
+    if (sdata != NULL) free(sdata);
+
+    if (!theme_changed && !settings_changed)
         return;
-    snprintf(s_last_name, sizeof(s_last_name), "%s", nm);
+
     pthread_mutex_lock(&g_lock);
-    if (dui_theme_load(nm)) {
-        theme_apply_tokens();
+    bool applied = false;
+    if (theme_changed && nm[0] != 0) {
+        snprintf(s_last_name, sizeof(s_last_name), "%s", nm);
+        applied = dui_theme_load(nm);
+        if (applied)
+            theme_apply_tokens();
+    } else if (settings_changed) {
+        applied = true;
+    }
+    if (applied) {
+        dui_app_theme_t app_th;
+        dui_theme_resolve_app_current(&app_th);
+        g_theme_generation++;
+        g_color_scheme = app_th.is_light ? DESK_COLOR_SCHEME_LIGHT : DESK_COLOR_SCHEME_DARK;
+        g_accent_argb = app_th.color_accent;
         damage_all();
+        broadcast_theme_changed();
     }
     pthread_mutex_unlock(&g_lock);
 }
 
+/* Reclaim idle compositor caches (off the hot 120 FPS path, runs once/sec):
+ * - per-connection CAPTURE_FRAME SHM idle > 2s (up to 22.7 MiB each)
+ * - g_halo_save scratch idle > 2s
+ * - desk_fx blur caches when no mapped window uses backdrop blur */
+static void reclaim_idle_caches_locked(uint64_t now_us) {
+    static uint64_t s_last_reclaim_us = 0;
+    if (now_us - s_last_reclaim_us < 1000000ull)
+        return;
+    s_last_reclaim_us = now_us;
+
+    for (int i = 0; i < MAX_CONNS; i++) {
+        conn_t* c = &g_srv.conns[i];
+        if (!c->used || c->cap_shm_px == NULL) continue;
+        if (now_us >= c->cap_shm_last_us &&
+                (now_us - c->cap_shm_last_us) >= 2000000ull) {
+            shm_free(c->cap_shm_id, c->cap_shm_px);
+            c->cap_shm_px = NULL;
+            c->cap_shm_id = -1;
+            c->cap_shm_bytes = 0;
+            c->cap_shm_last_us = 0;
+        }
+    }
+
+    if (g_halo_save != NULL && now_us >= g_halo_save_last_us &&
+            (now_us - g_halo_save_last_us) >= 2000000ull) {
+        free_halo_save();
+    }
+
+    bool any_backdrop = false;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const win_t* w = &g_srv.wins[i];
+        if (w->used && w->mapped && w->backdrop_style != DESK_BACKDROP_NONE) {
+            any_backdrop = true;
+            break;
+        }
+    }
+    if (!any_backdrop) {
+        desk_fx_release_caches();
+        free_halo_save();
+    }
+}
+
 static int desk_step(vdevice_t* dev, void* p) {
     (void)dev; (void)p;
-    uint64_t t0 = kernel_tic_ms(0);
-    bool need_flush;
+    uint64_t t0_us = perf_now_us();
+    uint64_t t0 = t0_us / 1000ull;
+    bool need_flush = false;
+    bool anim_running = false;
 
     maybe_reload_theme(t0);
 
     pthread_mutex_lock(&g_lock);
+    reclaim_idle_caches_locked(t0_us);
+    if (g_power_state == DESK_POWER_OFF) {
+        if (g_power_blank_pending) {
+            g_power_blank_pending = false;
+            set_clip(0, 0, g_w, g_h);
+            fill_clipped(0, 0, g_w, g_h, GFX_ARGB(255, 0, 0, 0));
+            g_flush_all = true;
+            g_flush_n = 0;
+            need_flush = true;
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (need_flush) {
+            sync_cpu_fb_to_disp(0, 0, g_w, g_h);
+            display_set_dirty(&g_display, NULL, 0);
+            display_flush(&g_display, true);
+            g_flush_all = false;
+        }
+        usleep(100000);
+        return 0;
+    }
+
+    if (display_busy(&g_display)) {
+        pthread_mutex_unlock(&g_lock);
+        usleep(2000);
+        return 0;
+    }
+
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        win_t* w = &g_srv.wins[i];
+        bool was_genie = desk_anim_is_genie(&w->anim);
+        if (!w->used || (!w->mapped && !was_genie) || !w->anim.active) continue;
+        desk_rect_t pre;
+        win_extent(w, &pre);
+        if (desk_anim_tick(&w->anim, t0)) {
+            damage_rect(pre.x, pre.y, pre.w, pre.h);
+            if (w->mapped || desk_anim_is_genie(&w->anim))
+                damage_win(w);
+        }
+        if (w->anim.active) {
+            anim_running = true;
+        } else {
+            win_free_title_snap(w);
+        }
+    }
+
     need_flush = compose_damage();
     /* a commit that damaged nothing on screen still gets its FRAME_DONE */
     if (!need_flush && !g_flush_pending && g_frames_pending) {
@@ -4899,12 +7466,18 @@ static int desk_step(vdevice_t* dev, void* p) {
             display_set_dirty(&g_display, NULL, 0);
         else
             display_set_dirty(&g_display, g_flush_rects, g_flush_n);
-        int r = display_flush(&g_display, false);
+        /* Synchronous off-lock flush: g_lock is released so input threads keep
+         * coalescing drag motion, while waiting for fbdisplayd guarantees we
+         * never overwrite display->g or race ctrl->dirty_num mid-copy. */
+        uint64_t ft0 = perf_now_us();
+        int r = display_flush(&g_display, true);
+        uint64_t fdt = perf_now_us() - ft0;
         if (r == 1) {
             g_flush_pending = true;
         } else {
             g_flush_pending = false;
             pthread_mutex_lock(&g_lock);
+            g_perf.flush_us += fdt;
             g_flush_all = false;
             g_flush_n = 0;
             g_frames_pending = false;
@@ -4913,11 +7486,125 @@ static int desk_step(vdevice_t* dev, void* p) {
         }
     }
 
-    uint64_t dt = kernel_tic_ms(0) - t0;
-    uint64_t target_ms = (need_flush || g_flush_pending) ? FRAME_MS_ACTIVE : FRAME_MS_IDLE;
-    if (dt < target_ms)
-        usleep((uint32_t)(target_ms - dt) * 1000u);
+    uint64_t now_us = perf_now_us();
+    uint64_t dt_us = now_us - t0_us;
+    pthread_mutex_lock(&g_lock);
+    bool pending = g_damage_all || g_damage_n > 0 || g_drag_dirty || g_frames_pending;
+    bool interactive = need_flush || g_flush_pending || anim_running ||
+            g_dragging || g_resizing ||
+            (now_us >= g_last_activity_us && (now_us - g_last_activity_us) < 150000ull);
+    uint64_t target_us = interactive ? FRAME_US_ACTIVE : FRAME_US_IDLE;
+    if (!pending && dt_us < target_us) {
+        uint64_t wait_us = target_us - dt_us;
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint64_t abs_us = (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec + wait_us;
+        struct timespec ts;
+        ts.tv_sec  = (time_t)(abs_us / 1000000ull);
+        ts.tv_nsec = (long)((abs_us % 1000000ull) * 1000ull);
+        pthread_cond_timedwait(&g_wake_cond, &g_lock, &ts);
+    }
+    pthread_mutex_unlock(&g_lock);
     return 0;
+}
+
+/* ---- dev.cmd runtime control & diagnostics --------------------------------- */
+
+static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, void* p) {
+    (void)dev; (void)from_pid; (void)p;
+    char* out = (char*)calloc(1, 4096);
+    if (out == NULL) return NULL;
+    size_t cap = 4096, len = 0;
+
+    const char* sub = (argc >= 1 && argv != NULL && argv[0] != NULL) ? argv[0] : "help";
+    pthread_mutex_lock(&g_lock);
+    if (strcmp(sub, "sleep") == 0) {
+        set_display_power(DESK_POWER_OFF, 0);
+        snprintf(out, cap, "deskd: display power -> OFF\n");
+    } else if (strcmp(sub, "wake") == 0) {
+        set_display_power(DESK_POWER_ON, 0);
+        snprintf(out, cap, "deskd: display power -> ON\n");
+    } else if (strcmp(sub, "cursor") == 0 && argc >= 2) {
+        bool vis = (strcmp(argv[1], "off") != 0 && strcmp(argv[1], "0") != 0);
+        g_cursor_visible = vis;
+        damage_cursor(g_ptr_x, g_ptr_y);
+        snprintf(out, cap, "deskd: cursor -> %s\n", vis ? "on" : "off");
+    } else if (strcmp(sub, "stat") == 0) {
+        int n_conns = 0, n_wins = 0, n_mapped = 0, n_surfs = 0, n_sub = 0;
+        for (int i = 0; i < MAX_CONNS; i++) if (g_srv.conns[i].used) n_conns++;
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            if (g_srv.wins[i].used) { n_wins++; if (g_srv.wins[i].mapped) n_mapped++; }
+        }
+        for (int i = 0; i < MAX_SURFACES; i++) if (g_srv.surfaces[i].used) n_surfs++;
+        for (int i = 0; i < MAX_SUBSURFACES; i++) if (g_srv.subsurfaces[i].used) n_sub++;
+        uint64_t up_s = (kernel_tic_ms(0) - g_start_ms) / 1000u;
+        const char* pstr = (g_power_state == DESK_POWER_OFF) ? "OFF"
+                         : (g_power_state == DESK_POWER_DIM) ? "DIM" : "ON";
+        snprintf(out, cap,
+                "deskd v1.2  display=%dx%d  power=%s  uptime=%lus\n"
+                "conns=%d/%d  wins=%d (mapped=%d)/%d  surfs=%d/%d  subsurfs=%d/%d\n"
+                "g2d=%s (gpu_ver=%u blits=%u cpu_blits=%u)  theme_gen=%u  scheme=%s\n",
+                g_w, g_h, pstr, (unsigned long)up_s,
+                n_conns, MAX_CONNS, n_wins, n_mapped, MAX_WINDOWS,
+                n_surfs, MAX_SURFACES, n_sub, MAX_SUBSURFACES,
+                (g_g2d_available && g_g2d_blit_supported) ? "on" : "off",
+                g_gpu_version, g_g2d_blits, g_cpu_blits,
+                g_theme_generation,
+                g_color_scheme == DESK_COLOR_SCHEME_DARK ? "dark" : "light");
+    } else if (strcmp(sub, "list") == 0) {
+        len += (size_t)snprintf(out + len, cap - len,
+                "ID   PID   TYPE STATE MAP FOC  GEOM               TITLE\n");
+        for (int i = 0; i < MAX_WINDOWS && len + 128 < cap; i++) {
+            win_t* w = &g_srv.wins[i];
+            if (!w->used) continue;
+            len += (size_t)snprintf(out + len, cap - len,
+                    "%-4d %-5d %-4u %-5u %-3d %-4d %d,%d %dx%d  %s\n",
+                    w->id, w->conn ? w->conn->main_pid : -1,
+                    w->type, w->state, w->mapped ? 1 : 0, w->focused ? 1 : 0,
+                    w->x, w->y, w->w, w->h, w->title);
+        }
+    } else if (strcmp(sub, "bufs") == 0) {
+        len += (size_t)snprintf(out + len, cap - len,
+                "display_fb: %dx%d shm_id=%d g2d_blits=%u cpu_blits=%u\n",
+                g_w, g_h, g_disp_graph ? g_disp_graph->shm_id : -1,
+                g_g2d_blits, g_cpu_blits);
+        for (int i = 0; i < MAX_SURFACES && len + 128 < cap; i++) {
+            surface_t* s = &g_srv.surfaces[i];
+            if (!s->used) continue;
+            len += (size_t)snprintf(out + len, cap - len,
+                    "  surf %-4d pid=%-5d %ux%u fmt=%u shm=%d back=%d snap=%d win=%d\n",
+                    s->id, s->conn ? s->conn->main_pid : -1,
+                    s->w, s->h, s->format, s->shm_id, s->back_shm_id,
+                    s->snap_shm_id, s->bound_win);
+        }
+    } else if (strcmp(sub, "perf") == 0) {
+        if (argc >= 2 && strcmp(argv[1], "reset") == 0) {
+            memset(&g_perf, 0, sizeof(g_perf));
+            snprintf(out, cap, "deskd: perf counters reset\n");
+        } else {
+            uint64_t f = g_perf.frames > 0u ? g_perf.frames : 1u;
+            snprintf(out, cap,
+                    "frames=%lu  cpu_fb=%s\n"
+                    "avg_compose_ms=%.2f  max_compose_ms=%.2f  avg_flush_ms=%.2f\n"
+                    "avg_backdrop_ms=%.2f  avg_shadow_ms=%.2f\n"
+                    "wp_blur_hits=%lu  live_blur_hits=%lu\n",
+                    (unsigned long)g_perf.frames,
+                    (g_cpu_fb != NULL && g_fb.px == g_cpu_fb) ? "cpu_shadow"
+                    : (g_gpu_version == 0 ? "direct_cached" : "shm_nocache"),
+                    (double)g_perf.compose_us / (1000.0 * (double)f),
+                    (double)g_perf.max_frame_us / 1000.0,
+                    (double)g_perf.flush_us / (1000.0 * (double)f),
+                    (double)g_perf.backdrop_us / (1000.0 * (double)f),
+                    (double)g_perf.shadow_us / (1000.0 * (double)f),
+                    (unsigned long)g_perf.wp_blur_hits,
+                    (unsigned long)g_perf.live_blur_hits);
+        }
+    } else {
+        snprintf(out, cap,
+                "deskd commands: help | stat | list | bufs | perf [reset] | sleep | wake | cursor <on|off>\n");
+    }
+    pthread_mutex_unlock(&g_lock);
+    return out;
 }
 
 /* ---- shape configuration --------------------------------------------------- */
@@ -5002,8 +7689,10 @@ static int desk_mounted(vdevice_t* dev, ewokos_addr_t node, void* p) {
 
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
-    klog("deskd: starting (Desk Protocol v1.1: Subsurface + Swapchain + G2D/GPU)\n");
+    g_start_ms = kernel_tic_ms(0);
+    klog("deskd: starting (Desk Protocol v1.2: Power/Backdrop/Regions/Transform/Capture/G2D)\n");
     pthread_mutex_init(&g_lock, NULL);
+    pthread_cond_init(&g_wake_cond, NULL);
 
     /* Probe hardware /dev/g2d engine if mounted (Raspi5 V3D / virt g2dd).
      * Note: libg2dclient's has_g2d() returns 0 when /dev/g2d is available, -1 otherwise. */
@@ -5016,6 +7705,11 @@ int main(int argc, char** argv) {
         }
         if (g2d_get_clock(&clk) == G2D_OK)
             g_gpu_clock_hz = clk;
+        /* Only offload blits to /dev/g2d over IPC when backed by a real
+         * hardware 2D accelerator (gpu_version > 0); QEMU virt software g2dd
+         * is slower than local 4-core ARM64 NEON compositing. */
+        if (g_gpu_version == 0)
+            g_g2d_blit_supported = false;
     }
     klog("deskd: g2d=%d gpu_ver=%u clock_hz=%u pgl3d=%d\n",
             g_g2d_available ? 1 : 0, g_gpu_version, g_gpu_clock_hz,
@@ -5044,8 +7738,9 @@ int main(int argc, char** argv) {
 
     g_w = g_disp_graph->w;
     g_h = g_disp_graph->h;
-    gfx_init(&g_fb, g_disp_graph->buffer, (uint32_t)g_w, (uint32_t)g_h,
-            (uint32_t)g_w * 4u);
+    g_scale = default_scale_for_mode(g_w, g_h);
+    desk_mt_init();
+    init_fb_buffers();
     theme_load();
     load_shape_config();
     if (dui_font_init())
@@ -5072,11 +7767,13 @@ int main(int argc, char** argv) {
     dev.open = desk_open;
     dev.close = desk_close;
     dev.fcntl = desk_fcntl;
+    dev.cmd = desk_dev_cmd;
     dev.mounted = desk_mounted;
     dev.loop_step = desk_step;
 
     int r = device_run(&dev, DESK_DEV_PATH,
             FS_TYPE_CHAR | FS_TYPE_ANNOUNIMOUS, 0666, true);
+    pthread_cond_destroy(&g_wake_cond);
     pthread_mutex_destroy(&g_lock);
     return r;
 }

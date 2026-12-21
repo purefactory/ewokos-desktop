@@ -5,7 +5,8 @@
 # /etc/desk.json, /drivers/deskd, /drivers/xdeskd, /bin/nsh, /bin/taskmgr,
 # /bin/deskhold, /apps/*). No EwokOS source is changed.
 #
-#   ./scripts/run-qemu.sh              # visible Cocoa window (resizable 1:1)
+#   ./scripts/run-qemu.sh              # resizable Cocoa window, fit to view
+#   ./scripts/run-qemu.sh --fullscreen # fit the guest to the display
 #   ./scripts/run-qemu.sh --headless   # no window (screendump via monitor only)
 #   SKIP_BUILD=1 ./scripts/run-qemu.sh # reuse existing image
 #
@@ -28,13 +29,21 @@ fi
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-45}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 
-DISPLAY_OPT="-display cocoa,show-cursor=on,zoom-to-fit=off"
+# Match the guest framebuffer at 1:1 Retina logical points (e.g. 2752x2064 @2x
+# -> 1376x1032 pt, exact 13" iPad Pro dimensions) and automatically follow
+# runtime resolution switches (such as iPhone Air). Keep zoom-to-fit only for
+# --fullscreen so fullscreen fills the display cleanly.
+COCOA="cocoa,show-cursor=on"
+DISPLAY_OPT="$COCOA"
 AUDIO_OPT="-audiodev coreaudio,id=snd0 -device virtio-sound-device,audiodev=snd0"
 for a in "$@"; do
   case "$a" in
     --headless)
-      DISPLAY_OPT="-display none"
+      DISPLAY_OPT=none
       AUDIO_OPT="-audiodev none,id=snd0 -device virtio-sound-device,audiodev=snd0"
+      ;;
+    --fullscreen)
+      DISPLAY_OPT="$COCOA,zoom-to-fit=on,full-screen=on"
       ;;
   esac
 done
@@ -44,8 +53,10 @@ if [ ! -f "$IMG" ]; then
   make -C "$ROOT" deploy-image
 fi
 
-SER=/tmp/desk_ser.sock; MON=/tmp/desk_mon.sock; QMP=/tmp/desk_qmp.sock
-SERIAL_LOG=/tmp/desk_serial.log
+# Separate sockets/log for an optional second (e.g. test) instance.
+RUN_DIR="${DESK_RUN_DIR:-/tmp}"
+SER="$RUN_DIR/desk_ser.sock"; MON="$RUN_DIR/desk_mon.sock"; QMP="$RUN_DIR/desk_qmp.sock"
+SERIAL_LOG="$RUN_DIR/desk_serial.log"
 QEMU_PID=""
 
 cleanup() {
@@ -61,10 +72,10 @@ spawn_qemu() {
   rm -f "$SER" "$MON" "$QMP" "$SERIAL_LOG"
   qemu-system-aarch64 \
    -M virt,highmem=on,gic-version=3,accel=hvf -cpu host -m 8192 -smp 4 \
-   -chardev socket,id=ser0,path=$SER,server=on,wait=off,logfile=$SERIAL_LOG \
-   -serial chardev:ser0 -monitor unix:$MON,server=on,wait=off \
-   -qmp unix:$QMP,server=on,wait=off \
-   $DISPLAY_OPT \
+   -chardev "socket,id=ser0,path=$SER,server=on,wait=off,logfile=$SERIAL_LOG" \
+   -serial chardev:ser0 -monitor "unix:$MON,server=on,wait=off" \
+   -qmp "unix:$QMP,server=on,wait=off" \
+   -display "$DISPLAY_OPT" \
    -device ramfb \
    -kernel "$KERNEL" -snapshot \
    -drive file="$IMG",format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0 \

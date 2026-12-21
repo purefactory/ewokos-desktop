@@ -37,6 +37,12 @@ void dui_draw_shadow_outer(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
         int32_t r, int32_t blur, int32_t dy, uint32_t color,
         int32_t skip_x, int32_t skip_y, int32_t skip_w, int32_t skip_h);
 
+/* Gaussian drop shadow clipped strictly OUTSIDE the rounded rectangle
+ * (x, y, w, h, r) with anti-aliased corner transition — safe for translucent
+ * / frosted-glass windows so zero shadow pixels bleed inside the glass edge. */
+void dui_draw_shadow_outside_rrect(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
+        int32_t r, int32_t blur, int32_t dy, uint32_t color);
+
 /* Frosted vertical gradient (top -> bottom) clipped to a rounded rect. */
 void dui_draw_frost(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
         int32_t r, uint32_t top, uint32_t bottom);

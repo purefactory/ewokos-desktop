@@ -64,6 +64,13 @@ pub enum RuntimeAction {
         /// JSON event payload.
         payload: Value,
     },
+    /// Configure or clear a live `CAPTURE_FRAME` preview overlay on the calling app's window.
+    SetCapturePreview {
+        /// Optional preview config (`None` clears).
+        preview: Option<crate::surface_mgr::CapturePreview>,
+    },
+    /// Re-query `deskd` display geometry and push updated `ewok.connected` to all apps.
+    RefreshDisplay,
 }
 
 /// Sends one command line to a Subsurface worker (preferring lock-free SHM).
@@ -120,25 +127,112 @@ pub fn dispatch_service(
             reply: Ok(svc_fs_write(args)),
             action: None,
         },
-        "settings.broadcast" => ServiceOutcome {
-            reply: Ok(json!({ "ok": true })),
-            action: Some(RuntimeAction::BroadcastEvent {
-                name: "ewok.settings.changed".to_string(),
-                payload: args.clone(),
-            }),
-        },
+        "settings.broadcast" => {
+            // Merge incoming partial patches into /tmp/desk-settings.json so
+            // switching themes never clobbers wallpaper or other unrelated prefs.
+            let mut merged = std::fs::read_to_string("/tmp/desk-settings.json")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged)) {
+                let _ = std::fs::remove_file("/tmp/desk-settings.json");
+                let _ = std::fs::write("/tmp/desk-settings.json", settings_json);
+            }
+            if let Some(theme_name) = args.get("theme").and_then(Value::as_str)
+                && !theme_name.is_empty()
+            {
+                let _ = std::fs::remove_file("/tmp/desk-theme.txt");
+                let _ = std::fs::write("/tmp/desk-theme.txt", theme_name);
+            }
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": true })),
+                action: Some(RuntimeAction::BroadcastEvent {
+                    name: "ewok.settings.changed".to_string(),
+                    payload: args.clone(),
+                }),
+            }
+        }
         "display.info" => ServiceOutcome {
             reply: Ok(display_info_json(display)),
             action: None,
         },
+        "display.setMode" => {
+            let Some(w_raw) = args.get("width").and_then(Value::as_u64) else {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": false, "error": "missing width" })),
+                    action: None,
+                };
+            };
+            let Some(h_raw) = args.get("height").and_then(Value::as_u64) else {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": false, "error": "missing height" })),
+                    action: None,
+                };
+            };
+            let w = (w_raw as u32) & !1u32;
+            let h = (h_raw as u32) & !1u32;
+            if !(640..=3840).contains(&w)
+                || !(480..=3840).contains(&h)
+                || (w as u64) * (h as u64) > (3840u64 * 2160u64)
+            {
+                return ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": false,
+                        "error": format!("resolution {w}x{h} out of range (max 3840x3840, <= 4K pixels)"),
+                    })),
+                    action: None,
+                };
+            }
+            let rc = desk.set_display_mode(0, w, h);
+            if rc != 0 {
+                return ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": false,
+                        "error": format!("deskd set_display_mode({w}x{h}) failed (rc={rc})"),
+                    })),
+                    action: None,
+                };
+            }
+            // Persist updated geometry to /etc/display.json (preserving existing keys).
+            let mut cfg = std::fs::read_to_string("/etc/display.json")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            cfg.insert("width".to_string(), json!(w));
+            cfg.insert("height".to_string(), json!(h));
+            cfg.entry("depth".to_string()).or_insert_with(|| json!(32));
+            cfg.entry("rotate".to_string()).or_insert_with(|| json!(0));
+            let persisted = serde_json::to_string_pretty(&Value::Object(cfg))
+                .ok()
+                .and_then(|text| std::fs::write("/etc/display.json", format!("{text}\n")).ok())
+                .is_some();
+
+            let updated = desk.display(0).unwrap_or(*display);
+            ServiceOutcome {
+                reply: Ok(json!({
+                    "ok": true,
+                    "persisted": persisted,
+                    "display": display_info_json(&updated),
+                })),
+                action: Some(RuntimeAction::RefreshDisplay),
+            }
+        }
         "wm.subscribe" => {
             let enabled = args.get("enable").and_then(Value::as_bool).unwrap_or(true);
             let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
             let filter = u32::from(include_all);
             let _ = desk.win_subscribe(enabled, filter);
+            let scale = display_scale(display);
             ServiceOutcome {
                 reply: Ok(json!({
-                    "windows": build_wm_windows_json(desk, filter),
+                    "windows": build_wm_windows_json(desk, filter, scale),
                 })),
                 action: Some(RuntimeAction::SetWmSubscribe { enabled, filter }),
             }
@@ -163,6 +257,71 @@ pub fn dispatch_service(
             reply: svc_wm_win_op(args, |id| desk.request_close(id)),
             action: None,
         },
+        "wm.list" => {
+            let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let filter = u32::from(include_all);
+            ServiceOutcome {
+                reply: Ok(json!({
+                    "selfWinId": caller_win_id,
+                    "windows": build_wm_windows_json(desk, filter, display_scale(display)),
+                })),
+                action: None,
+            }
+        }
+        "window.selfId" => ServiceOutcome {
+            reply: Ok(json!({ "winId": caller_win_id })),
+            action: None,
+        },
+        "window.setBackdrop" => ServiceOutcome {
+            reply: Ok(svc_window_set_backdrop(desk, caller_win_id, args, display_scale(display))),
+            action: None,
+        },
+        "window.setTransform" => ServiceOutcome {
+            reply: Ok(svc_window_set_transform(desk, caller_win_id, args, display_scale(display))),
+            action: None,
+        },
+        "window.setRegions" => ServiceOutcome {
+            reply: Ok(svc_window_set_regions(desk, caller_win_id, args, display_scale(display))),
+            action: None,
+        },
+        "window.setSizeHints" => ServiceOutcome {
+            reply: Ok(svc_window_set_size_hints(desk, caller_win_id, args, display_scale(display))),
+            action: None,
+        },
+        "window.setCursor" => ServiceOutcome {
+            reply: Ok(svc_window_set_cursor(desk, caller_win_id, args)),
+            action: None,
+        },
+        "window.startMove" => {
+            let wid = resolve_win_id(args, caller_win_id);
+            let rc = if wid > 0 { desk.interactive_move(wid) } else { -1 };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "window.startResize" => {
+            let wid = resolve_win_id(args, caller_win_id);
+            let edges = args.get("edges").and_then(Value::as_u64).unwrap_or(10) as u32;
+            let rc = if wid > 0 { desk.interactive_resize(wid, edges) } else { -1 };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "window.setCapturePreview" => svc_window_set_capture_preview(args, display_scale(display)),
+        "display.setPower" => {
+            let state = match args.get("state").and_then(Value::as_str).unwrap_or("on") {
+                "off" => 2u32,
+                "dim" => 1u32,
+                _ => 0u32,
+            };
+            let rc = desk.set_display_power(0, state);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
         "window.background" => {
             let window_id = args
                 .get("window")
@@ -190,8 +349,13 @@ pub fn dispatch_service(
             reply: Ok(svc_gpu_info(desk)),
             action: None,
         },
-        "subsurface.attach" => svc_subsurface_attach(caller_win_id, caller_instance_id, args),
-        "subsurface.cmd" => svc_subsurface_cmd(args),
+        "subsurface.attach" => svc_subsurface_attach(
+            caller_win_id,
+            caller_instance_id,
+            args,
+            display_scale(display),
+        ),
+        "subsurface.cmd" => svc_subsurface_cmd(args, display_scale(display)),
         "subsurface.status" => ServiceOutcome {
             reply: Ok(svc_subsurface_status(args)),
             action: None,
@@ -204,29 +368,54 @@ pub fn dispatch_service(
     }
 }
 
+/// Logical HiDPI UI scale factor (`deskd` milli-units / 1000.0, clamped to `0.5..=3.0`).
+pub fn display_scale(d: &EwokDisplayInfo) -> f32 {
+    if d.scale >= 250 {
+        (d.scale as f32 / 1000.0).clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
 /// Formats display geometry JSON matching `apps/desktop/system.ts` `Display`.
+///
+/// `width`, `height`, `radius`, and `safe` are expressed in logical points
+/// (`physical / scale`), while `physicalWidth`, `physicalHeight`, and `scale`
+/// expose the native framebuffer geometry for Settings / Display diagnostics.
 pub fn display_info_json(d: &EwokDisplayInfo) -> Value {
     let shape = match d.shape_type {
         1 => "round",
         2 => "rounded_rect",
         _ => "rect",
     };
+    let s = display_scale(d);
+    let lw = (d.width as f32 / s).round().max(1.0) as u32;
+    let lh = (d.height as f32 / s).round().max(1.0) as u32;
+    let sx = (d.safe_x as f32 / s).round() as i32;
+    let sy = (d.safe_y as f32 / s).round() as i32;
+    let sw = (d.safe_w as f32 / s).round().max(1.0) as i32;
+    let sh = (d.safe_h as f32 / s).round().max(1.0) as i32;
+    let rad = (d.shape_radius as f32 / s).round() as u32;
     json!({
-        "width": d.width,
-        "height": d.height,
+        "width": lw,
+        "height": lh,
+        "physicalWidth": d.width,
+        "physicalHeight": d.height,
+        "scale": s,
         "shape": shape,
-        "radius": d.shape_radius,
+        "radius": rad,
         "safe": {
-            "x": d.safe_x,
-            "y": d.safe_y,
-            "width": d.safe_w,
-            "height": d.safe_h,
+            "x": sx,
+            "y": sy,
+            "width": sw,
+            "height": sh,
         }
     })
 }
 
-/// Builds the `WinInfo[]` JSON array matching `apps/desktop/system.ts`.
-pub fn build_wm_windows_json(desk: &DeskConn, filter: u32) -> Value {
+/// Builds the `WinInfo[]` JSON array matching `apps/desktop/system.ts` in logical points.
+pub fn build_wm_windows_json(desk: &DeskConn, filter: u32, scale: f32) -> Value {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let list = desk.win_list(filter);
     let mut items = Vec::with_capacity(list.len());
     for w in list {
@@ -245,6 +434,11 @@ pub fn build_wm_windows_json(desk: &DeskConn, filter: u32) -> Value {
             "state": state_str,
             "focused": w.focused != 0,
             "mapped": w.mapped != 0,
+            "x": (w.x as f32 / s).round() as i32,
+            "y": (w.y as f32 / s).round() as i32,
+            "w": (w.w as f32 / s).round() as i32,
+            "h": (w.h as f32 / s).round() as i32,
+            "type": w.kind,
         }));
     }
     Value::Array(items)
@@ -462,6 +656,12 @@ fn svc_gpu_info(desk: &DeskConn) -> Value {
             "subsurfaceSupported": (g.caps_mask & (1u32 << 26)) != 0,
             "swapchainSupported": (g.caps_mask & (1u32 << 27)) != 0,
             "g2dAccel": (g.caps_mask & (1u32 << 28)) != 0,
+            "capsMask": g.caps_mask,
+            "capsHi": g.caps_hi,
+            "backdropBlurSupported": (g.caps_hi & (1u32 << 3)) != 0,
+            "regionsSupported": (g.caps_hi & (1u32 << 4)) != 0,
+            "captureSupported": (g.caps_hi & (1u32 << 6)) != 0,
+            "transformSupported": (g.caps_hi & (1u32 << 8)) != 0,
             "maxSubsurfaces": g.max_subsurfaces,
             "activeSubsurfaces": g.active_subsurfaces,
         })
@@ -473,7 +673,203 @@ fn svc_gpu_info(desk: &DeskConn) -> Value {
             "pgl3dAvailable": false,
             "subsurfaceSupported": false,
             "swapchainSupported": false,
+            "capsMask": 0,
+            "capsHi": 0,
+            "backdropBlurSupported": false,
+            "regionsSupported": false,
+            "captureSupported": false,
+            "transformSupported": false,
         })
+    }
+}
+
+fn resolve_win_id(args: &Value, caller_win_id: i32) -> i32 {
+    args.get("winId")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_i64)
+        .map(|v| v as i32)
+        .filter(|&v| v > 0)
+        .unwrap_or(caller_win_id)
+}
+
+fn parse_argb_hex(s: &str) -> u32 {
+    let hex = s.strip_prefix('#').or_else(|| s.strip_prefix("0x")).unwrap_or(s);
+    match hex.len() {
+        8 => u32::from_str_radix(hex, 16).unwrap_or(0),
+        6 => 0xFF00_0000 | u32::from_str_radix(hex, 16).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn svc_window_set_backdrop(desk: &DeskConn, caller_win_id: i32, args: &Value, scale: f32) -> Value {
+    let wid = resolve_win_id(args, caller_win_id);
+    if wid <= 0 {
+        return json!({ "ok": false, "error": "window not mapped yet" });
+    }
+    let style = match args.get("style").and_then(Value::as_str).unwrap_or("none") {
+        "blur" => 1u32,
+        "acrylic" => 2u32,
+        _ => args.get("style").and_then(Value::as_u64).unwrap_or(0) as u32,
+    };
+    let radius = (args.get("radius").and_then(Value::as_f64).unwrap_or(16.0) * scale as f64)
+        .round()
+        .max(0.0) as u32;
+    let tint = args
+        .get("tint")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n as u32)
+                .or_else(|| v.as_str().map(parse_argb_hex))
+        })
+        .unwrap_or(0);
+    let corner = (args.get("cornerRadius").and_then(Value::as_f64).unwrap_or(0.0) * scale as f64)
+        .round()
+        .max(0.0) as u32;
+    let rc = desk.set_backdrop(wid, style, radius, tint, corner);
+    json!({ "ok": rc == 0, "rc": rc, "winId": wid })
+}
+
+fn svc_window_set_transform(desk: &DeskConn, caller_win_id: i32, args: &Value, scale: f32) -> Value {
+    let wid = resolve_win_id(args, caller_win_id);
+    if wid <= 0 {
+        return json!({ "ok": false, "error": "window not mapped yet" });
+    }
+    let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    let ease = match args.get("ease").and_then(Value::as_str).unwrap_or("out") {
+        "none" => 0u32,
+        "spring" => 2u32,
+        _ => 1u32,
+    };
+    let flags = ease | if reset { 1u32 << 8 } else { 0u32 };
+    let tx = (args.get("tx").and_then(Value::as_f64).unwrap_or(0.0) * scale as f64).round() as i32;
+    let ty = (args.get("ty").and_then(Value::as_f64).unwrap_or(0.0) * scale as f64).round() as i32;
+    let sx = (args.get("scaleX").and_then(Value::as_f64).unwrap_or(1.0) * 65536.0).round() as i32;
+    let sy = (args.get("scaleY").and_then(Value::as_f64).unwrap_or(1.0) * 65536.0).round() as i32;
+    let opacity = args
+        .get("opacity")
+        .and_then(Value::as_f64)
+        .map(|v| {
+            if v <= 1.0 {
+                (v.clamp(0.0, 1.0) * 255.0).round() as u32
+            } else {
+                v.clamp(0.0, 255.0).round() as u32
+            }
+        })
+        .unwrap_or(255u32);
+    let duration_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let rc = desk.set_transform(wid, flags, tx, ty, sx, sy, opacity, duration_ms);
+    json!({ "ok": rc == 0, "rc": rc, "winId": wid })
+}
+
+fn parse_rect_array(val: Option<&Value>, scale: f32) -> Vec<[i32; 4]> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let s = scale as f64;
+    let mut out = Vec::with_capacity(arr.len().min(4));
+    for item in arr.iter().take(4) {
+        let x = (item.get("x").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+        let y = (item.get("y").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+        let w = (item.get("w").or_else(|| item.get("width")).and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+        let h = (item.get("h").or_else(|| item.get("height")).and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+        out.push([x, y, w, h]);
+    }
+    out
+}
+
+fn svc_window_set_regions(desk: &DeskConn, caller_win_id: i32, args: &Value, scale: f32) -> Value {
+    let wid = resolve_win_id(args, caller_win_id);
+    if wid <= 0 {
+        return json!({ "ok": false, "error": "window not mapped yet" });
+    }
+    let mut flags = 0u32;
+    let opaque = if args.get("opaque").is_some() {
+        flags |= 1u32 << 0;
+        parse_rect_array(args.get("opaque"), scale)
+    } else {
+        Vec::new()
+    };
+    let input = if args.get("input").is_some() {
+        flags |= 1u32 << 1;
+        parse_rect_array(args.get("input"), scale)
+    } else {
+        Vec::new()
+    };
+    let rc = desk.set_regions(wid, flags, &opaque, &input);
+    json!({ "ok": rc == 0, "rc": rc, "winId": wid })
+}
+
+fn svc_window_set_size_hints(desk: &DeskConn, caller_win_id: i32, args: &Value, scale: f32) -> Value {
+    let wid = resolve_win_id(args, caller_win_id);
+    if wid <= 0 {
+        return json!({ "ok": false, "error": "window not mapped yet" });
+    }
+    let s = scale as f64;
+    let g = |k: &str| {
+        let v = args.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        if v > 0.0 { (v * s).round() as i32 } else { 0 }
+    };
+    let rc = desk.set_size_hints(wid, g("minW"), g("minH"), g("maxW"), g("maxH"), g("stepW"), g("stepH"));
+    json!({ "ok": rc == 0, "rc": rc })
+}
+
+fn svc_window_set_cursor(desk: &DeskConn, caller_win_id: i32, args: &Value) -> Value {
+    let wid = resolve_win_id(args, caller_win_id);
+    if wid <= 0 {
+        return json!({ "ok": false, "error": "window not mapped yet" });
+    }
+    let cid = match args.get("cursor").and_then(Value::as_str).unwrap_or("default") {
+        "pointer" => 1u32,
+        "text" => 2u32,
+        "crosshair" => 3u32,
+        "move" => 4u32,
+        "wait" => 5u32,
+        "not-allowed" => 6u32,
+        "resize-h" => 7u32,
+        "resize-v" => 8u32,
+        "resize-d1" => 9u32,
+        "resize-d2" => 10u32,
+        "hand" => 11u32,
+        "hidden" => 0xFFFF_FFFFu32,
+        _ => args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as u32,
+    };
+    let rc = desk.set_cursor(wid, cid);
+    json!({ "ok": rc == 0, "rc": rc })
+}
+
+fn svc_window_set_capture_preview(args: &Value, scale: f32) -> ServiceOutcome {
+    let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    if !enabled {
+        return ServiceOutcome {
+            reply: Ok(json!({ "ok": true, "enabled": false })),
+            action: Some(RuntimeAction::SetCapturePreview { preview: None }),
+        };
+    }
+    let s = scale as f64;
+    let target_win_id = args.get("targetWinId").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let x = (args.get("x").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+    let y = (args.get("y").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+    let w = (args.get("w").or_else(|| args.get("width")).and_then(Value::as_f64).unwrap_or(320.0) * s).round() as i32;
+    let h = (args.get("h").or_else(|| args.get("height")).and_then(Value::as_f64).unwrap_or(200.0) * s).round() as i32;
+    let radius = (args.get("radius").and_then(Value::as_f64).unwrap_or(12.0) * s).round() as i32;
+    let include_cursor = args.get("includeCursor").and_then(Value::as_bool).unwrap_or(true);
+    let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(15).clamp(2, 120);
+    let preview = crate::surface_mgr::CapturePreview {
+        target_win_id,
+        x,
+        y,
+        w: w.max(32),
+        h: h.max(32),
+        radius: radius.max(0),
+        include_cursor,
+        interval_us: 1_000_000u64 / fps,
+        last_us: 0,
+    };
+    ServiceOutcome {
+        reply: Ok(json!({ "ok": true, "enabled": true, "targetWinId": target_win_id })),
+        action: Some(RuntimeAction::SetCapturePreview {
+            preview: Some(preview),
+        }),
     }
 }
 
@@ -481,6 +877,7 @@ fn svc_subsurface_attach(
     caller_win_id: i32,
     caller_instance_id: u32,
     args: &Value,
+    scale: f32,
 ) -> ServiceOutcome {
     let parent_win_id = args
         .get("parentWinId")
@@ -508,20 +905,25 @@ fn svc_subsurface_attach(
         }
     };
 
-    let x = args.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let y = args.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let w = args
+    let s = scale as f64;
+    let x = (args.get("x").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+    let y = (args.get("y").and_then(Value::as_f64).unwrap_or(0.0) * s).round() as i32;
+    let w = (args
         .get("width")
         .or_else(|| args.get("w"))
-        .and_then(Value::as_i64)
-        .unwrap_or(480)
-        .clamp(32, 4096) as i32;
-    let h = args
+        .and_then(Value::as_f64)
+        .unwrap_or(480.0)
+        * s)
+        .round()
+        .clamp(32.0, 4096.0) as i32;
+    let h = (args
         .get("height")
         .or_else(|| args.get("h"))
-        .and_then(Value::as_i64)
-        .unwrap_or(320)
-        .clamp(32, 4096) as i32;
+        .and_then(Value::as_f64)
+        .unwrap_or(320.0)
+        * s)
+        .round()
+        .clamp(32.0, 4096.0) as i32;
 
     let seq = NEXT_SUB_SEQ.fetch_add(1, Ordering::Relaxed);
     let (ctl_id, shm_opt) = if let Some(shm) = SubCtlShm::create() {
@@ -569,7 +971,7 @@ fn svc_subsurface_attach(
     }
 }
 
-fn svc_subsurface_cmd(args: &Value) -> ServiceOutcome {
+fn svc_subsurface_cmd(args: &Value, scale: f32) -> ServiceOutcome {
     let Some(ctl_id) = args.get("id").and_then(Value::as_str) else {
         return ServiceOutcome {
             reply: Err("missing subsurface id".to_string()),
@@ -582,7 +984,29 @@ fn svc_subsurface_cmd(args: &Value) -> ServiceOutcome {
             action: None,
         };
     };
-    match send_subsurface_cmd(ctl_id, cmd) {
+    let scaled_cmd = if let Some(rest) = cmd.strip_prefix("rect ") {
+        let nums: Vec<f64> = rest
+            .split_whitespace()
+            .filter_map(|p| p.parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 4 {
+            let s = scale as f64;
+            let x = (nums[0] * s).round() as i32;
+            let y = (nums[1] * s).round() as i32;
+            let w = (nums[2] * s).round().max(1.0) as i32;
+            let h = (nums[3] * s).round().max(1.0) as i32;
+            if nums.len() >= 5 {
+                format!("rect {x} {y} {w} {h} {}", nums[4].round() as i32)
+            } else {
+                format!("rect {x} {y} {w} {h}")
+            }
+        } else {
+            cmd.to_string()
+        }
+    } else {
+        cmd.to_string()
+    };
+    match send_subsurface_cmd(ctl_id, &scaled_cmd) {
         Ok(()) => ServiceOutcome {
             reply: Ok(json!({ "ok": true })),
             action: None,
@@ -622,6 +1046,7 @@ fn svc_subsurface_status(args: &Value) -> Value {
     }
 }
 
+/// Signals a subsurface engine to quit and releases its SHM control entry.
 pub fn cleanup_subsurface(ctl_id: &str) {
     let _ = send_subsurface_cmd(ctl_id, "quit");
     if let Ok(mut map) = sub_ctl_map().lock() {
@@ -644,6 +1069,9 @@ fn svc_fs_write(args: &Value) -> Value {
     if text.len() > 256 * 1024 {
         return json!({ "ok": false, "error": "content too large" });
     }
+    // Remove first so EwokOS ext2d never leaves trailing bytes when a shorter
+    // JSON config replaces a longer previous file.
+    let _ = std::fs::remove_file(path);
     match OpenOptions::new()
         .create(true)
         .write(true)

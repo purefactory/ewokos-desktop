@@ -3,16 +3,18 @@
   "name": "Music",
   "window": {
     "title": "Music — EwokOS Audio",
-    "width": 980,
-    "height": 680,
-    "minWidth": 900,
-    "minHeight": 620
+    "width": 1160,
+    "height": 780,
+    "minWidth": 640,
+    "minHeight": 420
   },
   "capabilities": {
     "windows": true,
     "host": [
       "ewok.fs.list",
+      "ewok.fs.read",
       "ewok.gpu.info",
+      "ewok.window.setBackdrop",
       "ewok.subsurface.attach",
       "ewok.subsurface.cmd",
       "ewok.subsurface.status",

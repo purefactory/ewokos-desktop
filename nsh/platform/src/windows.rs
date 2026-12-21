@@ -6,7 +6,8 @@
 //!
 //! | NSH                          | desk window type | flags                        |
 //! |------------------------------|------------------|------------------------------|
-//! | `level: "desktopIcon"`       | DESKTOP          | bottom layer, full display   |
+//! | `level: "desktopIcon"` (fixed)| DESKTOP         | bottom layer, full display   |
+//! | `level: "desktopIcon"`       | WIDGET           | alpha hit-test, mini-bar     |
 //! | `kind: "panel"`              | PANEL            | fixed position, edge strut   |
 //! | `kind: "popup"`              | POPUP            | fixed position, pointer grab |
 //! | `kind: "overlay"`            | NOTIFICATION     | no input                     |
@@ -31,10 +32,10 @@ pub const DEFAULT_SIZE: (u32, u32) = (800, 600);
 
 impl Role {
     /// Whether a window of this role can own the implicit main surface (surface 0):
-    /// the app's first document window or dialog does, so a one-window app
-    /// opens no second desk window.
+    /// the app's first document window, dialog, or desktop widget does, so a
+    /// one-window app opens no second desk window.
     pub fn can_be_main(self) -> bool {
-        matches!(self, Role::Normal | Role::Dialog)
+        matches!(self, Role::Normal | Role::Dialog | Role::Widget)
     }
 }
 
@@ -45,6 +46,8 @@ pub enum Role {
     Normal,
     /// A dialog.
     Dialog,
+    /// A floating desktop widget (alpha hit-test, slim top mini-bar, body drag).
+    Widget,
     /// An edge bar (menu bar, Dock, status bar).
     Panel,
     /// A menu or popover: fixed position, dismissed by a press outside it.
@@ -61,6 +64,7 @@ impl Role {
         match self {
             Role::Normal => "normal",
             Role::Dialog => "dialog",
+            Role::Widget => "widget",
             Role::Panel => "panel",
             Role::Popup => "popup",
             Role::Desktop => "desktop",
@@ -80,6 +84,19 @@ impl Role {
             WindowKind::Popup => Role::Popup,
             WindowKind::Overlay => Role::Overlay,
         }
+    }
+
+    /// The role of a window given its full attributes: distinguishes the fixed,
+    /// non-closable desktop wallpaper (`Role::Desktop`) from interactive/floating
+    /// desktop widgets (`Role::Widget`) that also use `level: "desktopIcon"`.
+    pub fn of_window(kind: WindowKind, attrs: &WindowAttributes) -> Role {
+        if attrs.level == Some(WindowLevel::DesktopIcon) {
+            if attrs.closable == Some(false) && attrs.movable == Some(false) {
+                return Role::Desktop;
+            }
+            return Role::Widget;
+        }
+        Self::of(kind, attrs.level)
     }
 }
 
@@ -125,7 +142,7 @@ impl Surface {
         fallback: (u32, u32),
     ) -> Surface {
         let options = &open.options;
-        let role = Role::of(options.kind, options.attributes.level);
+        let role = Role::of_window(options.kind, &options.attributes);
         let size = match (options.default_size, role, display) {
             (Some(size), _, _) => (
                 size.width.0.round().max(1.0) as u32,
@@ -168,18 +185,22 @@ impl Surface {
         }
         let [sx, sy, sw, sh] = safe;
         let x = sx + (sw - self.size.0 as i32) / 2;
-        let y = sy + (sh - self.size.1 as i32) / 2;
+        // macOS optical center (~40% from top) for balanced visual weight above Dock.
+        let y = sy + ((sh - self.size.1 as i32).max(0) * 2) / 5;
         self.position = Some((x.max(sx), y.max(sy)));
     }
 
     /// Its desk window role.
     pub fn role(&self) -> Role {
-        Role::of(self.kind, self.attributes.level)
+        Role::of_window(self.kind, &self.attributes)
     }
 
-    /// Whether it blends over what is below.
+    /// Whether it blends over what is below (desktop widgets always clear to
+    /// transparent so irregular shapes blend cleanly and pass alpha hit-testing
+    /// even when `<Window transparent>` is omitted; opaque widgets simply fill
+    /// their root `<View>`).
     pub fn transparent(&self) -> bool {
-        self.attributes.transparent.unwrap_or(false)
+        self.role() == Role::Widget || self.attributes.transparent.unwrap_or(false)
     }
 
     /// Whether deskd draws its title bar and border.
@@ -297,5 +318,27 @@ impl Surfaces {
     /// Whether a window owns surface 0 (the implicit main window).
     pub fn has_main(&self) -> bool {
         self.list.iter().any(|s| s.sid == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_icon_distinguishes_wallpaper_from_widget() {
+        // Wallpaper (Desktop.tsx): level=desktopIcon, closable=false, movable=false -> Role::Desktop
+        let mut wall = WindowAttributes::default();
+        wall.level = Some(WindowLevel::DesktopIcon);
+        wall.closable = Some(false);
+        wall.movable = Some(false);
+        assert_eq!(Role::of_window(WindowKind::Normal, &wall), Role::Desktop);
+
+        // Floating desktop widget: level=desktopIcon (default closable/movable) -> Role::Widget
+        let mut widget = WindowAttributes::default();
+        widget.level = Some(WindowLevel::DesktopIcon);
+        assert_eq!(Role::of_window(WindowKind::Normal, &widget), Role::Widget);
+        assert!(Role::Widget.can_be_main());
+        assert_eq!(Role::Widget.as_str(), "widget");
     }
 }

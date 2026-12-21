@@ -25,6 +25,7 @@ extern "C" {
 #define DESK_SURFACE_FLAG_ALPHA         (1u << 1)  /* explicitly blend by alpha (default when OPAQUE unset) */
 #define DESK_SURFACE_FLAG_DOUBLE_BUFFER (1u << 2)  /* v1.1: zero-copy 2-slot shm swapchain */
 #define DESK_SURFACE_FLAG_GPU_DMA       (1u << 3)  /* v1.1: allocate physically contiguous g2d DMA canvas when available */
+#define DESK_SURFACE_FLAG_NO_SNAPSHOT   (1u << 4)  /* v1.2: static single-buffered surface (e.g. wallpaper); deskd reads px directly without snapshot SHM */
 
 /* Subsurface flags (v1.1). */
 #define DESK_SUBSURF_FLAG_VISIBLE       (1u << 0)  /* composite subsurface when parent window is mapped */

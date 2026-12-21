@@ -4,6 +4,7 @@
 import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 function svgUri(inner: string, viewBox = "0 0 24 24"): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" fill="none">${inner}</svg>`;
@@ -79,200 +80,58 @@ interface HigPalette {
   grayFill: string;
 }
 
-function buildHig(theme: string, accent?: string): HigPalette {
-  const acc = accent && /^#[0-9a-fA-F]{6}$/.test(accent)
-    ? accent
-    : theme === "apple-light"
-      ? "#007aff"
-      : theme === "midnight-ocean"
-        ? "#38bdf8"
-        : theme === "emerald-noir"
-          ? "#34d399"
-          : "#0a84ff";
-  if (theme === "apple-light") {
-    return {
-      isLight: true,
-      windowBg: "#ffffff",
-      toolbarBg: "#f5f6f9",
-      sidebarBg: "#eceef2",
-      inspectorBg: "#f5f6f9",
-      groupBg: "#ffffff",
-      fieldBg: "#ffffff",
-      zebraBg: "#f7f8fa",
-      controlBg: "#ffffff",
-      controlHover: "#e9ecf2",
-      controlActive: "#dfe3ec",
-      rowHover: "#e8ecf4",
-      separator: "#d8dce3",
-      hairline: "#e6e8ee",
-      controlBorder: "#cfd4de",
-      fieldBorder: "#cfd4de",
-      label: "#1d1d1f",
-      secondaryLabel: "#515154",
-      tertiaryLabel: "#7c7c82",
-      disabledLabel: "#a8a8ae",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      folderBlue: "#007aff",
-      folderFill: "#e3f0ff",
-      indigo: "#5856d6",
-      indigoFill: "#ececff",
-      teal: "#0a84a8",
-      tealFill: "#e0f5fa",
-      purple: "#af52de",
-      purpleFill: "#f5e8fc",
-      green: "#248a3d",
-      greenFill: "#e3f6e8",
-      orange: "#c96a00",
-      orangeFill: "#fff1de",
-      red: "#d70015",
-      redFill: "#ffe6e8",
-      grayBadge: "#8e8e93",
-      grayFill: "#eceef2",
-    };
-  }
-  if (theme === "midnight-ocean") {
-    return {
-      isLight: false,
-      windowBg: "#0f172a",
-      toolbarBg: "#162137",
-      sidebarBg: "#121c30",
-      inspectorBg: "#131d31",
-      groupBg: "#17233b",
-      fieldBg: "#0c1322",
-      zebraBg: "#121b2e",
-      controlBg: "#21314f",
-      controlHover: "#2c4066",
-      controlActive: "#1a2842",
-      rowHover: "#1b2944",
-      separator: "#273a5c",
-      hairline: "#1e2e4a",
-      controlBorder: "#324970",
-      fieldBorder: "#2a3e61",
-      label: "#f0f7ff",
-      secondaryLabel: "#9bb3d4",
-      tertiaryLabel: "#6c84a6",
-      disabledLabel: "#4a5f7d",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      folderBlue: "#38bdf8",
-      folderFill: "#132c45",
-      indigo: "#818cf8",
-      indigoFill: "#1f244d",
-      teal: "#2dd4bf",
-      tealFill: "#113238",
-      purple: "#c084fc",
-      purpleFill: "#2d1d4a",
-      green: "#34d399",
-      greenFill: "#123428",
-      orange: "#fbbf24",
-      orangeFill: "#3b2c12",
-      red: "#fb7185",
-      redFill: "#3c1a24",
-      grayBadge: "#475569",
-      grayFill: "#1e293b",
-    };
-  }
-  if (theme === "emerald-noir") {
-    return {
-      isLight: false,
-      windowBg: "#0d1715",
-      toolbarBg: "#13221f",
-      sidebarBg: "#101d1a",
-      inspectorBg: "#111f1c",
-      groupBg: "#142421",
-      fieldBg: "#091210",
-      zebraBg: "#101b19",
-      controlBg: "#1d332e",
-      controlHover: "#27443d",
-      controlActive: "#172925",
-      rowHover: "#182b27",
-      separator: "#243d37",
-      hairline: "#1c302b",
-      controlBorder: "#2e4d46",
-      fieldBorder: "#26403a",
-      label: "#ecfdf5",
-      secondaryLabel: "#9abfb3",
-      tertiaryLabel: "#6b8f84",
-      disabledLabel: "#48665d",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      folderBlue: "#34d399",
-      folderFill: "#123329",
-      indigo: "#818cf8",
-      indigoFill: "#1d2642",
-      teal: "#2dd4bf",
-      tealFill: "#103230",
-      purple: "#c084fc",
-      purpleFill: "#2b1e3f",
-      green: "#34d399",
-      greenFill: "#14382a",
-      orange: "#fbbf24",
-      orangeFill: "#382c12",
-      red: "#fb7185",
-      redFill: "#3b1b22",
-      grayBadge: "#445c55",
-      grayFill: "#1a2b27",
-    };
-  }
+function higFromTokens(t: ThemeTokens): HigPalette {
+  const light = t["--is-light"];
+  const glass = t["--is-glass"];
+  const acc = t["--color-accent"];
   return {
-    isLight: false,
-    windowBg: "#1c1c1e",
-    toolbarBg: "#252528",
-    sidebarBg: "#232326",
-    inspectorBg: "#212124",
-    groupBg: "#262629",
-    fieldBg: "#19191b",
-    zebraBg: "#202023",
-    controlBg: "#36363a",
-    controlHover: "#444449",
-    controlActive: "#2d2d31",
-    rowHover: "#2c2c30",
-    separator: "#38383a",
-    hairline: "#2f2f33",
-    controlBorder: "#48484d",
-    fieldBorder: "#3e3e42",
-    label: "#f5f5f7",
-    secondaryLabel: "#aeaeb2",
-    tertiaryLabel: "#8e8e93",
-    disabledLabel: "#636366",
+    isLight: light,
+    windowBg: t["--bg-window"],
+    toolbarBg: t["--bg-titlebar"],
+    sidebarBg: t["--bg-sidebar"],
+    inspectorBg: t["--bg-inspector"],
+    groupBg: t["--bg-card"],
+    fieldBg: t["--bg-field"],
+    zebraBg: t["--bg-zebra"],
+    controlBg: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    controlActive: t["--bg-control-active"],
+    rowHover: t["--bg-hover"],
+    separator: t["--border-outer"],
+    hairline: t["--border-hairline"],
+    controlBorder: t["--border-control"],
+    fieldBorder: t["--border-hairline"],
+    label: t["--text-primary"],
+    secondaryLabel: t["--text-secondary"],
+    tertiaryLabel: t["--text-muted"],
+    disabledLabel: t["--text-disabled"],
     blue: acc,
-    blueHover: "#2b95ff",
-    blueActive: "#0071e3",
-    folderBlue: "#2e8be6",
-    folderFill: "#1a334d",
-    indigo: "#5e5ce6",
-    indigoFill: "#25244a",
-    teal: "#40c8e0",
-    tealFill: "#17333b",
-    purple: "#bf5af2",
-    purpleFill: "#351e45",
-    green: "#30d158",
-    greenFill: "#193322",
-    orange: "#ff9f0a",
-    orangeFill: "#3b2a14",
-    red: "#ff453a",
-    redFill: "#3b1b1a",
-    grayBadge: "#48484a",
-    grayFill: "#2c2c2e",
+    blueHover: acc,
+    blueActive: acc,
+    folderBlue: light ? "#007aff" : "#38bdf8",
+    folderFill: light ? "#e3f0ff" : glass ? "#38bdf826" : "#1a334d",
+    indigo: light ? "#5856d6" : "#818cf8",
+    indigoFill: light ? "#ececff" : glass ? "#818cf826" : "#25244a",
+    teal: light ? "#0a84a8" : "#2dd4bf",
+    tealFill: light ? "#e0f5fa" : glass ? "#2dd4bf26" : "#17333b",
+    purple: light ? "#af52de" : "#c084fc",
+    purpleFill: light ? "#f5e8fc" : glass ? "#c084fc26" : "#351e45",
+    green: t["--color-success"],
+    greenFill: light ? "#e3f6e8" : glass ? "#34d39926" : "#193322",
+    orange: t["--color-warning"],
+    orangeFill: light ? "#fff1de" : glass ? "#fbbf2426" : "#3b2a14",
+    red: t["--color-danger"],
+    redFill: light ? "#ffe6e8" : glass ? "#fb718526" : "#3b1b1a",
+    grayBadge: light ? "#8e8e93" : "#48484a",
+    grayFill: light ? "#eceef2" : glass ? "#ffffff16" : "#2c2c2e",
   };
 }
 
 const themeRev = signal(0);
-let activeThemeId = "macos-dark";
-let activeAccent = "#0a84ff";
-let hig: HigPalette = buildHig(activeThemeId, activeAccent);
+let hig: HigPalette = higFromTokens(resolveTokens({}));
 
-function applySystemTheme(theme?: string, accent?: string) {
-  const nextTheme = theme || activeThemeId;
-  const nextAccent = accent !== undefined ? accent : activeAccent;
-  if (nextTheme === activeThemeId && nextAccent === activeAccent) return;
-  activeThemeId = nextTheme;
-  activeAccent = nextAccent;
-  hig = buildHig(activeThemeId, activeAccent);
+function applyTokens(tok: ThemeTokens) {
+  hig = higFromTokens(tok);
   themeRev.set(themeRev() + 1);
 }
 
@@ -314,20 +173,24 @@ interface SidebarPlace {
   fill: string;
 }
 
-const FAVORITES: SidebarPlace[] = [
-  { label: "EwokOS", path: "/", badge: "HD", color: hig.folderBlue, fill: hig.folderFill },
-  { label: "Applications", path: "/apps", badge: "APP", color: hig.green, fill: hig.greenFill },
-  { label: "Binaries", path: "/bin", badge: "BIN", color: hig.indigo, fill: hig.indigoFill },
-  { label: "System", path: "/etc", badge: "CFG", color: hig.orange, fill: hig.orangeFill },
-  { label: "Desk Config", path: "/etc/desk", badge: "UI", color: hig.teal, fill: hig.tealFill },
-  { label: "Drivers", path: "/drivers", badge: "DRV", color: hig.purple, fill: hig.purpleFill },
-  { label: "Resources", path: "/usr", badge: "USR", color: hig.green, fill: hig.greenFill },
-];
+function getFavorites(): SidebarPlace[] {
+  return [
+    { label: "EwokOS", path: "/", badge: "HD", color: hig.folderBlue, fill: hig.folderFill },
+    { label: "Applications", path: "/apps", badge: "APP", color: hig.green, fill: hig.greenFill },
+    { label: "Binaries", path: "/bin", badge: "BIN", color: hig.indigo, fill: hig.indigoFill },
+    { label: "System", path: "/etc", badge: "CFG", color: hig.orange, fill: hig.orangeFill },
+    { label: "Desk Config", path: "/etc/desk", badge: "UI", color: hig.teal, fill: hig.tealFill },
+    { label: "Drivers", path: "/drivers", badge: "DRV", color: hig.purple, fill: hig.purpleFill },
+    { label: "Resources", path: "/usr", badge: "USR", color: hig.green, fill: hig.greenFill },
+  ];
+}
 
-const LOCATIONS: SidebarPlace[] = [
-  { label: "Devices", path: "/dev", badge: "DEV", color: hig.secondaryLabel, fill: hig.grayFill },
-  { label: "Temporary", path: "/tmp", badge: "TMP", color: hig.secondaryLabel, fill: hig.grayFill },
-];
+function getLocations(): SidebarPlace[] {
+  return [
+    { label: "Devices", path: "/dev", badge: "DEV", color: hig.secondaryLabel, fill: hig.grayFill },
+    { label: "Temporary", path: "/tmp", badge: "TMP", color: hig.secondaryLabel, fill: hig.grayFill },
+  ];
+}
 
 function joinPath(base: string, name: string): string {
   if (base === "/" || base === "") return "/" + name;
@@ -488,7 +351,7 @@ function ToolbarIconButton(props: {
   width?: number;
   onPress: () => void;
 }) {
-  const iconSize = props.size ?? 20;
+  const iconSize = props.size ?? 15;
   return (
     <View
       role="button"
@@ -496,9 +359,9 @@ function ToolbarIconButton(props: {
         if (!props.disabled) props.onPress();
       }}
       style={{
-        height: 38,
-        width: props.width ?? 42,
-        borderRadius: 8,
+        height: 28,
+        width: props.width ?? 30,
+        borderRadius: 6,
         backgroundColor: props.active ? hig.blue : hig.controlBg,
         borderWidth: 1,
         borderColor: props.active ? hig.blue : hig.controlBorder,
@@ -536,15 +399,15 @@ function InspectorRow(props: { label: string; value: string; last?: boolean }) {
         flexDirection: "row",
         justifyContent: "space-between",
         alignItems: "center",
-        paddingHorizontal: 14,
-        paddingVertical: 11,
-        gap: 10,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        gap: 8,
         borderBottomWidth: props.last ? 0 : 1,
         borderBottomColor: hig.hairline,
       }}
     >
-      <Text style={{ fontSize: 16, color: hig.tertiaryLabel }}>{props.label}</Text>
-      <Text style={{ fontSize: 16, fontWeight: "500", color: hig.label }}>{props.value}</Text>
+      <Text style={{ fontSize: 12, color: hig.tertiaryLabel }}>{props.label}</Text>
+      <Text numberOfLines={1} style={{ fontSize: 12, fontWeight: "500", color: hig.label }}>{props.value}</Text>
     </View>
   );
 }
@@ -883,36 +746,16 @@ function FinderApp() {
     }
   }
 
-  const loadSystemTheme = async () => {
-    if (!host.available()) return;
-    try {
-      const [th, sh] = await Promise.all([
-        host.call("ewok.fs.read", { path: "/etc/desk/theme.json" }).catch(() => null),
-        host.call("ewok.fs.read", { path: "/etc/desk/shell.json" }).catch(() => null),
-      ]);
-      const thJson = (th as any)?.text ? JSON.parse((th as any).text) : null;
-      const shJson = (sh as any)?.text ? JSON.parse((sh as any).text) : null;
-      applySystemTheme(thJson?.theme, shJson?.accent);
-    } catch {}
-  };
+  createThemeStore({
+    syncBackdrop: true,
+    onChange: (tok) => applyTokens(tok),
+  });
 
   if (host.available()) {
     host.on("ewok.connected", () => {
       connected.set(true);
       loadDir(currentPath(), false);
-      void loadSystemTheme();
     });
-    host.on("ewok.settings.changed", (ev: any) => {
-      if (ev && typeof ev === "object") {
-        applySystemTheme(
-          typeof ev.theme === "string" ? ev.theme : undefined,
-          typeof ev.accent === "string" ? ev.accent : undefined,
-        );
-      }
-    });
-    setTimeout(() => {
-      void loadSystemTheme();
-    }, 0);
   }
   loadDir("/", false);
 
@@ -932,34 +775,34 @@ function FinderApp() {
         {/* ── Left Source-List Sidebar (macOS Finder HIG) ── */}
         <View
           style={{
-            width: 244,
+            width: 176,
             backgroundColor: hig.sidebarBg,
             borderRightWidth: 1,
             borderRightColor: hig.separator,
-            paddingTop: 16,
-            paddingBottom: 16,
-            paddingHorizontal: 10,
+            paddingTop: 12,
+            paddingBottom: 12,
+            paddingHorizontal: 8,
             flexDirection: "column",
             justifyContent: "space-between",
           }}
         >
-          <View style={{ flexDirection: "column", gap: 18 }}>
+          <View style={{ flexDirection: "column", gap: 14 }}>
             {/* Favorites Section */}
-            <View style={{ flexDirection: "column", gap: 4 }}>
+            <View style={{ flexDirection: "column", gap: 2 }}>
               <Text
                 style={{
-                  fontSize: 15,
+                  fontSize: 11,
                   fontWeight: "600",
                   color: hig.tertiaryLabel,
-                  paddingHorizontal: 10,
-                  paddingBottom: 4,
+                  paddingHorizontal: 8,
+                  paddingBottom: 3,
                 }}
               >
                 Favorites
               </Text>
               {() => {
                 const cur = currentPath();
-                return FAVORITES.map((item) => {
+                return getFavorites().map((item) => {
                   const active = cur === item.path;
                   return (
                     <View
@@ -968,19 +811,19 @@ function FinderApp() {
                       style={{
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: 11,
-                        paddingHorizontal: 10,
-                        paddingVertical: 9,
-                        borderRadius: 9,
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 7,
                         backgroundColor: active ? hig.blue : "transparent",
                       }}
                       hoverStyle={active ? undefined : { backgroundColor: hig.rowHover }}
                     >
                       <View
                         style={{
-                          width: 46,
-                          height: 28,
-                          borderRadius: 6,
+                          width: 34,
+                          height: 20,
+                          borderRadius: 5,
                           backgroundColor: active ? "#ffffff2e" : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
@@ -988,7 +831,7 @@ function FinderApp() {
                       >
                         <Text
                           style={{
-                            fontSize: 13,
+                            fontSize: 10,
                             fontWeight: "700",
                             color: active ? "#ffffff" : item.color,
                           }}
@@ -997,8 +840,9 @@ function FinderApp() {
                         </Text>
                       </View>
                       <Text
+                        numberOfLines={1}
                         style={{
-                          fontSize: 18,
+                          fontSize: 13,
                           fontWeight: active ? "600" : "500",
                           color: active ? "#ffffff" : hig.label,
                         }}
@@ -1012,21 +856,21 @@ function FinderApp() {
             </View>
 
             {/* Locations Section */}
-            <View style={{ flexDirection: "column", gap: 4 }}>
+            <View style={{ flexDirection: "column", gap: 2 }}>
               <Text
                 style={{
-                  fontSize: 15,
+                  fontSize: 11,
                   fontWeight: "600",
                   color: hig.tertiaryLabel,
-                  paddingHorizontal: 10,
-                  paddingBottom: 4,
+                  paddingHorizontal: 8,
+                  paddingBottom: 3,
                 }}
               >
                 Locations
               </Text>
               {() => {
                 const cur = currentPath();
-                return LOCATIONS.map((item) => {
+                return getLocations().map((item) => {
                   const active = cur === item.path;
                   return (
                     <View
@@ -1035,19 +879,19 @@ function FinderApp() {
                       style={{
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: 11,
-                        paddingHorizontal: 10,
-                        paddingVertical: 9,
-                        borderRadius: 9,
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 7,
                         backgroundColor: active ? hig.blue : "transparent",
                       }}
                       hoverStyle={active ? undefined : { backgroundColor: hig.rowHover }}
                     >
                       <View
                         style={{
-                          width: 46,
-                          height: 28,
-                          borderRadius: 6,
+                          width: 34,
+                          height: 20,
+                          borderRadius: 5,
                           backgroundColor: active ? "#ffffff2e" : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
@@ -1055,7 +899,7 @@ function FinderApp() {
                       >
                         <Text
                           style={{
-                            fontSize: 13,
+                            fontSize: 10,
                             fontWeight: "700",
                             color: active ? "#ffffff" : item.color,
                           }}
@@ -1064,8 +908,9 @@ function FinderApp() {
                         </Text>
                       </View>
                       <Text
+                        numberOfLines={1}
                         style={{
-                          fontSize: 18,
+                          fontSize: 13,
                           fontWeight: active ? "600" : "500",
                           color: active ? "#ffffff" : hig.label,
                         }}
@@ -1083,31 +928,31 @@ function FinderApp() {
           <View
             style={{
               backgroundColor: hig.groupBg,
-              borderRadius: 11,
+              borderRadius: 9,
               borderWidth: 1,
               borderColor: hig.separator,
-              paddingHorizontal: 12,
-              paddingVertical: 12,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
               flexDirection: "column",
-              gap: 5,
+              gap: 3,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
               {() => (
                 <View
                   style={{
-                    width: 10,
-                    height: 10,
-                    borderRadius: 5,
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
                     backgroundColor: connected() ? hig.green : hig.orange,
                   }}
                 />
               )}
-              <Text style={{ fontSize: 17, fontWeight: "600", color: hig.label }}>
+              <Text style={{ fontSize: 13, fontWeight: "600", color: hig.label }}>
                 EwokOS HD
               </Text>
             </View>
-            <Text style={{ fontSize: 14, color: hig.secondaryLabel }}>
+            <Text style={{ fontSize: 11, color: hig.secondaryLabel }}>
               {() => (connected() ? "ext3 · Live VFS Ready" : "Connecting to VFS...")}
             </Text>
           </View>
@@ -1118,24 +963,24 @@ function FinderApp() {
           {/* Unified macOS Toolbar */}
           <View
             style={{
-              height: 66,
+              height: 46,
               backgroundColor: hig.toolbarBg,
               borderBottomWidth: 1,
               borderBottomColor: hig.separator,
-              paddingHorizontal: 16,
+              paddingHorizontal: 12,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 12,
+              gap: 8,
             }}
           >
             {/* Left: Back / Forward / Up SVG Icon Controls + Folder Title */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {() => (
                 <ToolbarIconButton
                   icon={ICONS.chevronLeft}
-                  size={20}
-                  width={42}
+                  size={15}
+                  width={30}
                   disabled={historyIndex() <= 0}
                   onPress={goBack}
                 />
@@ -1143,8 +988,8 @@ function FinderApp() {
               {() => (
                 <ToolbarIconButton
                   icon={ICONS.chevronRight}
-                  size={20}
-                  width={42}
+                  size={15}
+                  width={30}
                   disabled={historyIndex() + 1 >= history().length}
                   onPress={goForward}
                 />
@@ -1152,20 +997,20 @@ function FinderApp() {
               {() => (
                 <ToolbarIconButton
                   icon={ICONS.arrowUp}
-                  size={20}
-                  width={42}
+                  size={15}
+                  width={30}
                   disabled={currentPath() === "/"}
                   onPress={goUp}
                 />
               )}
-              <View style={{ width: 8 }} />
-              <Text style={{ fontSize: 23, fontWeight: "700", color: hig.label }}>
+              <View style={{ width: 6 }} />
+              <Text style={{ fontSize: 15, fontWeight: "700", color: hig.label }}>
                 {() => folderTitle(currentPath())}
               </Text>
             </View>
 
             {/* Right: Search Filter + Refresh + Inspector Toggle */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Input
                 value={searchQuery()}
                 onChange={({ value }: { value: string }) => searchQuery.set(value)}
@@ -1174,14 +1019,14 @@ function FinderApp() {
                 onBlur={() => searchFocused.set(false)}
                 placeholder="Filter folder..."
                 style={{
-                  width: 220,
-                  height: 38,
+                  width: 176,
+                  height: 30,
                   backgroundColor: hig.fieldBg,
-                  borderRadius: 8,
+                  borderRadius: 6,
                   borderWidth: 1,
                   borderColor: hig.fieldBorder,
-                  paddingHorizontal: 12,
-                  fontSize: 16,
+                  paddingHorizontal: 9,
+                  fontSize: 13,
                   color: hig.label,
                 }}
               />
@@ -1192,9 +1037,9 @@ function FinderApp() {
                     accessibilityLabel="Clear filter"
                     onPress={() => searchQuery.set("")}
                     style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 8,
+                      width: 26,
+                      height: 26,
+                      borderRadius: 6,
                       backgroundColor: hig.controlBg,
                       borderWidth: 1,
                       borderColor: hig.controlBorder,
@@ -1203,7 +1048,7 @@ function FinderApp() {
                     }}
                     hoverStyle={{ backgroundColor: hig.controlHover }}
                   >
-                    <Text style={{ fontSize: 15, fontWeight: "600", color: hig.secondaryLabel }}>
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: hig.secondaryLabel }}>
                       ×
                     </Text>
                   </View>
@@ -1211,15 +1056,15 @@ function FinderApp() {
               }
               <ToolbarIconButton
                 icon={ICONS.refresh}
-                size={20}
-                width={42}
+                size={15}
+                width={30}
                 onPress={() => loadDir(currentPath(), false)}
               />
               {() => (
                 <ToolbarIconButton
                   icon={ICONS.inspector}
-                  size={20}
-                  width={42}
+                  size={15}
+                  width={30}
                   active={showInspector()}
                   onPress={() => showInspector.set(!showInspector())}
                 />
@@ -1228,17 +1073,17 @@ function FinderApp() {
           </View>
 
           {/* Main Split Workspace: File List + Quick Look Inspector */}
-          <View style={{ flex: 1, flexDirection: "row" }}>
+          <View style={{ flex: 1, flexDirection: "row", minWidth: 0 }}>
             {/* ── File List Column ── */}
-            <View style={{ flex: 1, flexDirection: "column" }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
               {/* Sortable Column Headers */}
               <View
                 style={{
-                  height: 42,
+                  height: 30,
                   backgroundColor: hig.toolbarBg,
                   borderBottomWidth: 1,
                   borderBottomColor: hig.separator,
-                  paddingHorizontal: 18,
+                  paddingHorizontal: 14,
                   flexDirection: "row",
                   alignItems: "center",
                 }}
@@ -1246,16 +1091,16 @@ function FinderApp() {
                 <View
                   role="button"
                   onPress={() => toggleSort("name")}
-                  style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 5 }}
+                  style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4 }}
                 >
-                  <Text style={{ fontSize: 16, fontWeight: "600", color: hig.secondaryLabel }}>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: hig.secondaryLabel }}>
                     Name
                   </Text>
                   {() =>
                     sortKey() === "name" ? (
                       <Image
                         src={sortAsc() ? ICONS.sortUp : ICONS.sortDown}
-                        style={{ width: 15, height: 15, tintColor: hig.secondaryLabel }}
+                        style={{ width: 12, height: 12, tintColor: hig.secondaryLabel }}
                       />
                     ) : null
                   }
@@ -1263,16 +1108,16 @@ function FinderApp() {
                 <View
                   role="button"
                   onPress={() => toggleSort("kind")}
-                  style={{ width: 132, flexDirection: "row", alignItems: "center", gap: 5 }}
+                  style={{ width: 132, flexDirection: "row", alignItems: "center", gap: 4 }}
                 >
-                  <Text style={{ fontSize: 16, fontWeight: "600", color: hig.secondaryLabel }}>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: hig.secondaryLabel }}>
                     Kind
                   </Text>
                   {() =>
                     sortKey() === "kind" ? (
                       <Image
                         src={sortAsc() ? ICONS.sortUp : ICONS.sortDown}
-                        style={{ width: 15, height: 15, tintColor: hig.secondaryLabel }}
+                        style={{ width: 12, height: 12, tintColor: hig.secondaryLabel }}
                       />
                     ) : null
                   }
@@ -1280,16 +1125,16 @@ function FinderApp() {
                 <View
                   role="button"
                   onPress={() => toggleSort("size")}
-                  style={{ width: 96, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 5 }}
+                  style={{ width: 74, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}
                 >
-                  <Text style={{ fontSize: 16, fontWeight: "600", color: hig.secondaryLabel }}>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: hig.secondaryLabel }}>
                     Size
                   </Text>
                   {() =>
                     sortKey() === "size" ? (
                       <Image
                         src={sortAsc() ? ICONS.sortUp : ICONS.sortDown}
-                        style={{ width: 15, height: 15, tintColor: hig.secondaryLabel }}
+                        style={{ width: 12, height: 12, tintColor: hig.secondaryLabel }}
                       />
                     ) : null
                   }
@@ -1297,7 +1142,7 @@ function FinderApp() {
               </View>
 
               {/* Scrollable Directory Entries */}
-              <Scroll style={{ flex: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
+              <Scroll scrollbar={false} style={{ flex: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
                 {() => {
                   if (loading()) {
                     return (
@@ -1383,9 +1228,9 @@ function FinderApp() {
                             role="button"
                             onPress={(e: { clickCount?: number }) => onRowPress(entry, e)}
                             style={{
-                              height: 56,
-                              borderRadius: 9,
-                              paddingHorizontal: 10,
+                              height: 36,
+                              borderRadius: 7,
+                              paddingHorizontal: 8,
                               backgroundColor: rowBg,
                               flexDirection: "row",
                               alignItems: "center",
@@ -1400,15 +1245,15 @@ function FinderApp() {
                                 overflow: "hidden",
                                 flexDirection: "row",
                                 alignItems: "center",
-                                gap: 12,
-                                paddingRight: 12,
+                                gap: 9,
+                                paddingRight: 8,
                               }}
                             >
                               <View
                                 style={{
-                                  width: 54,
-                                  height: 32,
-                                  borderRadius: 7,
+                                  width: 38,
+                                  height: 22,
+                                  borderRadius: 5,
                                   backgroundColor: selected ? "#ffffff2e" : vis.fill,
                                   alignItems: "center",
                                   justifyContent: "center",
@@ -1416,7 +1261,7 @@ function FinderApp() {
                               >
                                 <Text
                                   style={{
-                                    fontSize: 13,
+                                    fontSize: 10,
                                     fontWeight: "700",
                                     color: selected ? "#ffffff" : vis.color,
                                   }}
@@ -1425,8 +1270,9 @@ function FinderApp() {
                                 </Text>
                               </View>
                               <Text
+                                numberOfLines={1}
                                 style={{
-                                  fontSize: 19,
+                                  fontSize: 13,
                                   fontWeight: selected || entry.kind === "dir" ? "600" : "400",
                                   color: selected ? "#ffffff" : hig.label,
                                 }}
@@ -1438,8 +1284,9 @@ function FinderApp() {
                             {/* Kind */}
                             <View style={{ width: 132 }}>
                               <Text
+                                numberOfLines={1}
                                 style={{
-                                  fontSize: 16,
+                                  fontSize: 12,
                                   color: selected ? "#e8f2ff" : hig.secondaryLabel,
                                 }}
                               >
@@ -1448,10 +1295,11 @@ function FinderApp() {
                             </View>
 
                             {/* Size */}
-                            <View style={{ width: 96, alignItems: "flex-end" }}>
+                            <View style={{ width: 74, alignItems: "flex-end" }}>
                               <Text
+                                numberOfLines={1}
                                 style={{
-                                  fontSize: 16,
+                                  fontSize: 12,
                                   color: selected ? "#e8f2ff" : hig.tertiaryLabel,
                                 }}
                               >
@@ -1481,37 +1329,37 @@ function FinderApp() {
                 return (
                   <View
                     style={{
-                      width: 344,
+                      width: 236,
                       backgroundColor: hig.inspectorBg,
                       borderLeftWidth: 1,
                       borderLeftColor: hig.separator,
-                      padding: 20,
+                      padding: 14,
                       flexDirection: "column",
-                      gap: 18,
+                      gap: 12,
                     }}
                   >
-                    <View style={{ alignItems: "center", paddingTop: 10, gap: 10 }}>
+                    <View style={{ alignItems: "center", paddingTop: 6, gap: 7 }}>
                       <View
                         style={{
-                          width: 78,
-                          height: 64,
-                          borderRadius: 15,
+                          width: 56,
+                          height: 46,
+                          borderRadius: 11,
                           backgroundColor: hig.folderFill,
                           borderWidth: 1,
                           borderColor: hig.folderBlue,
                           alignItems: "center",
                           justifyContent: "center",
-                          boxShadow: "0 8 20 rgba(0, 0, 0, 0.25)",
+                          boxShadow: "0 6 14 rgba(0, 0, 0, 0.25)",
                         }}
                       >
-                        <Text style={{ fontSize: 22, fontWeight: "700", color: hig.folderBlue }}>
+                        <Text style={{ fontSize: 16, fontWeight: "700", color: hig.folderBlue }}>
                           DIR
                         </Text>
                       </View>
-                      <Text style={{ fontSize: 22, fontWeight: "700", color: hig.label }}>
+                      <Text style={{ fontSize: 16, fontWeight: "700", color: hig.label }}>
                         {folderTitle(dir)}
                       </Text>
-                      <Text style={{ fontSize: 16, color: hig.secondaryLabel }}>
+                      <Text style={{ fontSize: 12, color: hig.secondaryLabel }}>
                         {`${total} ${total === 1 ? "item" : "items"} · ${dirs} ${dirs === 1 ? "folder" : "folders"}, ${files} ${files === 1 ? "file" : "files"}`}
                       </Text>
                     </View>
@@ -1519,7 +1367,7 @@ function FinderApp() {
                     <View
                       style={{
                         backgroundColor: hig.groupBg,
-                        borderRadius: 12,
+                        borderRadius: 10,
                         borderWidth: 1,
                         borderColor: hig.separator,
                         flexDirection: "column",
@@ -1532,7 +1380,7 @@ function FinderApp() {
 
                     <Text
                       style={{
-                        fontSize: 15,
+                        fontSize: 12,
                         color: hig.tertiaryLabel,
                         paddingHorizontal: 4,
                       }}
@@ -1552,38 +1400,38 @@ function FinderApp() {
               return (
                 <View
                   style={{
-                    width: 344,
+                    width: 236,
                     backgroundColor: hig.inspectorBg,
                     borderLeftWidth: 1,
                     borderLeftColor: hig.separator,
-                    padding: 18,
+                    padding: 14,
                     flexDirection: "column",
-                    gap: 14,
+                    gap: 10,
                   }}
                 >
                   {/* Hero Tile + Name */}
-                  <View style={{ alignItems: "center", gap: 8, paddingTop: 4 }}>
+                  <View style={{ alignItems: "center", gap: 6, paddingTop: 2 }}>
                     <View
                       style={{
-                        width: 76,
-                        height: 62,
-                        borderRadius: 15,
+                        width: 54,
+                        height: 44,
+                        borderRadius: 11,
                         backgroundColor: vis.fill,
                         borderWidth: 1,
                         borderColor: vis.color,
                         alignItems: "center",
                         justifyContent: "center",
-                        boxShadow: "0 8 20 rgba(0, 0, 0, 0.25)",
+                        boxShadow: "0 6 14 rgba(0, 0, 0, 0.25)",
                       }}
                     >
-                      <Text style={{ fontSize: 20, fontWeight: "700", color: vis.color }}>
+                      <Text style={{ fontSize: 15, fontWeight: "700", color: vis.color }}>
                         {vis.badge}
                       </Text>
                     </View>
-                    <Text style={{ fontSize: 21, fontWeight: "700", color: hig.label }}>
+                    <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "700", color: hig.label }}>
                       {entry.name}
                     </Text>
-                    <Text style={{ fontSize: 16, color: hig.secondaryLabel }}>
+                    <Text style={{ fontSize: 12, color: hig.secondaryLabel }}>
                       {entry.kind === "dir"
                         ? vis.kindLabel
                         : `${vis.kindLabel} · ${formatBytes(entry.size)}`}
@@ -1592,13 +1440,13 @@ function FinderApp() {
 
                   {/* Primary Actions */}
                   {launchSpec ? (
-                    <View style={{ flexDirection: "column", gap: 8 }}>
+                    <View style={{ flexDirection: "column", gap: 6 }}>
                       <View
                         role="button"
                         onPress={() => launchApp(launchSpec)}
                         style={{
-                          height: 44,
-                          borderRadius: 9,
+                          height: 32,
+                          borderRadius: 7,
                           backgroundColor: hig.blue,
                           alignItems: "center",
                           justifyContent: "center",
@@ -1606,7 +1454,7 @@ function FinderApp() {
                         hoverStyle={{ backgroundColor: hig.blueHover }}
                         activeStyle={{ backgroundColor: hig.blueActive }}
                       >
-                        <Text style={{ fontSize: 17, fontWeight: "600", color: "#ffffff" }}>
+                        <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>
                           Open App
                         </Text>
                       </View>
@@ -1615,8 +1463,8 @@ function FinderApp() {
                           role="button"
                           onPress={() => loadDir(full, true)}
                           style={{
-                            height: 38,
-                            borderRadius: 9,
+                            height: 28,
+                            borderRadius: 7,
                             backgroundColor: hig.controlBg,
                             borderWidth: 1,
                             borderColor: hig.separator,
@@ -1626,7 +1474,7 @@ function FinderApp() {
                           hoverStyle={{ backgroundColor: hig.controlHover }}
                           activeStyle={{ backgroundColor: hig.controlActive }}
                         >
-                          <Text style={{ fontSize: 15, fontWeight: "500", color: hig.label }}>
+                          <Text style={{ fontSize: 12, fontWeight: "500", color: hig.label }}>
                             Browse Files
                           </Text>
                         </View>
@@ -1637,8 +1485,8 @@ function FinderApp() {
                       role="button"
                       onPress={() => loadDir(full, true)}
                       style={{
-                        height: 44,
-                        borderRadius: 9,
+                        height: 32,
+                        borderRadius: 7,
                         backgroundColor: hig.blue,
                         alignItems: "center",
                         justifyContent: "center",
@@ -1646,7 +1494,7 @@ function FinderApp() {
                       hoverStyle={{ backgroundColor: hig.blueHover }}
                       activeStyle={{ backgroundColor: hig.blueActive }}
                     >
-                      <Text style={{ fontSize: 17, fontWeight: "600", color: "#ffffff" }}>
+                      <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>
                         Open Folder
                       </Text>
                     </View>
@@ -1696,6 +1544,7 @@ function FinderApp() {
                         ) : null}
                       </View>
                       <Scroll
+                        scrollbar={false}
                         style={{
                           flex: 1,
                           backgroundColor: hig.fieldBg,
@@ -1761,28 +1610,28 @@ function FinderApp() {
           {/* ── Bottom Path Bar & Item Count Status Bar ── */}
           <View
             style={{
-              height: 48,
+              height: 32,
               backgroundColor: hig.sidebarBg,
               borderTopWidth: 1,
               borderTopColor: hig.separator,
-              paddingHorizontal: 16,
+              paddingHorizontal: 12,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
             }}
           >
             {/* Clickable Breadcrumbs */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               {() => {
                 const crumbs = breadcrumbs(currentPath());
                 return crumbs.map((c, idx) => {
                   const isLast = idx === crumbs.length - 1;
                   return (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                       {idx > 0 ? (
                         <Image
                           src={ICONS.chevronRight}
-                          style={{ width: 14, height: 14, tintColor: hig.tertiaryLabel }}
+                          style={{ width: 11, height: 11, tintColor: hig.tertiaryLabel }}
                         />
                       ) : null}
                       <View
@@ -1791,15 +1640,15 @@ function FinderApp() {
                           if (!isLast) loadDir(c.path, true);
                         }}
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 4,
-                          borderRadius: 6,
+                          paddingHorizontal: 6,
+                          paddingVertical: 2,
+                          borderRadius: 5,
                         }}
                         hoverStyle={isLast ? undefined : { backgroundColor: hig.rowHover }}
                       >
                         <Text
                           style={{
-                            fontSize: 16,
+                            fontSize: 12,
                             fontWeight: isLast ? "600" : "400",
                             color: isLast ? hig.label : hig.secondaryLabel,
                           }}
@@ -1814,7 +1663,7 @@ function FinderApp() {
             </View>
 
             {/* Right Status Summary */}
-            <Text style={{ fontSize: 16, color: hig.secondaryLabel }}>
+            <Text style={{ fontSize: 12, color: hig.secondaryLabel }}>
               {() => {
                 const msg = launchStatus();
                 if (msg) return msg;
@@ -1837,7 +1686,7 @@ function FinderApp() {
 }
 
 mount(() => (
-  <Window id="main" defaultSize={{ width: 1210, height: 860 }}>
+  <Window id="main" transparent defaultSize={{ width: 860, height: 540 }}>
     {FinderApp}
   </Window>
 ));

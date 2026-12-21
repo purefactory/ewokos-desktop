@@ -43,7 +43,10 @@ else
 fi
 
 # Collect all candidate directories we need to ensure exist
-DIRS="/etc/desk /etc/desk/themes /apps"
+DIRS="/etc/desk /etc/desk/themes /usr/system /usr/system/wallpapers /apps"
+if [ -d "apps/shared" ]; then
+    DIRS="$DIRS /apps/shared"
+fi
 for app in $APPS; do
     [ -d "apps/$app" ] || continue
     DIRS="$DIRS /apps/$app"
@@ -95,9 +98,23 @@ for th in deploy/themes/*.json; do
     [ -f "$th" ] || continue
     emit_write "$th" "/etc/desk/themes/$(basename "$th")"
 done
+for wp in deploy/assets/wallpapers/*.jpg deploy/assets/wallpapers/*.jpeg deploy/assets/wallpapers/*.png; do
+    [ -f "$wp" ] || continue
+    emit_write "$wp" "/usr/system/wallpapers/$(basename "$wp")"
+done
+
+# Sync shared CSS-token theme modules
+SYNC_COUNT=0
+if [ -d "apps/shared" ]; then
+    for f in apps/shared/*.tsx apps/shared/*.ts apps/shared/*.jsx apps/shared/*.js; do
+        case "$f" in *.test.*|*'*'*) continue ;; esac
+        [ -f "$f" ] || continue
+        emit_write "$f" "/apps/shared/$(basename "$f")"
+        SYNC_COUNT=$((SYNC_COUNT + 1))
+    done
+fi
 
 # Sync all apps
-SYNC_COUNT=0
 for app in $APPS; do
     [ -d "apps/$app" ] || continue
     for f in "apps/$app"/*.tsx "apps/$app"/*.ts "apps/$app"/*.jsx "apps/$app"/*.js "apps/$app/nsh.json"; do

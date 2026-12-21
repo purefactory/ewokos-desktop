@@ -2,10 +2,11 @@
 // fills the display. The runtime paints the wallpaper under its content
 // (`ewok.window.background`); the content is the centered title.
 
-import { Text, View } from "nsh";
+import { effect, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import type { ShellConfig } from "./config";
-import { type Display, prefs } from "./system";
+import { isPhotoWallpaper } from "./shared/wallpapers";
+import { type Display, display, prefs } from "./system";
 import { theme } from "./theme";
 
 export const DESKTOP_WINDOW = "desktop";
@@ -20,10 +21,23 @@ const BACKDROPS: Record<string, { bg: string; glow: string; text: string; subtle
 };
 
 export function Desktop(props: { display: Display; config: ShellConfig }) {
-  const isPhoto = () => prefs().wallpaperPreset === "starwars";
+  const isPhoto = () => isPhotoWallpaper(prefs().wallpaperPreset);
   const bd = () => BACKDROPS[prefs().wallpaperPreset] ?? BACKDROPS["deep-space"];
   const fg = () => (isPhoto() ? t.text : bd().text);
   const sub = () => (isPhoto() ? t.subtle : bd().subtle);
+
+  let lastW = props.display.width;
+  let lastH = props.display.height;
+  effect(() => {
+    const d = display();
+    if (!d || (d.width === lastW && d.height === lastH)) return;
+    lastW = d.width;
+    lastH = d.height;
+    Window.get(DESKTOP_WINDOW)?.setBounds({
+      origin: { x: 0, y: 0 },
+      size: { width: d.width, height: d.height },
+    });
+  });
 
   return (
     <Window

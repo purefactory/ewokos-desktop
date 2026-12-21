@@ -1,0 +1,12 @@
+{
+  "name": "Weather",
+  "id": "com.ewokos.weather",
+  "window": {
+    "title": "Weather",
+    "width": 340,
+    "height": 340
+  },
+  "capabilities": {
+    "windows": true
+  }
+}

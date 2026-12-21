@@ -1,9 +1,11 @@
-// Video — Pure-NSH Responsive Video Player for EwokOS Desktop
-// QuickTime / Apple TV–inspired minimal theater interface over Desk Protocol v1.1 Subsurface Swapchain.
+// Video — QuickTime / Apple TV–inspired macOS Video Player for EwokOS Desktop
+// Zero-latency reactive playback deck (permanently mounted controls + optimistic state)
+// over Desk Protocol v1.1 Subsurface Swapchain.
 
 import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const svgUri = (body: string) =>
   `data:image/svg+xml,${encodeURIComponent(
@@ -17,12 +19,20 @@ const ICONS = {
       `<line x1="5.2" y1="8.8" x2="7.2" y2="8.8" stroke="#c8c8d0" stroke-width="1.5" stroke-linecap="round"/>` +
       `<line x1="5.2" y1="12" x2="7.2" y2="12" stroke="#c8c8d0" stroke-width="1.5" stroke-linecap="round"/>`,
   ),
-  playDark: svgUri(
-    `<path d="M8.5 5.8C8.5 5.1 9.25 4.65 9.85 5.02L19.1 10.72C19.68 11.08 19.68 11.92 19.1 12.28L9.85 17.98C9.25 18.35 8.5 17.9 8.5 17.2V5.8Z" fill="#121215"/>`,
+  play: svgUri(
+    `<path d="M8.4 5.6C8.4 4.88 9.18 4.42 9.8 4.8L19.2 10.6C19.8 10.97 19.8 11.83 19.2 12.2L9.8 18C9.18 18.38 8.4 17.92 8.4 17.2V5.6Z" fill="#121215"/>`,
   ),
-  pauseDark: svgUri(
-    `<rect x="6.5" y="5" width="3.8" height="14" rx="1.4" fill="#121215"/>` +
-      `<rect x="13.7" y="5" width="3.8" height="14" rx="1.4" fill="#121215"/>`,
+  pause: svgUri(
+    `<rect x="6.5" y="4.8" width="3.9" height="14.4" rx="1.4" fill="#121215"/>` +
+      `<rect x="13.6" y="4.8" width="3.9" height="14.4" rx="1.4" fill="#121215"/>`,
+  ),
+  prev: svgUri(
+    `<rect x="4.6" y="5.8" width="2.3" height="12.4" rx="1" fill="#f5f5f7"/>` +
+      `<path d="M18.8 6.3C18.8 5.65 18.1 5.25 17.55 5.6L8.4 11.3C7.88 11.62 7.88 12.38 8.4 12.7L17.55 18.4C18.1 18.75 18.8 18.35 18.8 17.7V6.3Z" fill="#f5f5f7"/>`,
+  ),
+  next: svgUri(
+    `<rect x="17.1" y="5.8" width="2.3" height="12.4" rx="1" fill="#f5f5f7"/>` +
+      `<path d="M5.2 6.3C5.2 5.65 5.9 5.25 6.45 5.6L15.6 11.3C16.12 11.62 16.12 12.38 15.6 12.7L6.45 18.4C5.9 18.75 5.2 18.35 5.2 17.7V6.3Z" fill="#f5f5f7"/>`,
   ),
   skipBack: svgUri(
     `<path d="M12 5.2C15.9 5.2 19 8.3 19 12.2C19 16.1 15.9 19.2 12 19.2C8.6 19.2 5.8 16.8 5.2 13.6" stroke="#d1d1d6" stroke-width="1.8" stroke-linecap="round"/>` +
@@ -39,10 +49,17 @@ const ICONS = {
       `<path d="M16.8 9.2C17.85 10.25 17.85 13.75 16.8 14.8" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>` +
       `<path d="M19.3 6.8C21.3 9.2 21.3 14.8 19.3 17.2" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>`,
   ),
+  volLow: svgUri(
+    `<path d="M4.5 9.6H8.2L12.8 5.8C13.3 5.4 14 5.75 14 6.4V17.6C14 18.25 13.3 18.6 12.8 18.2L8.2 14.4H4.5C3.95 14.4 3.5 13.95 3.5 13.4V10.6C3.5 10.05 3.95 9.6 4.5 9.6Z" fill="#c8c8d0"/>` +
+      `<path d="M16.8 9.2C17.85 10.25 17.85 13.75 16.8 14.8" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>`,
+  ),
   volMute: svgUri(
     `<path d="M4.5 9.6H8.2L12.8 5.8C13.3 5.4 14 5.75 14 6.4V17.6C14 18.25 13.3 18.6 12.8 18.2L8.2 14.4H4.5C3.95 14.4 3.5 13.95 3.5 13.4V10.6C3.5 10.05 3.95 9.6 4.5 9.6Z" fill="#8e8e98"/>` +
-      `<line x1="16.5" y1="9.2" x2="21" y2="14.8" stroke="#ff6961" stroke-width="1.9" stroke-linecap="round"/>` +
-      `<line x1="21" y1="9.2" x2="16.5" y2="14.8" stroke="#ff6961" stroke-width="1.9" stroke-linecap="round"/>`,
+      `<line x1="16.5" y1="9.2" x2="21" y2="14.8" stroke="#ff5f57" stroke-width="1.9" stroke-linecap="round"/>` +
+      `<line x1="21" y1="9.2" x2="16.5" y2="14.8" stroke="#ff5f57" stroke-width="1.9" stroke-linecap="round"/>`,
+  ),
+  filmPlay: svgUri(
+    `<path d="M9 7.2C9 6.65 9.6 6.32 10.06 6.62L16.8 11.12C17.22 11.4 17.22 12.02 16.8 12.3L10.06 16.8C9.6 17.1 9 16.77 9 16.22V7.2Z" fill="#ffffff"/>`,
   ),
 } as const;
 
@@ -52,9 +69,12 @@ interface VideoUi {
   sidebar: string;
   bar: string;
   theater: string;
+  surface: string;
   control: string;
   controlHover: string;
+  controlActive: string;
   hoverSubtle: string;
+  activeSubtle: string;
   hairline: string;
   text: string;
   secondary: string;
@@ -64,113 +84,43 @@ interface VideoUi {
   sliderVol: string;
   playBg: string;
   playBgHover: string;
+  playBgActive: string;
   playIcon: string;
   icon: string;
+  badgeBg: string;
 }
 
-function buildVideoUi(theme: string, accent?: string): VideoUi {
-  const acc = accent && /^#[0-9a-fA-F]{6}$/.test(accent)
-    ? accent
-    : theme === "apple-light"
-      ? "#007aff"
-      : theme === "midnight-ocean"
-        ? "#38bdf8"
-        : theme === "emerald-noir"
-          ? "#34d399"
-          : "#0a84ff";
-  if (theme === "apple-light") {
-    return {
-      isLight: true,
-      bg: "#f5f6f9",
-      sidebar: "#f0f2f6",
-      bar: "#f5f6f9",
-      theater: "#050507",
-      control: "#ffffff",
-      controlHover: "#e2e5ed",
-      hoverSubtle: "#0000000c",
-      hairline: "#d8dce3",
-      text: "#1d1d1f",
-      secondary: "#515154",
-      muted: "#7c7c82",
-      accent: acc,
-      sliderTrack: "#d1d5de",
-      sliderVol: "#515154",
-      playBg: "#1d1d1f",
-      playBgHover: "#333336",
-      playIcon: "#ffffff",
-      icon: "#3a3a3c",
-    };
-  }
-  if (theme === "midnight-ocean") {
-    return {
-      isLight: false,
-      bg: "#0c1322",
-      sidebar: "#111b2e",
-      bar: "#131d33",
-      theater: "#050812",
-      control: "#223252",
-      controlHover: "#2e436b",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#20314f",
-      text: "#f0f7ff",
-      secondary: "#9bb3d4",
-      muted: "#6982a6",
-      accent: acc,
-      sliderTrack: "#2a3d61",
-      sliderVol: "#c7daf2",
-      playBg: "#ffffff",
-      playBgHover: "#e6e6eb",
-      playIcon: "#121215",
-      icon: "#d1dceb",
-    };
-  }
-  if (theme === "emerald-noir") {
-    return {
-      isLight: false,
-      bg: "#0a1412",
-      sidebar: "#0f1c19",
-      bar: "#111f1c",
-      theater: "#040a08",
-      control: "#1d342e",
-      controlHover: "#28473f",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#1d332d",
-      text: "#ecfdf5",
-      secondary: "#9abfb3",
-      muted: "#678c80",
-      accent: acc,
-      sliderTrack: "#26423b",
-      sliderVol: "#cbe3db",
-      playBg: "#ffffff",
-      playBgHover: "#e6e6eb",
-      playIcon: "#121215",
-      icon: "#cde3db",
-    };
-  }
+function videoUiFromTokens(t: ThemeTokens): VideoUi {
+  const light = t["--is-light"];
   return {
-    isLight: false,
-    bg: "#0e0e11",
-    sidebar: "#18181b",
-    bar: "#161619",
-    theater: "#050507",
-    control: "#2a2a30",
-    controlHover: "#383840",
-    hoverSubtle: "#ffffff0d",
-    hairline: "#26262b",
-    text: "#f5f5f7",
-    secondary: "#98989f",
-    muted: "#63636a",
-    accent: acc,
-    sliderTrack: "#38383f",
-    sliderVol: "#d1d1d6",
-    playBg: "#ffffff",
-    playBgHover: "#e6e6eb",
-    playIcon: "#121215",
-    icon: "#d1d1d6",
+    isLight: light,
+    bg: t["--bg-window"],
+    sidebar: t["--bg-sidebar"],
+    bar: t["--bg-titlebar"],
+    theater: "#050608",
+    surface: t["--bg-surface"],
+    control: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    controlActive: light ? "#00000024" : "#ffffff2e",
+    hoverSubtle: t["--bg-hover"],
+    activeSubtle: light ? "#00000018" : "#ffffff24",
+    hairline: t["--border-hairline"],
+    text: t["--text-primary"],
+    secondary: t["--text-secondary"],
+    muted: t["--text-muted"],
+    accent: t["--color-accent"],
+    sliderTrack: light ? "#0000001c" : "#ffffff24",
+    sliderVol: light ? "#3a3a3c" : "#d1d1d6",
+    playBg: light ? "#1d1d1f" : "#ffffff",
+    playBgHover: light ? "#333336" : "#ececf0",
+    playBgActive: light ? "#48484c" : "#d1d1d8",
+    playIcon: light ? "#ffffff" : "#121215",
+    icon: t["--color-icon"],
+    badgeBg: light ? "#0000000e" : "#ffffff12",
   };
 }
 
-const ui = signal<VideoUi>(buildVideoUi("macos-dark"));
+const ui = signal<VideoUi>(videoUiFromTokens(resolveTokens({})));
 
 interface VideoClip {
   name: string;
@@ -219,35 +169,70 @@ function prettyClip(name: string, path: string, size: number): VideoClip {
   return { name, title, path, sizeMb: `${(size / (1024 * 1024)).toFixed(1)} MB` };
 }
 
-const SIDEBAR_W = 210;
+const SIDEBAR_W = 216;
 const TOP_H = 44;
-const BOTTOM_H = 82;
-const STAGE_PAD = 12;
+const BOTTOM_H = 86;
+const STAGE_PAD = 10;
 
 function App() {
   const clips = signal<VideoClip[]>([]);
   const currentIdx = signal(0);
-  const status = signal<VideoStatus>({});
   const subId = signal<string | null>(null);
   const showSidebar = signal(true);
-  const winSize = signal({ w: 960, h: 600 });
+  const winSize = signal({ w: 840, h: 520 });
   const lastRectKey = signal("");
 
-  const sendCmd = async (cmd: string) => {
+  // Fine-grained atomic signals so 220ms status polling NEVER destroys/remounts buttons or sliders!
+  const playing = signal(true);
+  const muted = signal(false);
+  const volume = signal(85);
+  const savedVol = signal(85);
+  const positionMs = signal(0);
+  const durationMs = signal(0);
+  const videoW = signal(640);
+  const videoH = signal(360);
+  const fps = signal(0);
+  const sourceFps = signal(60);
+  const scrubVal = signal<number | null>(null);
+
+  const lockUntil: Record<string, number> = {};
+  const lockField = (field: string, ms = 450) => {
+    lockUntil[field] = Date.now() + ms;
+  };
+  const isLocked = (field: string) => (lockUntil[field] ?? 0) > Date.now();
+
+  const sendCmd = (cmd: string) => {
     const id = subId();
     if (!id) return;
-    try {
-      await host.call("ewok.subsurface.cmd", { id, cmd });
-    } catch {}
+    void host.call("ewok.subsurface.cmd", { id, cmd }).catch(() => {});
   };
 
-  // Aspect-ratio-preserving 16:9 theater rect centered inside the live viewport
+  let lastVolSentAt = 0;
+  let pendingVolTimer: ReturnType<typeof setTimeout> | null = null;
+  const sendVolumeThrottled = (vol: number, immediate = false) => {
+    const now = Date.now();
+    if (immediate || now - lastVolSentAt >= 40) {
+      if (pendingVolTimer) {
+        clearTimeout(pendingVolTimer);
+        pendingVolTimer = null;
+      }
+      lastVolSentAt = now;
+      sendCmd(`volume ${vol}`);
+    } else if (!pendingVolTimer) {
+      pendingVolTimer = setTimeout(() => {
+        pendingVolTimer = null;
+        lastVolSentAt = Date.now();
+        sendCmd(`volume ${volume()}`);
+      }, 40);
+    }
+  };
+
   const computeVideoRect = (w: number, h: number, sidebar: boolean) => {
     const left = sidebar ? SIDEBAR_W : 0;
     const availW = Math.max(160, w - left - STAGE_PAD * 2);
     const availH = Math.max(90, h - TOP_H - BOTTOM_H - STAGE_PAD * 2);
-    const srcW = status().width ?? 640;
-    const srcH = status().height ?? 360;
+    const srcW = videoW();
+    const srcH = videoH();
     const aspect = srcW > 0 && srcH > 0 ? srcW / srcH : 16 / 9;
 
     let vw = availW;
@@ -269,7 +254,7 @@ function App() {
     const key = `${r.x},${r.y},${r.w},${r.h}`;
     if (key === lastRectKey()) return;
     lastRectKey.set(key);
-    void sendCmd(`rect ${r.x} ${r.y} ${r.w} ${r.h} 1`);
+    sendCmd(`rect ${r.x} ${r.y} ${r.w} ${r.h} 1`);
   };
 
   const loadLibrary = async () => {
@@ -312,40 +297,68 @@ function App() {
     }
   };
 
-  const selectClip = async (idx: number) => {
+  const selectClip = (idx: number) => {
     const list = clips();
     if (idx < 0 || idx >= list.length) return;
     currentIdx.set(idx);
-    await sendCmd(`load ${list[idx].path}`);
+    playing.set(true);
+    positionMs.set(0);
+    lockField("playing", 650);
+    lockField("pos", 650);
+    sendCmd(`load ${list[idx].path}`);
   };
 
-  const togglePlay = async () => {
-    await sendCmd(status().playing === false ? "play" : "pause");
+  const stepClip = (delta: number) => {
+    const list = clips();
+    if (list.length === 0) return;
+    selectClip((currentIdx() + delta + list.length) % list.length);
   };
 
-  const scrubVal = signal<number | null>(null);
-
-  const toggleMute = async () => {
-    await sendCmd(`mute ${status().muted ? 0 : 1}`);
+  const togglePlay = () => {
+    const next = !playing();
+    playing.set(next);
+    lockField("playing", 450);
+    sendCmd(next ? "play" : "pause");
   };
 
-  const seekBy = async (deltaMs: number) => {
-    const st = status();
-    const dur = st.durationMs ?? 0;
+  const toggleMute = () => {
+    const next = !muted();
+    muted.set(next);
+    lockField("muted", 450);
+    sendCmd(`mute ${next ? 1 : 0}`);
+  };
+
+  const seekBy = (deltaMs: number) => {
+    const dur = durationMs();
     if (dur <= 0) return;
-    const next = Math.max(0, Math.min(dur - 100, (st.positionMs ?? 0) + deltaMs));
-    await sendCmd(`seek ${next}`);
+    const next = Math.max(0, Math.min(dur - 100, positionMs() + deltaMs));
+    positionMs.set(next);
+    lockField("pos", 500);
+    sendCmd(`seek ${next}`);
   };
 
-  const seekRatio = async (ratio: number) => {
-    const dur = status().durationMs ?? 0;
+  const seekRatio = (ratio: number) => {
+    const dur = durationMs();
     if (dur <= 0) return;
-    await sendCmd(`seek ${Math.max(0, Math.min(dur - 50, Math.round(dur * ratio)))}`);
+    const next = Math.max(0, Math.min(dur - 50, Math.round(dur * ratio)));
+    positionMs.set(next);
+    lockField("pos", 500);
+    sendCmd(`seek ${next}`);
   };
 
-  const setVolume = async (vol: number) => {
+  const setVolume = (vol: number, immediate = false) => {
     const next = Math.max(0, Math.min(100, Math.round(vol)));
-    await sendCmd(`vol ${next}`);
+    volume.set(next);
+    if (next > 0) {
+      savedVol.set(next);
+      if (muted()) {
+        muted.set(false);
+        lockField("muted", 450);
+        sendCmd("mute 0");
+      }
+    }
+    lockField("vol", 500);
+    sendVolumeThrottled(next, immediate);
   };
 
   const toggleSidebar = () => {
@@ -353,32 +366,28 @@ function App() {
     syncSubsurfaceRect();
   };
 
-  const loadTheme = async () => {
-    try {
-      const [th, sh] = await Promise.all([
-        host.call("ewok.fs.read", { path: "/etc/desk/theme.json" }).catch(() => null),
-        host.call("ewok.fs.read", { path: "/etc/desk/shell.json" }).catch(() => null),
-      ]);
-      const thJson = (th as any)?.text ? JSON.parse((th as any).text) : null;
-      const shJson = (sh as any)?.text ? JSON.parse((sh as any).text) : null;
-      if (thJson?.theme || shJson?.accent) {
-        ui.set(buildVideoUi(thJson?.theme ?? "macos-dark", shJson?.accent));
-      }
-    } catch {}
+  const sliderProgress = () => {
+    const live = scrubVal();
+    if (live !== null) return live;
+    const dur = durationMs();
+    return dur > 0 ? Math.min(1000, Math.round((positionMs() * 1000) / dur)) : 0;
   };
 
+  const shownPosMs = () => {
+    const live = scrubVal();
+    const dur = durationMs();
+    return live !== null && dur > 0 ? Math.round((dur * live) / 1000) : positionMs();
+  };
+
+  const effectiveVol = () => (muted() ? 0 : volume());
+
+  createThemeStore({
+    syncBackdrop: true,
+    onChange: (tok) => ui.set(videoUiFromTokens(tok)),
+  });
+
   setTimeout(() => {
-    let curTheme = "macos-dark";
-    let curAccent: string | undefined;
-    host.on("ewok.settings.changed", (ev: any) => {
-      if (ev && typeof ev === "object") {
-        if (typeof ev.theme === "string") curTheme = ev.theme;
-        if (typeof ev.accent === "string") curAccent = ev.accent;
-        ui.set(buildVideoUi(curTheme, curAccent));
-      }
-    });
     void (async () => {
-      await loadTheme();
       const firstPath = await loadLibrary();
       await attachSubsurface(firstPath);
       syncSubsurfaceRect();
@@ -389,10 +398,47 @@ function App() {
       void (async () => {
         try {
           const st = (await host.call("ewok.subsurface.status", { id })) as VideoStatus;
-          if (st?.ok) status.set(st);
+          if (!st?.ok) return;
+          if (!isLocked("playing") && typeof st.playing === "boolean" && st.playing !== playing()) {
+            playing.set(st.playing);
+          }
+          if (!isLocked("muted") && typeof st.muted === "boolean" && st.muted !== muted()) {
+            muted.set(st.muted);
+          }
+          if (!isLocked("vol") && typeof st.volume === "number" && st.volume !== volume()) {
+            volume.set(st.volume);
+          }
+          if (
+            !isLocked("pos") &&
+            scrubVal() === null &&
+            typeof st.positionMs === "number" &&
+            st.positionMs !== positionMs()
+          ) {
+            positionMs.set(st.positionMs);
+          }
+          if (typeof st.durationMs === "number" && st.durationMs !== durationMs()) {
+            durationMs.set(st.durationMs);
+          }
+          if (typeof st.fps === "number" && st.fps !== fps()) {
+            fps.set(st.fps);
+          }
+          if (typeof st.sourceFps === "number" && st.sourceFps > 0 && st.sourceFps !== sourceFps()) {
+            sourceFps.set(st.sourceFps);
+          }
+          if (
+            typeof st.width === "number" &&
+            typeof st.height === "number" &&
+            st.width > 0 &&
+            st.height > 0 &&
+            (st.width !== videoW() || st.height !== videoH())
+          ) {
+            videoW.set(st.width);
+            videoH.set(st.height);
+            syncSubsurfaceRect();
+          }
         } catch {}
       })();
-    }, 200);
+    }, 220);
   }, 0);
 
   return (
@@ -416,7 +462,7 @@ function App() {
         flexDirection: "row",
       }}
     >
-      {/* Collapsible Playlist Sidebar */}
+      {/* Collapsible macOS Playlist Sidebar */}
       {() =>
         showSidebar() ? (
           <View
@@ -428,67 +474,129 @@ function App() {
               borderColor: ui().hairline,
               flexDirection: "column",
               paddingTop: 14,
-              paddingBottom: 14,
+              paddingBottom: 12,
               paddingHorizontal: 10,
             }}
           >
-            <Text
+            <View
               style={{
-                fontSize: 11,
-                fontWeight: "600",
-                color: ui().muted,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
                 paddingHorizontal: 10,
                 marginBottom: 8,
               }}
             >
-              VIDEOS
-            </Text>
+              <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted }}>
+                VIDEOS
+              </Text>
+              <Text style={{ fontSize: 13, color: ui().muted }}>
+                {() => `${clips().length} Clips`}
+              </Text>
+            </View>
 
-            <Scroll style={{ flex: 1 }}>
-              <View style={{ flexDirection: "column", gap: 2 }}>
+            <Scroll scrollbar={false} style={{ flex: 1 }}>
+              <View style={{ flexDirection: "column", gap: 3 }}>
                 {() =>
-                  clips().map((clip, idx) => {
-                    const active = idx === currentIdx();
-                    return (
-                      <Button
-                        key={clip.path}
-                        onPress={() => void selectClip(idx)}
-                        hoverStyle={{ backgroundColor: active ? "#0a84ff33" : "#ffffff0d" }}
+                  clips().map((clip, idx) => (
+                    <Button
+                      key={clip.path}
+                      onPress={() => selectClip(idx)}
+                      hoverStyle={{
+                        backgroundColor: idx === currentIdx() ? ui().accent : ui().hoverSubtle,
+                      }}
+                      activeStyle={{
+                        backgroundColor: idx === currentIdx() ? ui().accent : ui().activeSubtle,
+                        opacity: 0.86,
+                      }}
+                      style={{
+                        paddingVertical: 8,
+                        paddingHorizontal: 9,
+                        borderRadius: 9,
+                        backgroundColor: idx === currentIdx() ? ui().accent : "transparent",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                      }}
+                    >
+                      {/* Mini 16:9 Cinema Frame Badge */}
+                      <View
                         style={{
-                          paddingVertical: 8,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: active ? "#0a84ff26" : "transparent",
-                          alignItems: "flex-start",
+                          width: 34,
+                          height: 22,
+                          borderRadius: 5,
+                          backgroundColor: idx === currentIdx() ? "#ffffff26" : ui().badgeBg,
+                          borderWidth: 1,
+                          borderColor: idx === currentIdx() ? "#ffffff38" : ui().hairline,
+                          alignItems: "center",
+                          justifyContent: "center",
                         }}
                       >
-                        <View style={{ flexDirection: "column", gap: 1 }}>
-                          <Text
-                            style={{
-                              fontSize: 13,
-                              fontWeight: active ? "600" : "500",
-                              color: active ? "#5eb0ff" : ui().text,
-                            }}
-                          >
-                            {clip.title}
-                          </Text>
-                          <Text style={{ fontSize: 11, color: ui().muted }}>
-                            {clip.sizeMb}
-                          </Text>
-                        </View>
-                      </Button>
-                    );
-                  })
+                        <Image
+                          src={ICONS.filmPlay}
+                          style={{
+                            width: 11,
+                            height: 11,
+                            tintColor: idx === currentIdx() ? "#ffffff" : ui().secondary,
+                          }}
+                        />
+                      </View>
+                      <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
+                        <Text
+                          style={{
+                            fontSize: 15,
+                            fontWeight: idx === currentIdx() ? "600" : "500",
+                            color: idx === currentIdx() ? "#ffffff" : ui().text,
+                          }}
+                        >
+                          {clip.title}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: idx === currentIdx() ? "#ffffffcc" : ui().secondary,
+                          }}
+                        >
+                          {clip.sizeMb}
+                        </Text>
+                      </View>
+                    </Button>
+                  ))
                 }
               </View>
             </Scroll>
+
+            <View
+              style={{
+                marginTop: 8,
+                paddingTop: 10,
+                paddingHorizontal: 10,
+                borderTopWidth: 1,
+                borderColor: ui().hairline,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <Text style={{ fontSize: 13, color: ui().muted }}>Format</Text>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: ui().secondary }}>
+                {() => `${videoW()}×${videoH()} · ${sourceFps()} fps`}
+              </Text>
+            </View>
           </View>
         ) : null
       }
 
       {/* Right Full-Bleed Theater Stage */}
-      <View style={{ flex: 1, height: "100%", flexDirection: "column", backgroundColor: ui().theater }}>
-        {/* Minimal Top Bar (44px) */}
+      <View
+        style={{
+          flex: 1,
+          height: "100%",
+          flexDirection: "column",
+          backgroundColor: ui().theater,
+        }}
+      >
+        {/* Clean macOS Cinema Toolbar (48px) — permanently mounted */}
         <View
           style={{
             height: TOP_H,
@@ -502,47 +610,52 @@ function App() {
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            {() => (
-              <Button
-                onPress={toggleSidebar}
-                hoverStyle={{ backgroundColor: ui().controlHover }}
-                style={{
-                  width: 30,
-                  height: 28,
-                  borderRadius: 7,
-                  backgroundColor: showSidebar() ? ui().control : "transparent",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Image src={ICONS.sidebar} style={{ width: 16, height: 16, tintColor: ui().icon }} />
-              </Button>
-            )}
-            <Text style={{ fontSize: 14, fontWeight: "600", color: ui().text }}>
+            <Button
+              onPress={toggleSidebar}
+              hoverStyle={{ backgroundColor: ui().controlHover }}
+              activeStyle={{ backgroundColor: ui().controlActive }}
+              style={{
+                width: 36,
+                height: 32,
+                borderRadius: 7,
+                backgroundColor: showSidebar() ? ui().control : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Image src={ICONS.sidebar} style={{ width: 16, height: 16, tintColor: ui().icon }} />
+            </Button>
+            <Text style={{ fontSize: 16, fontWeight: "600", color: ui().text }}>
               {() => clips()[currentIdx()]?.title ?? "Video"}
             </Text>
           </View>
 
-          {() => {
-            const st = status();
-            return (
-              <Text style={{ fontSize: 11, color: ui().secondary }}>
-                {`${st.width ?? 640}×${st.height ?? 360} · ${st.fps ?? 0}/${st.sourceFps ?? 60} fps`}
-              </Text>
-            );
-          }}
+          <View
+            style={{
+              height: 30,
+              paddingHorizontal: 14,
+              borderRadius: 15,
+              backgroundColor: ui().badgeBg,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "500", color: ui().secondary }}>
+              {() => `${videoW()}×${videoH()} · ${fps() > 0 ? fps() : sourceFps()} fps`}
+            </Text>
+          </View>
         </View>
 
-        {/* Responsive Pure Black Cinema Viewport */}
+        {/* Pure Cinema Viewport */}
         <View style={{ flex: 1, backgroundColor: ui().theater }} />
 
-        {/* Sleek QuickTime-style Bottom Bar (82px) */}
+        {/* QuickTime / Apple TV Control Deck (96px) — ZERO remounting on status ticks */}
         <View
           style={{
             height: BOTTOM_H,
-            paddingHorizontal: 18,
-            paddingTop: 4,
-            paddingBottom: 12,
+            paddingHorizontal: 20,
+            paddingTop: 6,
+            paddingBottom: 14,
             backgroundColor: ui().bar,
             borderTopWidth: 1,
             borderColor: ui().hairline,
@@ -550,175 +663,208 @@ function App() {
             justifyContent: "space-between",
           }}
         >
-          {/* Native Drag/Click Scrubber (vertically centered) */}
-          {() => {
-            const st = status();
-            const dur = st.durationMs ?? 0;
-            const live = scrubVal();
-            const val =
-              live !== null
-                ? live
-                : dur > 0
-                  ? Math.min(1000, Math.round(((st.positionMs ?? 0) * 1000) / dur))
-                  : 0;
-            const shownPos = live !== null && dur > 0 ? Math.round((dur * live) / 1000) : (st.positionMs ?? 0);
-            return (
-              <View style={{ height: 22, flexDirection: "row", alignItems: "center", gap: 10 }}>
-                <Text style={{ width: 38, fontSize: 11, color: ui().secondary }}>
-                  {formatTime(shownPos)}
-                </Text>
-                <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
-                  <Slider
-                    value={val}
-                    min={0}
-                    max={1000}
-                    step={2}
-                    onChange={({ value }: { value: number }) => {
-                      if (typeof value === "number") scrubVal.set(value);
-                    }}
-                    onChangeEnd={({ value }: { value: number }) => {
-                      scrubVal.set(null);
-                      if (typeof value === "number") void seekRatio(value / 1000);
-                    }}
-                    trackStyle={{ height: 20, justifyContent: "center" }}
-                    indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: "#38383f" }}
-                    rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().accent }}
-                    thumbStyle={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: 6,
-                      backgroundColor: "#ffffff",
-                      borderWidth: 1,
-                      borderColor: "#00000044",
-                    }}
-                  />
-                </View>
-                <Text style={{ width: 38, fontSize: 11, color: ui().secondary, textAlign: "right" }}>
-                  {formatTime(dur)}
-                </Text>
-              </View>
-            );
-          }}
+          {/* Permanently Mounted Timeline Scrubber */}
+          <View style={{ height: 26, flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Text style={{ width: 56, fontSize: 13, color: ui().secondary }}>
+              {() => formatTime(shownPosMs())}
+            </Text>
+            <View style={{ flex: 1, height: 22, justifyContent: "center" }}>
+              <Slider
+                value={sliderProgress()}
+                min={0}
+                max={1000}
+                step={1}
+                onChange={({ value }: { value: number }) => {
+                  if (typeof value === "number") scrubVal.set(value);
+                }}
+                onChangeEnd={({ value }: { value: number }) => {
+                  scrubVal.set(null);
+                  if (typeof value === "number") seekRatio(value / 1000);
+                }}
+                trackStyle={{ height: 20, justifyContent: "center" }}
+                indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
+                rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().accent }}
+                thumbStyle={{
+                  width: 12,
+                  height: 12,
+                  borderRadius: 6,
+                  backgroundColor: "#ffffff",
+                  borderWidth: 1,
+                  borderColor: "#00000038",
+                }}
+              />
+            </View>
+            <Text style={{ width: 56, fontSize: 13, color: ui().secondary, textAlign: "right" }}>
+              {() => formatTime(durationMs())}
+            </Text>
+          </View>
 
-          {/* Clean Playback Controls */}
-          {() => {
-            const st = status();
-            const playing = st.playing !== false;
-            const muted = st.muted === true;
-            const vol = st.volume ?? 85;
-            return (
-              <View
+          {/* Balanced 3-Column Cinema Controls (permanently mounted) */}
+          <View
+            style={{
+              height: 42,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            {/* Left Clip Switcher (168pt balanced with right volume cluster) */}
+            <View style={{ width: 168, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Button
+                onPress={() => stepClip(-1)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
                 style={{
-                  height: 38,
-                  flexDirection: "row",
+                  width: 28,
+                  height: 28,
+                  borderRadius: 14,
+                  backgroundColor: "transparent",
                   alignItems: "center",
-                  justifyContent: "space-between",
+                  justifyContent: "center",
                 }}
               >
-                <Text style={{ width: 146, fontSize: 11, color: ui().muted }}>
-                  {`Frame ${st.frameIdx ?? 0} / ${st.frameCount ?? 0}`}
-                </Text>
+                <Image src={ICONS.prev} style={{ width: 14, height: 14, tintColor: ui().icon }} />
+              </Button>
+              <Button
+                onPress={() => stepClip(1)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 14,
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image src={ICONS.next} style={{ width: 14, height: 14, tintColor: ui().icon }} />
+              </Button>
+              <Text style={{ fontSize: 13, color: ui().muted, marginLeft: 4 }}>
+                {() => `${clips().length > 0 ? currentIdx() + 1 : 0} / ${clips().length}`}
+              </Text>
+            </View>
 
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                  <Button
-                    onPress={() => void seekBy(-5000)}
-                    hoverStyle={{ backgroundColor: "#ffffff14" }}
-                    style={{
-                      height: 30,
-                      paddingHorizontal: 8,
-                      borderRadius: 8,
-                      backgroundColor: "transparent",
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 4,
-                    }}
-                  >
-                    <Image src={ICONS.skipBack} style={{ width: 15, height: 15, tintColor: ui().icon }} />
-                    <Text style={{ fontSize: 11, color: ui().secondary }}>5s</Text>
-                  </Button>
+            {/* Center QuickTime Transport Cluster */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+              <Button
+                onPress={() => seekBy(-5000)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  height: 38,
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: "transparent",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                }}
+              >
+                <Image src={ICONS.skipBack} style={{ width: 16, height: 16, tintColor: ui().icon }} />
+                <Text style={{ fontSize: 13, fontWeight: "500", color: ui().secondary }}>5s</Text>
+              </Button>
 
-                  <Button
-                    onPress={() => void togglePlay()}
-                    hoverStyle={{ backgroundColor: ui().playBgHover }}
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 18,
-                      backgroundColor: ui().playBg,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image
-                      src={playing ? ICONS.pauseDark : ICONS.playDark}
-                      style={{ width: 17, height: 17, tintColor: ui().playIcon }}
-                    />
-                  </Button>
+              <Button
+                onPress={togglePlay}
+                hoverStyle={{ backgroundColor: ui().playBgHover }}
+                activeStyle={{ backgroundColor: ui().playBgActive }}
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  backgroundColor: ui().playBg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={playing() ? ICONS.pause : ICONS.play}
+                  style={{ width: 18, height: 18, tintColor: ui().playIcon }}
+                />
+              </Button>
 
-                  <Button
-                    onPress={() => void seekBy(5000)}
-                    hoverStyle={{ backgroundColor: ui().hoverSubtle }}
-                    style={{
-                      height: 30,
-                      paddingHorizontal: 8,
-                      borderRadius: 8,
-                      backgroundColor: "transparent",
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 4,
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, color: ui().secondary }}>5s</Text>
-                    <Image src={ICONS.skipFwd} style={{ width: 15, height: 15, tintColor: ui().icon }} />
-                  </Button>
-                </View>
+              <Button
+                onPress={() => seekBy(5000)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  height: 38,
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: "transparent",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: "500", color: ui().secondary }}>5s</Text>
+                <Image src={ICONS.skipFwd} style={{ width: 16, height: 16, tintColor: ui().icon }} />
+              </Button>
+            </View>
 
-                <View style={{ width: 146, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Button
-                    onPress={() => void toggleMute()}
-                    hoverStyle={{ backgroundColor: "#ffffff14" }}
-                    style={{
-                      width: 26,
-                      height: 26,
-                      borderRadius: 6,
-                      backgroundColor: muted ? "#ff453a22" : "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image
-                      src={muted || vol <= 0 ? ICONS.volMute : ICONS.volHigh}
-                      style={{ width: 16, height: 16, tintColor: muted || vol <= 0 ? undefined : ui().icon }}
-                    />
-                  </Button>
-                  <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
-                    <Slider
-                      value={muted ? 0 : vol}
-                      min={0}
-                      max={100}
-                      step={2}
-                      onChange={({ value }: { value: number }) => {
-                        if (typeof value === "number") void setVolume(value);
-                      }}
-                      trackStyle={{ height: 20, justifyContent: "center" }}
-                      indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
-                      rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderVol }}
-                      thumbStyle={{
-                        width: 12,
-                        height: 12,
-                        borderRadius: 6,
-                        backgroundColor: "#ffffff",
-                        borderWidth: 1,
-                        borderColor: "#00000044",
-                      }}
-                    />
-                  </View>
-                </View>
+            {/* Right Precision Volume Cluster (168pt) */}
+            <View style={{ width: 168, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Button
+                onPress={toggleMute}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  backgroundColor: muted() || volume() <= 0 ? "#ff453a20" : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={
+                    muted() || volume() <= 0
+                      ? ICONS.volMute
+                      : volume() < 50
+                        ? ICONS.volLow
+                        : ICONS.volHigh
+                  }
+                  style={{
+                    width: 16,
+                    height: 16,
+                    tintColor: muted() || volume() <= 0 ? undefined : ui().icon,
+                  }}
+                />
+              </Button>
+              <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
+                <Slider
+                  value={effectiveVol()}
+                  min={0}
+                  max={100}
+                  step={1}
+                  onChange={({ value }: { value: number }) => {
+                    if (typeof value === "number") setVolume(value, false);
+                  }}
+                  onChangeEnd={({ value }: { value: number }) => {
+                    if (typeof value === "number") setVolume(value, true);
+                  }}
+                  trackStyle={{ height: 20, justifyContent: "center" }}
+                  indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
+                  rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderVol }}
+                  thumbStyle={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: 6,
+                    backgroundColor: "#ffffff",
+                    borderWidth: 1,
+                    borderColor: "#00000038",
+                  }}
+                />
               </View>
-            );
-          }}
+              <Text style={{ width: 46, fontSize: 13, color: ui().muted, textAlign: "right" }}>
+                {() => `${effectiveVol()}%`}
+              </Text>
+            </View>
+          </View>
         </View>
       </View>
     </View>
@@ -726,7 +872,7 @@ function App() {
 }
 
 mount(() => (
-  <Window id="main" defaultSize={{ width: 960, height: 600 }}>
+  <Window id="main" transparent defaultSize={{ width: 840, height: 520 }}>
     {App}
   </Window>
 ));

@@ -22,10 +22,11 @@ extern "C" {
  * v1.0 is major 1, minor 0 -> 0x00010000.
  */
 #define DESK_VERSION_MAJOR      1
-#define DESK_VERSION_MINOR      1
+#define DESK_VERSION_MINOR      2
 #define DESK_VERSION            (((uint32_t)(DESK_VERSION_MAJOR) << 16) | (uint32_t)(DESK_VERSION_MINOR))
 #define DESK_VERSION_V1_0       0x00010000u
 #define DESK_VERSION_V1_1       0x00010001u
+#define DESK_VERSION_V1_2       0x00010002u
 #define DESK_VERSION_MAJOR_OF(v) (((uint32_t)(v) >> 16) & 0xFFFFu)
 #define DESK_VERSION_MINOR_OF(v) ((uint32_t)(v) & 0xFFFFu)
 
@@ -68,6 +69,26 @@ extern "C" {
 #define DESK_CAP_SWAPCHAIN          (1u << 27) /* DESK_SURFACE_FLAG_DOUBLE_BUFFER zero-copy ping-pong */
 #define DESK_CAP_G2D_ACCEL          (1u << 28) /* /dev/g2d hardware 2D/3D blit/scale/GPU query */
 
+/* v1.2 extended 64-bit capability word (server_caps_hi / client_caps_hi in HELLO).
+ * Expanding into the reserved 32-bit HELLO slot preserves exact wire struct sizes
+ * while giving 32 additional orthogonal capability bits without bumping major. */
+#define DESK_CAP2_DISPLAY_POWER     (1u << 0)  /* SET_DISPLAY_POWER + DESK_EVT_DISPLAY_POWER */
+#define DESK_CAP2_ATOMIC_CONFIGURE  (1u << 1)  /* WIN_ACK_CONFIGURE jitter-free resize sync */
+#define DESK_CAP2_SIZE_HINTS        (1u << 2)  /* WIN_SET_SIZE_HINTS min/max/step constraints */
+#define DESK_CAP2_BACKDROP_BLUR     (1u << 3)  /* WIN_SET_BACKDROP compositor frosted glass */
+#define DESK_CAP2_WIN_REGIONS       (1u << 4)  /* WIN_SET_REGIONS opaque culling & input passthrough */
+#define DESK_CAP2_INPUT_INJECT      (1u << 5)  /* INJECT_INPUT privileged virtual input */
+#define DESK_CAP2_SCREEN_CAPTURE    (1u << 6)  /* CAPTURE_FRAME display/window SHM capture */
+#define DESK_CAP2_THEME_EVENTS      (1u << 7)  /* DESK_EVT_THEME_CHANGED appearance broadcast */
+#define DESK_CAP2_WIN_TRANSFORM     (1u << 8)  /* WIN_SET_TRANSFORM visual opacity/translate/scale + easing */
+
+#define DESK_CAP2_ALL_V12 ( \
+    DESK_CAP2_DISPLAY_POWER | DESK_CAP2_ATOMIC_CONFIGURE | \
+    DESK_CAP2_SIZE_HINTS | DESK_CAP2_BACKDROP_BLUR | \
+    DESK_CAP2_WIN_REGIONS | DESK_CAP2_INPUT_INJECT | \
+    DESK_CAP2_SCREEN_CAPTURE | DESK_CAP2_THEME_EVENTS | \
+    DESK_CAP2_WIN_TRANSFORM)
+
 #define DESK_CAP_ALL_V01 ( \
     DESK_CAP_DISPLAY_SHAPE | DESK_CAP_ROUND_DISPLAY | DESK_CAP_ROUNDED_RECT | \
     DESK_CAP_FRAME_DONE | DESK_CAP_POINTER_LOCK | DESK_CAP_POINTER_GRAB | \
@@ -95,6 +116,7 @@ extern "C" {
 #define DESK_MAX_SURFACES        64     /* per connection */
 #define DESK_MAX_SUBSURFACES     64     /* per server */
 #define DESK_DAMAGE_MAX          8      /* damage rects per SURFACE_COMMIT */
+#define DESK_REGION_MAX          4      /* rects per opaque/input region (v1.2) */
 #define DESK_MAX_TITLE           128    /* bytes incl. NUL in requests, NUL-terminated UTF-8 */
 #define DESK_MAX_APP_ID          64
 #define DESK_MAX_MENU_DEPTH      4

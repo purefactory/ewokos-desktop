@@ -1,10 +1,11 @@
 // A pull-down menu: a popup window of its own under its menu bar title.
 // deskd grabs the pointer for it; a press anywhere else dismisses it.
 
-import { Image, Text, View } from "nsh";
+import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { GLYPHS } from "./icons";
-import { theme } from "./theme";
+import { GLYPHS, GLYPHS_DARK } from "./icons";
+import { prefs, setWindowBackdrop } from "./system";
+import { type MenuPalette, resolveMenuTheme, theme } from "./theme";
 
 export type MenuItem =
   | { type: "separator" }
@@ -43,7 +44,25 @@ export function MenuWindow(props: {
   at: { x: number; y: number };
   onClose: (byDismiss?: boolean) => void;
 }) {
+  const winId = `menu-${props.spec.id}`;
   const items = () => props.spec.items();
+  const mt = (): MenuPalette => resolveMenuTheme(prefs());
+
+  const syncBackdrop = () => {
+    const p = mt();
+    void setWindowBackdrop(winId, {
+      style: p.backdropStyle,
+      radius: p.backdropRadius,
+      tint: p.backdropTint,
+      cornerRadius: m.radius,
+    });
+  };
+  effect(() => {
+    syncBackdrop();
+  });
+  const initTimer = setTimeout(syncBackdrop, 20);
+  cleanup(() => clearTimeout(initTimer));
+
   const select = (item: MenuItem) => {
     if ("type" in item || item.disabled) return;
     props.onClose(false);
@@ -51,7 +70,7 @@ export function MenuWindow(props: {
   };
   return (
     <Window
-      id={`menu-${props.spec.id}`}
+      id={winId}
       kind="popup"
       onOpenChange={({ open }: { open: boolean }) => {
         if (!open) props.onClose(true);
@@ -68,18 +87,22 @@ export function MenuWindow(props: {
           padding: m.padding,
           borderRadius: m.radius,
           borderWidth: 1,
-          borderColor: m.border,
-          backgroundColor: m.background,
+          borderColor: mt().border,
+          backgroundColor: mt().bg,
         }}
       >
         <Each of={items()}>
           {(item) =>
             "type" in item() ? (
               <View style={{ height: m.separatorHeight, justifyContent: "center", paddingHorizontal: m.itemPadX }}>
-                <View style={{ height: 1, backgroundColor: m.separator }} />
+                <View style={{ height: 1, backgroundColor: mt().separator }} />
               </View>
             ) : (
-              <MenuRow item={item() as Exclude<MenuItem, { type: "separator" }>} onPress={() => select(item())} />
+              <MenuRow
+                item={item() as Exclude<MenuItem, { type: "separator" }>}
+                palette={mt}
+                onPress={() => select(item())}
+              />
             )
           }
         </Each>
@@ -88,28 +111,60 @@ export function MenuWindow(props: {
   );
 }
 
-function MenuRow(props: { item: Exclude<MenuItem, { type: "separator" }>; onPress: () => void }) {
+function MenuRow(props: {
+  item: Exclude<MenuItem, { type: "separator" }>;
+  palette: () => MenuPalette;
+  onPress: () => void;
+}) {
   const item = () => props.item;
+  const hovered = signal(false);
+  const active = () => hovered() && !item().disabled;
+  const checkGlyph = () => (props.palette().isLight && !active() ? GLYPHS_DARK.check : GLYPHS.check);
   return (
     <View
       onPress={props.onPress}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
       role="menuitem"
       accessibilityLabel={item().label}
-      class={item().disabled ? "" : "hover:bg-[#0A64D8] active:bg-[#0A5AC4]"}
       style={{
         height: m.itemHeight,
         flexDirection: "row",
         alignItems: "center",
         paddingHorizontal: m.itemPadX,
         borderRadius: m.itemRadius,
+        backgroundColor: active() ? props.palette().hoverBg : "transparent",
       }}
     >
       <View style={{ width: m.checkWidth, alignItems: "center", justifyContent: "center" }}>
-        {item().checked ? <Image src={GLYPHS.check} style={{ width: 16, height: 16 }} /> : null}
+        {item().checked ? <Image src={checkGlyph()} style={{ width: 16, height: 16 }} /> : null}
       </View>
-      <Text style={{ flex: 1, fontSize: m.fontSize, color: item().disabled ? m.disabled : m.text }}>{item().label}</Text>
+      <Text
+        style={{
+          flex: 1,
+          fontSize: m.fontSize,
+          color: item().disabled
+            ? props.palette().disabled
+            : active()
+              ? props.palette().hoverText
+              : props.palette().text,
+        }}
+      >
+        {item().label}
+      </Text>
       {item().shortcut ? (
-        <Text style={{ fontSize: m.fontSize, color: item().disabled ? m.disabled : m.shortcut }}>{item().shortcut}</Text>
+        <Text
+          style={{
+            fontSize: m.fontSize,
+            color: item().disabled
+              ? props.palette().disabled
+              : active()
+                ? props.palette().hoverShortcut
+                : props.palette().shortcut,
+          }}
+        >
+          {item().shortcut}
+        </Text>
       ) : null}
     </View>
   );

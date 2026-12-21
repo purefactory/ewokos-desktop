@@ -1,48 +1,17 @@
 //! Direct-to-shm renderer for `nsh_platform_ewokos::paint::PaintedFrame`.
 //!
-//! Renders display-list ops (`rect`, `shadow`, `clip_push`, `clip_pop`, `text`,
-//! `image`) straight into a `deskd` shared-memory surface via `libdui`, blitting
-//! rasterized image strips directly from `ImageTable` with zero JSON/base64 hop.
+//! Renders strongly-typed [`DrawCmd`] display-list ops straight into a `deskd`
+//! shared-memory surface via `libdui`, supporting optional dirty-rect partial
+//! repainting with per-op bounding-box culling and zero JSON/hex parsing.
 
-use nsh_platform_ewokos::paint::PaintedFrame;
+use nsh_platform_ewokos::paint::{DrawCmd, FontRole, PaintedFrame};
 use nsh_platform_ewokos::raster::ImageTable;
-use serde_json::Value;
 
-use crate::desk_ffi::{EwokSurfaceInfo, dui};
+use crate::desk_ffi::{EwokSurfaceInfo, blit_bg_scaled_rect, dui};
 
 const MAX_CLIP_STACK: usize = 16;
 
-/// Parses a `#RRGGBB` or `#RRGGBBAA` (CSS RGBA, matching `nsp::format_color`)
-/// hex string into EwokOS `0xAARRGGBB`.
-pub fn parse_hex_color(s: &str) -> Option<u32> {
-    let hex = s.strip_prefix('#').unwrap_or(s);
-    match hex.len() {
-        8 => u32::from_str_radix(hex, 16).ok().map(|rgba| {
-            let r = (rgba >> 24) & 0xff;
-            let g = (rgba >> 16) & 0xff;
-            let b = (rgba >> 8) & 0xff;
-            let a = rgba & 0xff;
-            (a << 24) | (r << 16) | (g << 8) | b
-        }),
-        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
-        _ => None,
-    }
-}
-
-fn json_i32(v: &Value, key: &str) -> i32 {
-    v.get(key)
-        .and_then(Value::as_f64)
-        .map_or(0, |f| f.round() as i32)
-}
-
-fn json_opt_i32(v: &Value, key: &str) -> Option<i32> {
-    v.get(key).and_then(Value::as_f64).map(|f| f.round() as i32)
-}
-
-fn json_color(v: &Value, key: &str) -> Option<u32> {
-    v.get(key).and_then(Value::as_str).and_then(parse_hex_color)
-}
-
+#[inline]
 fn intersect_clip(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
@@ -51,59 +20,83 @@ fn intersect_clip(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     [x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)]
 }
 
-/// Renders a `PaintedFrame` (and optional pre-scaled wallpaper buffer) directly
+#[inline]
+fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[2] > 0
+        && a[3] > 0
+        && b[2] > 0
+        && b[3] > 0
+        && a[0] < b[0] + b[2]
+        && a[0] + a[2] > b[0]
+        && a[1] < b[1] + b[3]
+        && a[1] + a[3] > b[1]
+}
+
+/// Renders a `PaintedFrame` (and optional wallpaper spec `(path, fit)`) directly
 /// into `surf`'s mapped ARGB8888 pixels.
+///
+/// When `dirty_clip` is `Some([x, y, w, h])`, only pixels inside that rectangle
+/// are cleared and repainted, and drawing ops whose bounding boxes do not
+/// intersect the active clip are skipped before crossing the C FFI boundary.
 pub fn render_frame(
     surf: &EwokSurfaceInfo,
     frame: &PaintedFrame,
     images: &ImageTable,
-    bg_pixels: Option<&[u32]>,
+    bg_spec: Option<(&str, &str)>,
+    dirty_clip: Option<[i32; 4]>,
 ) {
     if surf.pixels.is_null() || surf.width == 0 || surf.height == 0 {
         return;
     }
 
+    let sw = surf.width as i32;
+    let sh = surf.height as i32;
+    let full = [0, 0, sw, sh];
+    let base_clip = match dirty_clip {
+        Some(r) => {
+            let clamped = intersect_clip(r, full);
+            if clamped[2] <= 0 || clamped[3] <= 0 {
+                return;
+            }
+            if clamped == full { None } else { Some(clamped) }
+        }
+        None => None,
+    };
+
     dui::clear_clip();
 
-    if let Some(bg) = bg_pixels
-        && bg.len() == (surf.width as usize) * (surf.height as usize)
-    {
-        let stride_px = (surf.stride / 4) as usize;
-        let w = surf.width as usize;
-        let h = surf.height as usize;
-        unsafe {
-            if stride_px == w {
-                std::ptr::copy_nonoverlapping(bg.as_ptr(), surf.pixels, w * h);
-            } else {
-                for y in 0..h {
-                    std::ptr::copy_nonoverlapping(
-                        bg.as_ptr().add(y * w),
-                        surf.pixels.add(y * stride_px),
-                        w,
-                    );
-                }
-            }
-        }
+    // Clear or stream-blit wallpaper strictly within the dirty region.
+    let clear_r = base_clip.unwrap_or(full);
+    let bg_drawn = if let Some((path, fit)) = bg_spec {
+        let fit_mode = match fit {
+            "contain" => 1,
+            "fill" => 2,
+            _ => 0,
+        };
+        blit_bg_scaled_rect(surf, path, fit_mode, clear_r)
     } else {
-        let clear_argb = parse_hex_color(&frame.clear).unwrap_or(0x0000_0000);
-        dui::clear(surf, clear_argb);
+        false
+    };
+    if !bg_drawn {
+        if let Some([cx, cy, cw, ch]) = base_clip {
+            dui::clear_rect(surf, cx, cy, cw, ch, frame.clear);
+        } else {
+            dui::clear(surf, frame.clear);
+        }
+    }
+
+    if let Some([cx, cy, cw, ch]) = base_clip {
+        dui::set_clip(cx, cy, cw, ch);
     }
 
     let mut clip_stack: Vec<[i32; 4]> = Vec::with_capacity(MAX_CLIP_STACK);
 
     for op in &frame.ops {
-        let Some(kind) = op.get("op").and_then(Value::as_str) else {
-            continue;
-        };
-        match kind {
-            "clip_push" => {
-                let rect = [
-                    json_i32(op, "x"),
-                    json_i32(op, "y"),
-                    json_i32(op, "w"),
-                    json_i32(op, "h"),
-                ];
-                let eff = match clip_stack.last().copied() {
+        let active_clip = clip_stack.last().copied().or(base_clip);
+        match op {
+            DrawCmd::ClipPush { x, y, w, h } => {
+                let rect = [*x, *y, *w, *h];
+                let eff = match active_clip {
                     Some(prev) => intersect_clip(prev, rect),
                     None => rect,
                 };
@@ -112,107 +105,135 @@ pub fn render_frame(
                 }
                 dui::set_clip(eff[0], eff[1], eff[2], eff[3]);
             }
-            "clip_pop" => {
+            DrawCmd::ClipPop => {
                 clip_stack.pop();
-                if let Some(prev) = clip_stack.last().copied() {
+                if let Some(prev) = clip_stack.last().copied().or(base_clip) {
                     dui::set_clip(prev[0], prev[1], prev[2], prev[3]);
                 } else {
                     dui::clear_clip();
                 }
             }
-            "shadow" => {
-                let Some(color) = json_color(op, "color") else {
+            DrawCmd::Shadow {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                blur,
+                dx,
+                dy,
+                color,
+            } => {
+                if let Some(c) = active_clip
+                    && let Some(b) = op.bounds()
+                    && !rects_intersect(b, c)
+                {
                     continue;
-                };
-                dui::shadow(
-                    surf,
-                    json_i32(op, "x"),
-                    json_i32(op, "y"),
-                    json_i32(op, "w"),
-                    json_i32(op, "h"),
-                    json_i32(op, "radius"),
-                    json_i32(op, "blur"),
-                    json_i32(op, "dx"),
-                    json_i32(op, "dy"),
-                    color,
-                );
-            }
-            "rect" => {
-                let x = json_i32(op, "x");
-                let y = json_i32(op, "y");
-                let w = json_i32(op, "w");
-                let h = json_i32(op, "h");
-                let r = json_i32(op, "radius");
-
-                if let (Some(c0), Some(c1)) = (json_color(op, "fill"), json_color(op, "fill_to")) {
-                    let horiz = op
-                        .get("grad_dir")
-                        .and_then(Value::as_str)
-                        .is_some_and(|d| d == "h");
-                    dui::gradient(surf, x, y, w, h, r, c0, c1, horiz);
-                } else if let Some(fill) = json_color(op, "fill") {
-                    dui::fill_rrect(surf, x, y, w, h, r, fill);
                 }
-
-                if let Some(stroke) = json_color(op, "stroke") {
-                    let sw = json_opt_i32(op, "stroke_w").unwrap_or(1).max(1);
-                    dui::stroke_rrect(surf, x, y, w, h, r, sw, stroke);
-                }
+                dui::shadow(surf, *x, *y, *w, *h, *radius, *blur, *dx, *dy, *color);
             }
-            "text" => {
-                let Some(text) = op.get("text").and_then(Value::as_str) else {
+            DrawCmd::Rect {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                fill,
+            } => {
+                if let Some(c) = active_clip
+                    && !rects_intersect([*x, *y, *w, *h], c)
+                {
                     continue;
-                };
+                }
+                dui::fill_rrect(surf, *x, *y, *w, *h, *radius, *fill);
+            }
+            DrawCmd::Gradient {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                c0,
+                c1,
+                horizontal,
+            } => {
+                if let Some(c) = active_clip
+                    && !rects_intersect([*x, *y, *w, *h], c)
+                {
+                    continue;
+                }
+                dui::gradient(surf, *x, *y, *w, *h, *radius, *c0, *c1, *horizontal);
+            }
+            DrawCmd::Border {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                stroke_w,
+                stroke,
+            } => {
+                if let Some(c) = active_clip
+                    && !rects_intersect([*x, *y, *w, *h], c)
+                {
+                    continue;
+                }
+                dui::stroke_rrect(surf, *x, *y, *w, *h, *radius, (*stroke_w).max(1), *stroke);
+            }
+            DrawCmd::Text {
+                x,
+                y,
+                text,
+                color,
+                size,
+                bold,
+                role,
+                ..
+            } => {
                 if text.is_empty() {
                     continue;
                 }
-                let color = json_color(op, "color").unwrap_or(0xFF00_0000);
-                let size = json_opt_i32(op, "size").unwrap_or(14);
-                let bold = op.get("bold").and_then(Value::as_bool).unwrap_or(false);
-                let align = match op.get("align").and_then(Value::as_str) {
-                    Some("center") => 1,
-                    Some("right") => 2,
-                    _ => 0,
-                };
-                let vcenter = op.get("vcenter").and_then(Value::as_bool).unwrap_or(false);
-                let role = match op.get("font").and_then(Value::as_str) {
-                    Some("mono") => 1,
-                    Some("title") => 2,
-                    _ => 0,
+                if let Some(c) = active_clip {
+                    if c[2] <= 0 || c[3] <= 0 {
+                        continue;
+                    }
+                    if let Some(b) = op.bounds()
+                        && !rects_intersect(b, c)
+                    {
+                        continue;
+                    }
+                }
+                let role_id = match role {
+                    FontRole::Mono => 1,
+                    FontRole::Title => 2,
+                    FontRole::Ui => 0,
                 };
                 dui::draw_text(
                     surf,
-                    json_i32(op, "x"),
-                    json_i32(op, "y"),
-                    json_opt_i32(op, "w"),
-                    json_opt_i32(op, "h"),
-                    color,
-                    size,
-                    bold,
-                    align,
-                    vcenter,
-                    role,
-                    clip_stack.last().copied(),
+                    *x,
+                    *y,
+                    None,
+                    None,
+                    *color,
+                    *size as i32,
+                    *bold,
+                    0,
+                    false,
+                    role_id,
+                    active_clip,
                     text,
                 );
             }
-            "image" => {
-                let Some(id) = op.get("id").and_then(Value::as_u64).map(|v| v as u32) else {
+            DrawCmd::Image { id, x, y, w, h } => {
+                if let Some(c) = active_clip
+                    && !rects_intersect([*x, *y, *w as i32, *h as i32], c)
+                {
                     continue;
-                };
-                if let Some((sw, sh, data)) = images.get_strip(id) {
-                    dui::blit_argb(
-                        surf,
-                        data,
-                        sw,
-                        sh,
-                        json_i32(op, "x"),
-                        json_i32(op, "y"),
-                        clip_stack.last().copied(),
-                    );
+                }
+                if let Some((sw, sh, data)) = images.get_strip(*id) {
+                    dui::blit_argb(surf, data, sw, sh, *x, *y, active_clip);
                 }
             }
-            _ => {}
         }
     }
 

@@ -4,6 +4,7 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 interface HigPalette {
   windowBg: string;
@@ -29,128 +30,40 @@ interface HigPalette {
   orange: string;
 }
 
-function buildHig(theme: string, accent?: string): HigPalette {
-  const acc = accent && /^#[0-9a-fA-F]{6}$/.test(accent)
-    ? accent
-    : theme === "apple-light"
-      ? "#007aff"
-      : theme === "midnight-ocean"
-        ? "#38bdf8"
-        : theme === "emerald-noir"
-          ? "#34d399"
-          : "#0a84ff";
-  if (theme === "apple-light") {
-    return {
-      windowBg: "#f5f6f9",
-      sidebarBg: "#eceef2",
-      groupBg: "#ffffff",
-      fieldBg: "#ffffff",
-      controlBg: "#ffffff",
-      controlHover: "#e9ecf2",
-      controlActive: "#dfe3ec",
-      rowHover: "#e8ecf4",
-      separator: "#d8dce3",
-      hairline: "#e6e8ee",
-      controlBorder: "#cfd4de",
-      fieldBorder: "#cfd4de",
-      label: "#1d1d1f",
-      secondaryLabel: "#515154",
-      tertiaryLabel: "#7c7c82",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      green: "#248a3d",
-      greenFill: "#e3f6e8",
-      orange: "#c96a00",
-    };
-  }
-  if (theme === "midnight-ocean") {
-    return {
-      windowBg: "#0f172a",
-      sidebarBg: "#121c30",
-      groupBg: "#17233b",
-      fieldBg: "#0c1322",
-      controlBg: "#21314f",
-      controlHover: "#2c4066",
-      controlActive: "#1a2842",
-      rowHover: "#1b2944",
-      separator: "#273a5c",
-      hairline: "#1e2e4a",
-      controlBorder: "#324970",
-      fieldBorder: "#2a3e61",
-      label: "#f0f7ff",
-      secondaryLabel: "#9bb3d4",
-      tertiaryLabel: "#6c84a6",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      green: "#34d399",
-      greenFill: "#123428",
-      orange: "#fbbf24",
-    };
-  }
-  if (theme === "emerald-noir") {
-    return {
-      windowBg: "#0d1715",
-      sidebarBg: "#101d1a",
-      groupBg: "#142421",
-      fieldBg: "#091210",
-      controlBg: "#1d332e",
-      controlHover: "#27443d",
-      controlActive: "#172925",
-      rowHover: "#182b27",
-      separator: "#243d37",
-      hairline: "#1c302b",
-      controlBorder: "#2e4d46",
-      fieldBorder: "#26403a",
-      label: "#ecfdf5",
-      secondaryLabel: "#9abfb3",
-      tertiaryLabel: "#6b8f84",
-      blue: acc,
-      blueHover: acc,
-      blueActive: acc,
-      green: "#34d399",
-      greenFill: "#14382a",
-      orange: "#fbbf24",
-    };
-  }
+function higFromTokens(t: ThemeTokens): HigPalette {
+  const light = t["--is-light"];
+  const glass = t["--is-glass"];
+  const acc = t["--color-accent"];
   return {
-    windowBg: "#1c1c1e",
-    sidebarBg: "#232326",
-    groupBg: "#262629",
-    fieldBg: "#19191b",
-    controlBg: "#36363a",
-    controlHover: "#434348",
-    controlActive: "#2d2d31",
-    rowHover: "#2f2f33",
-    separator: "#38383a",
-    hairline: "#313134",
-    controlBorder: "#48484d",
-    fieldBorder: "#3e3e42",
-    label: "#f5f5f7",
-    secondaryLabel: "#aeaeb2",
-    tertiaryLabel: "#8e8e93",
+    windowBg: t["--bg-window"],
+    sidebarBg: t["--bg-sidebar"],
+    groupBg: t["--bg-card"],
+    fieldBg: t["--bg-field"],
+    controlBg: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    controlActive: t["--bg-control-active"],
+    rowHover: t["--bg-hover"],
+    separator: t["--border-outer"],
+    hairline: t["--border-hairline"],
+    controlBorder: t["--border-control"],
+    fieldBorder: t["--border-hairline"],
+    label: t["--text-primary"],
+    secondaryLabel: t["--text-secondary"],
+    tertiaryLabel: t["--text-muted"],
     blue: acc,
-    blueHover: "#2b95ff",
-    blueActive: "#0071e3",
-    green: "#30d158",
-    greenFill: "#1a3322",
-    orange: "#ff9f0a",
+    blueHover: acc,
+    blueActive: acc,
+    green: t["--color-success"],
+    greenFill: light ? "#e3f6e8" : glass ? "#34d39926" : "#1a3322",
+    orange: t["--color-warning"],
   };
 }
 
 const themeRev = signal(0);
-let activeThemeId = "macos-dark";
-let activeAccent = "#0a84ff";
-let hig: HigPalette = buildHig(activeThemeId, activeAccent);
+let hig: HigPalette = higFromTokens(resolveTokens({}));
 
-function applySystemTheme(theme?: string, accent?: string) {
-  const nextTheme = theme || activeThemeId;
-  const nextAccent = accent !== undefined ? accent : activeAccent;
-  if (nextTheme === activeThemeId && nextAccent === activeAccent) return;
-  activeThemeId = nextTheme;
-  activeAccent = nextAccent;
-  hig = buildHig(activeThemeId, activeAccent);
+function applyTokens(tok: ThemeTokens) {
+  hig = higFromTokens(tok);
   themeRev.set(themeRev() + 1);
 }
 
@@ -208,15 +121,15 @@ function SidebarItem(props: {
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
-        height: 40,
-        paddingHorizontal: 14,
-        borderRadius: 9,
+        height: 32,
+        paddingHorizontal: 10,
+        borderRadius: 7,
         backgroundColor: props.active ? hig.blue : "transparent",
       }}
     >
       <Text
         style={{
-          fontSize: 17,
+          fontSize: 13,
           fontWeight: props.active ? "600" : "400",
           color: props.active ? "#ffffff" : hig.label,
         }}
@@ -228,15 +141,15 @@ function SidebarItem(props: {
           style={{
             backgroundColor: props.active ? "#0066cc" : hig.controlBg,
             borderRadius: 999,
-            paddingHorizontal: 9,
-            paddingVertical: 2,
+            paddingHorizontal: 7,
+            paddingVertical: 1,
             alignItems: "center",
             justifyContent: "center",
           }}
         >
           <Text
             style={{
-              fontSize: 14,
+              fontSize: 11,
               fontWeight: "600",
               color: props.active ? "#ffffff" : hig.secondaryLabel,
             }}
@@ -257,14 +170,14 @@ function AccentButton(props: { onPress: () => void; children: any }) {
       activeStyle={{ backgroundColor: hig.blueActive }}
       style={{
         backgroundColor: hig.blue,
-        borderRadius: 8,
-        paddingHorizontal: 18,
-        height: 38,
+        borderRadius: 7,
+        paddingHorizontal: 13,
+        height: 30,
         alignItems: "center",
         justifyContent: "center",
       }}
     >
-      <Text style={{ fontSize: 16, fontWeight: "600", color: "#ffffff" }}>
+      <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>
         {props.children}
       </Text>
     </Button>
@@ -279,16 +192,16 @@ function PushButton(props: { onPress: () => void; children: any }) {
       activeStyle={{ backgroundColor: hig.controlActive }}
       style={{
         backgroundColor: hig.controlBg,
-        borderRadius: 8,
+        borderRadius: 7,
         borderWidth: 1,
         borderColor: hig.controlBorder,
-        paddingHorizontal: 16,
-        height: 38,
+        paddingHorizontal: 12,
+        height: 30,
         alignItems: "center",
         justifyContent: "center",
       }}
     >
-      <Text style={{ fontSize: 16, fontWeight: "500", color: hig.label }}>
+      <Text style={{ fontSize: 13, fontWeight: "500", color: hig.label }}>
         {props.children}
       </Text>
     </Button>
@@ -306,26 +219,26 @@ function MetricColumn(props: {
     <View
       style={{
         flex: 1,
-        paddingHorizontal: 22,
-        paddingVertical: 18,
-        gap: 6,
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        gap: 4,
         borderRightWidth: props.last ? 0 : 1,
         borderRightColor: hig.hairline,
       }}
     >
-      <Text style={{ fontSize: 15, color: hig.secondaryLabel }}>
+      <Text style={{ fontSize: 12, color: hig.secondaryLabel }}>
         {props.label}
       </Text>
       <Text
         style={{
-          fontSize: 30,
+          fontSize: 22,
           fontWeight: "600",
           color: props.valueColor ?? hig.label,
         }}
       >
         {props.value}
       </Text>
-      <Text style={{ fontSize: 14, color: hig.tertiaryLabel }}>
+      <Text style={{ fontSize: 11, color: hig.tertiaryLabel }}>
         {props.detail}
       </Text>
     </View>
@@ -344,15 +257,15 @@ function SettingsRow(props: {
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
-        paddingVertical: 13,
+        paddingVertical: 8,
         borderBottomWidth: props.last ? 0 : 1,
         borderBottomColor: hig.hairline,
       }}
     >
-      <Text style={{ fontSize: 16, color: hig.label }}>{props.label}</Text>
+      <Text style={{ fontSize: 12, color: hig.label }}>{props.label}</Text>
       <Text
         style={{
-          fontSize: 16,
+          fontSize: 12,
           color: props.valueColor ?? hig.secondaryLabel,
         }}
       >
@@ -419,32 +332,10 @@ function App() {
         ? "Live Desk event stream with clipped scrolling"
         : "Native pixel GUI built with macOS Human Interface Guidelines";
 
-  const loadSystemTheme = async () => {
-    if (!host.available()) return;
-    try {
-      const [th, sh] = await Promise.all([
-        host.call("ewok.fs.read", { path: "/etc/desk/theme.json" }).catch(() => null),
-        host.call("ewok.fs.read", { path: "/etc/desk/shell.json" }).catch(() => null),
-      ]);
-      const thJson = (th as any)?.text ? JSON.parse((th as any).text) : null;
-      const shJson = (sh as any)?.text ? JSON.parse((sh as any).text) : null;
-      applySystemTheme(thJson?.theme, shJson?.accent);
-    } catch {}
-  };
-
-  if (host.available()) {
-    host.on("ewok.settings.changed", (ev: any) => {
-      if (ev && typeof ev === "object") {
-        applySystemTheme(
-          typeof ev.theme === "string" ? ev.theme : undefined,
-          typeof ev.accent === "string" ? ev.accent : undefined,
-        );
-      }
-    });
-    setTimeout(() => {
-      void loadSystemTheme();
-    }, 0);
-  }
+  createThemeStore({
+    syncBackdrop: true,
+    onChange: (tok) => applyTokens(tok),
+  });
 
   return (
     <View style={{ flex: 1, width: "100%", height: "100%" }}>
@@ -461,13 +352,13 @@ function App() {
       {/* macOS Source-List Sidebar */}
       <View
         style={{
-          width: 256,
+          width: 192,
           backgroundColor: hig.sidebarBg,
           borderRightWidth: 1,
           borderRightColor: hig.separator,
-          paddingHorizontal: 14,
-          paddingVertical: 20,
-          gap: 20,
+          paddingHorizontal: 10,
+          paddingVertical: 14,
+          gap: 14,
           flexDirection: "column",
         }}
       >
@@ -476,44 +367,44 @@ function App() {
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 12,
-            paddingHorizontal: 6,
+            gap: 10,
+            paddingHorizontal: 4,
           }}
         >
           <View
             style={{
-              width: 42,
-              height: 42,
-              borderRadius: 10,
+              width: 32,
+              height: 32,
+              borderRadius: 8,
               backgroundImage: "linear-gradient(180deg, #2997ff, #0071e3)",
               alignItems: "center",
               justifyContent: "center",
-              boxShadow: "0 4 12 rgba(0, 0, 0, 0.28)",
+              boxShadow: "0 3 10 rgba(0, 0, 0, 0.28)",
             }}
           >
-            <Text style={{ fontSize: 20, fontWeight: "700", color: "#ffffff" }}>
+            <Text style={{ fontSize: 16, fontWeight: "700", color: "#ffffff" }}>
               E
             </Text>
           </View>
-          <View style={{ flexDirection: "column", gap: 2 }}>
-            <Text style={{ fontSize: 18, fontWeight: "600", color: hig.label }}>
+          <View style={{ flexDirection: "column", gap: 1 }}>
+            <Text style={{ fontSize: 14, fontWeight: "600", color: hig.label }}>
               EwokOS
             </Text>
-            <Text style={{ fontSize: 14, color: hig.tertiaryLabel }}>
+            <Text style={{ fontSize: 11, color: hig.tertiaryLabel }}>
               Desktop 0.2
             </Text>
           </View>
         </View>
 
         {/* Source List Group */}
-        <View style={{ flexDirection: "column", gap: 4 }}>
+        <View style={{ flexDirection: "column", gap: 3 }}>
           <Text
             style={{
-              fontSize: 14,
+              fontSize: 11,
               fontWeight: "600",
               color: hig.tertiaryLabel,
-              paddingHorizontal: 12,
-              marginBottom: 4,
+              paddingHorizontal: 10,
+              marginBottom: 2,
             }}
           >
             Workspace
@@ -559,9 +450,9 @@ function App() {
               backgroundColor: hig.green,
             }}
           />
-          <View style={{ flexDirection: "column", gap: 2 }}>
-            <Text style={{ fontSize: 15, color: hig.label }}>Native /bin/nsh</Text>
-            <Text style={{ fontSize: 14, color: hig.tertiaryLabel }}>
+          <View style={{ flexDirection: "column", gap: 1 }}>
+            <Text style={{ fontSize: 12, color: hig.label }}>Native /bin/nsh</Text>
+            <Text style={{ fontSize: 11, color: hig.tertiaryLabel }}>
               Direct /dev/desk
             </Text>
           </View>
@@ -573,9 +464,9 @@ function App() {
         style={{
           flex: 1,
           minWidth: 0,
-          paddingHorizontal: 30,
-          paddingVertical: 26,
-          gap: 22,
+          paddingHorizontal: 20,
+          paddingVertical: 16,
+          gap: 14,
           flexDirection: "column",
         }}
       >
@@ -587,11 +478,11 @@ function App() {
             justifyContent: "space-between",
           }}
         >
-          <View style={{ flexDirection: "column", gap: 4 }}>
-            <Text style={{ fontSize: 28, fontWeight: "700", color: hig.label }}>
+          <View style={{ flexDirection: "column", gap: 2 }}>
+            <Text style={{ fontSize: 21, fontWeight: "700", color: hig.label }}>
               {pageTitle()}
             </Text>
-            <Text style={{ fontSize: 16, color: hig.secondaryLabel }}>
+            <Text style={{ fontSize: 13, color: hig.secondaryLabel }}>
               {pageSubtitle()}
             </Text>
           </View>
@@ -600,24 +491,24 @@ function App() {
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 8,
+              gap: 6,
               backgroundColor: hig.greenFill,
               borderRadius: 999,
               borderWidth: 1,
               borderColor: "#254d33",
-              paddingHorizontal: 14,
-              paddingVertical: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
             }}
           >
             <View
               style={{
-                width: 8,
-                height: 8,
+                width: 7,
+                height: 7,
                 borderRadius: 999,
                 backgroundColor: hig.green,
               }}
             />
-            <Text style={{ fontSize: 15, fontWeight: "600", color: hig.green }}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: hig.green }}>
               Connected
             </Text>
           </View>
@@ -646,16 +537,16 @@ function App() {
         </GroupedBox>
 
         {/* Main Workspace Split */}
-        <View style={{ flex: 1, flexDirection: "row", gap: 22 }}>
+        <View style={{ flex: 1, flexDirection: "row", gap: 14, minWidth: 0 }}>
           {/* Left: Interactive Controls + Notes + Activity List */}
-          <View style={{ flex: 1, minWidth: 0, gap: 10, flexDirection: "column" }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 8, flexDirection: "column" }}>
             <SectionHeader>
               {activeTab() === "activity" ? "Activity Feed" : "Controls & Notes"}
             </SectionHeader>
 
-            <GroupedBox style={{ flex: 1, padding: 20, gap: 18 }}>
+            <GroupedBox style={{ flex: 1, padding: 14, gap: 12 }}>
               {/* Progress Bar Row */}
-              <View style={{ flexDirection: "column", gap: 10 }}>
+              <View style={{ flexDirection: "column", gap: 7 }}>
                 <View
                   style={{
                     flexDirection: "row",
@@ -663,10 +554,10 @@ function App() {
                     justifyContent: "space-between",
                   }}
                 >
-                  <Text style={{ fontSize: 17, fontWeight: "600", color: hig.label }}>
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: hig.label }}>
                     Session Progress
                   </Text>
-                  <Text style={{ fontSize: 16, color: hig.secondaryLabel }}>
+                  <Text style={{ fontSize: 13, color: hig.secondaryLabel }}>
                     {`${progressPct()}%`}
                   </Text>
                 </View>
@@ -724,6 +615,7 @@ function App() {
 
               {/* Inset Scrollable List with 1px Hairline Dividers */}
               <Scroll
+                scrollbar={false}
                 style={{
                   flex: 1,
                   backgroundColor: hig.fieldBg,
@@ -758,15 +650,15 @@ function App() {
           </View>
 
           {/* Right: macOS System Information Grouped Table */}
-          <View style={{ width: 344, gap: 10, flexDirection: "column" }}>
+          <View style={{ width: 248, gap: 8, flexDirection: "column" }}>
             <SectionHeader>System Information</SectionHeader>
 
-            <GroupedBox style={{ paddingHorizontal: 18, paddingVertical: 4 }}>
+            <GroupedBox style={{ paddingHorizontal: 14, paddingVertical: 4 }}>
               <SettingsRow label="Backend" value="ewokos" />
               <SettingsRow label="Layout" value="Taffy Flexbox" />
               <SettingsRow label="TUI Engine" value="None" valueColor={hig.green} />
               <SettingsRow label="Typography" value="skrifa TTF" />
-              <SettingsRow label="Protocol" value="Desk Protocol v1.0" />
+              <SettingsRow label="Protocol" value="Desk v1.2" />
               <SettingsRow label="Renderer" value="libdui v0.2" />
               <SettingsRow
                 label="Active View"
@@ -778,9 +670,9 @@ function App() {
 
             <Text
               style={{
-                fontSize: 14,
+                fontSize: 11,
                 color: hig.tertiaryLabel,
-                paddingHorizontal: 6,
+                paddingHorizontal: 4,
               }}
             >
               Hover controls, click buttons, scroll the list with the wheel, or press Tab to move focus.
@@ -796,7 +688,7 @@ function App() {
 }
 
 mount(() => (
-  <Window id="main" defaultSize={{ width: 1180, height: 880 }}>
+  <Window id="main" transparent defaultSize={{ width: 820, height: 520 }}>
     {App}
   </Window>
 ));

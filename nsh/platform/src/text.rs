@@ -9,7 +9,8 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    fs::File,
+    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -89,65 +90,244 @@ pub struct EwokTextLayout {
     pub size: Size<Points>,
 }
 
+/// Compact run-length encoded codepoint advance range (`start..=end` inclusive).
+#[derive(Debug, Clone, Copy)]
+struct AdvanceRange {
+    start: u32,
+    end: u32,
+    advance_units: u16,
+}
+
 /// TrueType metrics handle shared across text measurements.
+///
+/// Drops the raw TTF/OTF bytes (e.g. 24 MiB for `SarasaMonoSC-Regular.ttf`)
+/// immediately after extracting compact font-unit advances and vertical ratios,
+/// keeping steady-state footprint under ~50 KiB with O(1) ASCII and O(log N)
+/// Unicode lookups.
 struct FontMetrics {
-    data: Vec<u8>,
-    cache: RefCell<HashMap<(char, u16), f32>>,
+    units_per_em: f32,
+    ascii_adv: [u16; 128],
+    ranges: Vec<AdvanceRange>,
+    ascent_per_px: f32,
+    descent_per_px: f32,
+    leading_per_px: f32,
+    cap_height_per_px: Option<f32>,
+    x_height_per_px: Option<f32>,
+    /// O(1) pixel-size LUT (`8..=128`) so `paint_text` never recomputes metrics.
+    vertical_cache: RefCell<[Option<VerticalMetrics>; 129]>,
+}
+
+/// Reads only the lightweight SFNT tables required for text metrics (`head`,
+/// `hhea`, `maxp`, `hmtx`, `cmap`, `OS/2`) into a minimal synthetic SFNT
+/// container (~200–400 KiB instead of reading a 24 MiB font with `glyf`
+/// outlines into RAM). Returns `None` for non-SFNT files (e.g. `.ttc`) so the
+/// caller can fall back to `std::fs::read`.
+fn read_sfnt_metrics_tables(path: &Path) -> Option<Vec<u8>> {
+    const KEEP_TAGS: &[[u8; 4]] = &[
+        *b"head", *b"hhea", *b"maxp", *b"hmtx", *b"cmap", *b"OS/2",
+    ];
+    let mut file = File::open(path).ok()?;
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    let sfnt_ver = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    // Accept TrueType (0x00010000 / 'true') and OpenType CFF ('OTTO').
+    if sfnt_ver != 0x0001_0000 && sfnt_ver != 0x7472_7565 && sfnt_ver != 0x4F54_544F {
+        return None;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+    if num_tables == 0 || num_tables > 128 {
+        return None;
+    }
+    let mut dir = vec![0u8; num_tables * 16];
+    file.read_exact(&mut dir).ok()?;
+
+    let mut picked: Vec<([u8; 4], u32, u32, u32)> = Vec::with_capacity(KEEP_TAGS.len());
+    let mut total_data: usize = 0;
+    for chunk in dir.chunks_exact(16) {
+        let tag = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        if !KEEP_TAGS.contains(&tag) {
+            continue;
+        }
+        let checksum = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let offset = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let length = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        // Guard against corrupt or unreasonably huge tables (> 8 MiB).
+        if length == 0 || length > 8 * 1024 * 1024 {
+            return None;
+        }
+        let padded = ((length as usize) + 3) & !3;
+        total_data = total_data.checked_add(padded)?;
+        picked.push((tag, checksum, offset, length));
+    }
+    // Must contain at least `head`, `hhea`, `maxp`, `hmtx`, `cmap`.
+    if picked.len() < 5 {
+        return None;
+    }
+    picked.sort_unstable_by_key(|t| t.0);
+
+    let out_tables = picked.len() as u16;
+    let max_pow2 = out_tables.next_power_of_two() >> usize::from(!out_tables.is_power_of_two());
+    let search_range = max_pow2 * 16;
+    let entry_selector = max_pow2.trailing_zeros() as u16;
+    let range_shift = out_tables * 16 - search_range;
+
+    let header_len = 12 + picked.len() * 16;
+    let mut out = vec![0u8; header_len + total_data];
+    out[0..4].copy_from_slice(&hdr[0..4]);
+    out[4..6].copy_from_slice(&out_tables.to_be_bytes());
+    out[6..8].copy_from_slice(&search_range.to_be_bytes());
+    out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
+
+    let mut cursor = header_len;
+    for (idx, (tag, checksum, offset, length)) in picked.into_iter().enumerate() {
+        let rec = 12 + idx * 16;
+        out[rec..rec + 4].copy_from_slice(&tag);
+        out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&(cursor as u32).to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&length.to_be_bytes());
+
+        file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+        let len = length as usize;
+        file.read_exact(&mut out[cursor..cursor + len]).ok()?;
+        cursor += (len + 3) & !3;
+    }
+    Some(out)
 }
 
 impl FontMetrics {
-    fn from_bytes(data: Vec<u8>) -> Option<Self> {
-        skrifa::FontRef::from_index(&data, 0).ok()?;
+    fn from_bytes(data: &[u8]) -> Option<Self> {
+        let font = skrifa::FontRef::from_index(data, 0).ok()?;
+        let m_unscaled = font.metrics(SkrifaSize::unscaled(), LocationRef::default());
+        let upem = f32::from(m_unscaled.units_per_em);
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+
+        let gm_unscaled = font.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
+        let mut ascii_adv = [0u16; 128];
+        let mut non_ascii: Vec<(u32, u16)> = Vec::new();
+
+        for (cp, gid) in font.charmap().mappings() {
+            let Some(adv_f) = gm_unscaled.advance_width(gid) else {
+                continue;
+            };
+            if adv_f <= 0.0 || !adv_f.is_finite() {
+                continue;
+            }
+            let adv = adv_f.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            if cp < 128 {
+                ascii_adv[cp as usize] = adv;
+            } else {
+                non_ascii.push((cp, adv));
+            }
+        }
+
+        non_ascii.sort_unstable_by_key(|&(cp, _)| cp);
+        let mut ranges: Vec<AdvanceRange> = Vec::new();
+        for (cp, adv) in non_ascii {
+            if let Some(last) = ranges.last_mut() {
+                if cp == last.end {
+                    continue;
+                }
+                if cp == last.end + 1 && adv == last.advance_units {
+                    last.end = cp;
+                    continue;
+                }
+            }
+            ranges.push(AdvanceRange {
+                start: cp,
+                end: cp,
+                advance_units: adv,
+            });
+        }
+        ranges.shrink_to_fit();
+
         Some(Self {
-            data,
-            cache: RefCell::new(HashMap::new()),
+            units_per_em: upem,
+            ascii_adv,
+            ranges,
+            ascent_per_px: m_unscaled.ascent / upem,
+            descent_per_px: m_unscaled.descent / upem,
+            leading_per_px: m_unscaled.leading / upem,
+            cap_height_per_px: m_unscaled.cap_height.map(|v| v / upem),
+            x_height_per_px: m_unscaled.x_height.map(|v| v / upem),
+            vertical_cache: RefCell::new([None; 129]),
         })
     }
 
-    fn advance(&self, ch: char, px: f32) -> f32 {
-        let key_px = (px.round().clamp(8.0, 256.0)) as u16;
-        if let Some(&w) = self.cache.borrow().get(&(ch, key_px)) {
-            return w;
+    fn from_path(path: &Path) -> Option<Self> {
+        if let Some(mini) = read_sfnt_metrics_tables(path)
+            && let Some(metrics) = Self::from_bytes(&mini)
+        {
+            return Some(metrics);
         }
-        let width = self.compute_advance(ch, f32::from(key_px));
-        self.cache.borrow_mut().insert((ch, key_px), width);
-        width
+        // Fallback for TTC collections or unusual tables: read full file,
+        // extract compact tables, and drop the raw bytes immediately.
+        let full = std::fs::read(path).ok()?;
+        Self::from_bytes(&full)
     }
 
-    fn compute_advance(&self, ch: char, px: f32) -> f32 {
-        if let Ok(font) = skrifa::FontRef::from_index(&self.data, 0) {
-            let charmap = font.charmap();
-            if let Some(gid) = charmap.map(ch) {
-                let gm = font.glyph_metrics(SkrifaSize::new(px), LocationRef::default());
-                if let Some(adv) = gm.advance_width(gid)
-                    && adv > 0.0
-                {
-                    return adv;
-                }
-            }
+    #[inline]
+    fn lookup_non_ascii(&self, cp: u32) -> u16 {
+        let idx = self.ranges.partition_point(|r| r.end < cp);
+        if let Some(r) = self.ranges.get(idx)
+            && cp >= r.start
+            && cp <= r.end
+        {
+            return r.advance_units;
         }
-        fallback_char_width(ch, px)
+        0
+    }
+
+    fn advance(&self, ch: char, px: f32) -> f32 {
+        let key_px = px.round().clamp(8.0, 256.0);
+        let cp = ch as u32;
+        let adv_units = if cp < 128 {
+            self.ascii_adv[cp as usize]
+        } else {
+            self.lookup_non_ascii(cp)
+        };
+        if adv_units > 0 {
+            f32::from(adv_units) * (key_px / self.units_per_em)
+        } else {
+            fallback_char_width(ch, key_px)
+        }
     }
 
     fn vertical_metrics(&self, px: f32) -> VerticalMetrics {
-        if let Ok(font) = skrifa::FontRef::from_index(&self.data, 0) {
-            let m = font.metrics(SkrifaSize::new(px), LocationRef::default());
-            let ascent = m.ascent.max(px * 0.7);
-            let descent = (-m.descent).max(px * 0.15);
-            let height = (ascent + descent + m.leading.max(0.0)).max(px);
-            let cap_height = m.cap_height.filter(|&v| v > 0.0).unwrap_or(px * 0.73);
-            let x_height = m.x_height.filter(|&v| v > 0.0).unwrap_or(px * 0.54);
-            if ascent.is_finite() && descent.is_finite() && height.is_finite() {
-                return VerticalMetrics {
-                    ascent,
-                    descent,
-                    height,
-                    cap_height,
-                    x_height,
-                };
-            }
+        let key_px = px.round().clamp(8.0, 128.0) as usize;
+        if let Some(cached) = self.vertical_cache.borrow()[key_px] {
+            return cached;
         }
-        fallback_vertical_metrics(px)
+        let fpx = key_px as f32;
+        let ascent = (self.ascent_per_px * fpx).max(fpx * 0.7);
+        let descent = (-self.descent_per_px * fpx).max(fpx * 0.15);
+        let leading = (self.leading_per_px * fpx).max(0.0);
+        let height = (ascent + descent + leading).max(fpx);
+        let cap_height = self
+            .cap_height_per_px
+            .map(|r| r * fpx)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(fpx * 0.73);
+        let x_height = self
+            .x_height_per_px
+            .map(|r| r * fpx)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(fpx * 0.54);
+        let computed = if ascent.is_finite() && descent.is_finite() && height.is_finite() {
+            VerticalMetrics {
+                ascent,
+                descent,
+                height,
+                cap_height,
+                x_height,
+            }
+        } else {
+            fallback_vertical_metrics(fpx)
+        };
+        self.vertical_cache.borrow_mut()[key_px] = Some(computed);
+        computed
     }
 }
 
@@ -193,8 +373,7 @@ impl EwokTextEngine {
             .map(PathBuf::from)
             .or_else(Self::discover_default_font);
         let font = candidate
-            .and_then(|p| std::fs::read(&p).ok())
-            .and_then(FontMetrics::from_bytes)
+            .and_then(|p| FontMetrics::from_path(&p))
             .map(Arc::new);
         Self { font }
     }
@@ -202,7 +381,7 @@ impl EwokTextEngine {
     /// Creates a text engine from raw TTF/OTF bytes (useful in tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            font: FontMetrics::from_bytes(bytes).map(Arc::new),
+            font: FontMetrics::from_bytes(&bytes).map(Arc::new),
         }
     }
 

@@ -5,6 +5,7 @@
  * All output is alpha-over composited onto the gfx_t ARGB8888 surface. */
 #include <stdbool.h>
 #include "dui/dui_draw.h"
+#include "dui/desk_simd.h"
 
 static inline float f_abs(float v) { return v < 0.0f ? -v : v; }
 static inline float f_min(float a, float b) { return a < b ? a : b; }
@@ -37,19 +38,25 @@ static inline uint32_t scale_alpha(uint32_t color, uint32_t cov256) {
 }
 
 /* Source-over compositing of src (ARGB, non-premultiplied) onto dst.
- * Handles both opaque targets (alpha stays 255) and transparent targets
- * (alpha accumulates), so the helpers work on RGBA overlay buffers too. */
+ * Fast zero-division path when dst is opaque (da == 255, the 99% framebuffer
+ * case), with exact general Porter-Duff fallback for transparent targets. */
 static inline uint32_t blend_px(uint32_t dst, uint32_t src) {
     uint32_t sa = src >> 24;
     if (sa == 0u) return dst;
-    uint32_t da = dst >> 24;
     if (sa == 255u) return src | 0xFF000000u;
+    uint32_t da = dst >> 24;
     uint32_t inv = 255u - sa;
-    uint32_t out_a = sa + da * inv / 255u;
-    if (out_a == 0u) return 0u;
     uint32_t sr = (src >> 16) & 0xFFu, sg = (src >> 8) & 0xFFu, sb = src & 0xFFu;
     uint32_t dr = (dst >> 16) & 0xFFu, dg = (dst >> 8) & 0xFFu, db = dst & 0xFFu;
-    uint32_t dw = da * inv / 255u;
+    if (da == 255u) {
+        uint32_t r = sr * sa + dr * inv + 128u; r = (r + (r >> 8)) >> 8;
+        uint32_t g = sg * sa + dg * inv + 128u; g = (g + (g >> 8)) >> 8;
+        uint32_t b = sb * sa + db * inv + 128u; b = (b + (b >> 8)) >> 8;
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    uint32_t dw = (da * inv + 128u); dw = (dw + (dw >> 8)) >> 8;
+    uint32_t out_a = sa + dw;
+    if (out_a == 0u) return 0u;
     uint32_t r = (sr * sa + dr * dw) / out_a;
     uint32_t g = (sg * sa + dg * dw) / out_a;
     uint32_t b = (sb * sa + db * dw) / out_a;
@@ -149,33 +156,37 @@ static void inner_span_in(int32_t py, int32_t x, int32_t y, int32_t w, int32_t h
     if (*s1 < *s0) *s1 = *s0;
 }
 
-/* Fills [x0, x1) of row py with color at full coverage. */
+/* Fills [x0, x1) of row py with color at full coverage (ARM64 NEON accelerated). */
 static void span_fill(gfx_t* g, int32_t py, int32_t x0, int32_t x1, uint32_t color) {
     if (x0 >= x1) return;
     uint32_t* p = &g->px[(uint32_t)py * (uint32_t)g->stride_px + (uint32_t)x0];
-    int32_t n = x1 - x0;
-    if ((color >> 24) == 255u) {
-        for (int32_t i = 0; i < n; i++) p[i] = color;
-    } else if ((color >> 24) != 0u) {
-        for (int32_t i = 0; i < n; i++) p[i] = blend_px(p[i], color);
-    }
+    desk_simd_blend_const(p, color, (size_t)(x1 - x0));
 }
 
 void dui_draw_rrect_fill(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
         int32_t r, uint32_t color) {
     int32_t x0, y0, x1, y1;
     if (!clip_rect(g, x, y, w, h, &x0, &y0, &x1, &y1)) return;
-    if (r < 0) r = 0;
+    if ((color >> 24) == 0u) return;
+    if (r <= 0) {
+        for (int32_t py = y0; py < y1; py++) {
+            span_fill(g, py, x0, x1, color);
+        }
+        return;
+    }
     float fx = (float)x, fy = (float)y, fw = (float)w, fh = (float)h, fr = (float)r;
     for (int32_t py = y0; py < y1; py++) {
         int32_t s0, s1;
         inner_span_in(py, x, y, w, h, r, 1, x0, x1, &s0, &s1);
-        for (int32_t px = x0; px < x1; px++) {
-            if (px == s0 && s1 > s0) {
-                span_fill(g, py, s0, s1, color);
-                px = s1 - 1;
-                continue;
-            }
+        for (int32_t px = x0; px < s0; px++) {
+            int32_t cov = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
+                    fx, fy, fw, fh, fr));
+            put_px(g, px, py, color, (uint32_t)cov);
+        }
+        if (s1 > s0) {
+            span_fill(g, py, s0, s1, color);
+        }
+        for (int32_t px = s1; px < x1; px++) {
             int32_t cov = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
                     fx, fy, fw, fh, fr));
             put_px(g, px, py, color, (uint32_t)cov);
@@ -336,9 +347,151 @@ void dui_draw_shadow_outer(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
             has_skip, skip_x, skip_y, skip_x + skip_w, skip_y + skip_h);
 }
 
+void dui_draw_shadow_outside_rrect(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
+        int32_t r, int32_t blur, int32_t dy, uint32_t color) {
+    if (blur <= 0 || w <= 0 || h <= 0) return;
+    int32_t x0, y0, x1, y1;
+    if (!clip_rect(g, x - blur, y - blur + dy, w + 2 * blur, h + 2 * blur,
+            &x0, &y0, &x1, &y1)) return;
+    if (r < 0) r = 0;
+    float fx = (float)x, fy = (float)(y + dy), fw = (float)w, fh = (float)h;
+    float wfx = (float)x, wfy = (float)y, wfr = (float)r;
+    float fb = (float)blur;
+    float fr = (float)r + fb * 0.15f;
+    float sigma = fb * 0.36f;
+    if (sigma < 1.0f) sigma = 1.0f;
+    float inv_sigma = 1.0f / sigma;
+    float tail = gaussian_cdf_tail(fb * inv_sigma);
+    float inv_span = 1.0f / (1.0f - tail);
+
+    /* Horizontal straight-band range [mid_x0, mid_x1) where both window and
+     * shadow rounded rects have purely horizontal edges (constant SDF per row). */
+    int32_t mid_x0 = i_ceilf(fx + fr);
+    int32_t mid_x1 = i_floorf(fx + fw - fr);
+    if (mid_x0 < x0) mid_x0 = x0;
+    if (mid_x1 > x1) mid_x1 = x1;
+
+    /* Vertical straight-band range [v_y0, v_y1) where both window and shadow
+     * have purely vertical left/right edges (1D LUT by pixel distance). */
+    int32_t v_y0 = y + r + 1;
+    int32_t sy_v0 = i_ceilf(fy + fr);
+    if (sy_v0 > v_y0) v_y0 = sy_v0;
+    int32_t v_y1 = y + h - r - 1;
+    int32_t sy_v1 = i_floorf(fy + fh - fr);
+    if (sy_v1 < v_y1) v_y1 = sy_v1;
+
+    uint32_t side_lut[128];
+    int32_t side_n = blur < 128 ? blur : 128;
+    bool has_side_lut = (v_y1 > v_y0 && side_n == blur);
+    if (has_side_lut) {
+        for (int32_t k = 0; k < side_n; k++) {
+            float d = (float)k + 0.5f;
+            float a = (gaussian_cdf_tail(d * inv_sigma) - tail) * inv_span;
+            if (a <= 0.002f) {
+                side_lut[k] = 0u;
+            } else {
+                if (a > 1.0f) a = 1.0f;
+                side_lut[k] = scale_alpha(color, (uint32_t)(a * 256.0f + 0.5f));
+            }
+        }
+    }
+
+    for (int32_t py = y0; py < y1; py++) {
+        uint32_t* row_px = &g->px[(uint32_t)py * (uint32_t)g->stride_px];
+
+        /* Fast path for purely vertical side shadow bands: zero floats/sqrtf. */
+        if (has_side_lut && py >= v_y0 && py < v_y1) {
+            int32_t lx1 = x < x1 ? x : x1;
+            for (int32_t px = x0; px < lx1; px++) {
+                int32_t dist = x - 1 - px;
+                if (dist >= 0 && dist < side_n) {
+                    uint32_t sc = side_lut[dist];
+                    if (sc != 0u) row_px[px] = blend_px(row_px[px], sc);
+                }
+            }
+            int32_t rx0 = (x + w) > x0 ? (x + w) : x0;
+            for (int32_t px = rx0; px < x1; px++) {
+                int32_t dist = px - (x + w);
+                if (dist >= 0 && dist < side_n) {
+                    uint32_t sc = side_lut[dist];
+                    if (sc != 0u) row_px[px] = blend_px(row_px[px], sc);
+                }
+            }
+            continue;
+        }
+
+        int32_t wx0 = 0, wx1 = 0;
+        inner_span_in(py, x, y, w, h, r, 1, x0, x1, &wx0, &wx1);
+
+        /* Fast path for straight top/bottom horizontal spans outside window rows. */
+        bool has_mid = (mid_x1 > mid_x0 && (py < y || py >= y + h));
+        uint32_t mid_col = 0u;
+        bool mid_visible = false;
+        if (has_mid) {
+            float mx = (float)mid_x0 + 0.5f;
+            float my = (float)py + 0.5f;
+            float dw = rrect_sdf(mx, my, wfx, wfy, fw, fh, wfr);
+            float out_cov = f_clamp(dw + 0.5f, 0.0f, 1.0f);
+            if (out_cov > 0.0f) {
+                float d = rrect_sdf(mx, my, fx, fy, fw, fh, fr);
+                if (d < fb) {
+                    float a = (gaussian_cdf_tail(d * inv_sigma) - tail) * inv_span * out_cov;
+                    if (a > 0.002f) {
+                        if (a > 1.0f) a = 1.0f;
+                        mid_col = scale_alpha(color, (uint32_t)(a * 256.0f + 0.5f));
+                        mid_visible = true;
+                    }
+                }
+            }
+        }
+
+        float fpy = (float)py + 0.5f;
+        for (int32_t px = x0; px < x1; px++) {
+            if (wx1 > wx0 && px >= wx0 && px < wx1) {
+                px = wx1 - 1;
+                continue;
+            }
+            if (has_mid && px >= mid_x0 && px < mid_x1) {
+                if (mid_visible)
+                    span_fill(g, py, px, mid_x1, mid_col);
+                px = mid_x1 - 1;
+                continue;
+            }
+            float fpx = (float)px + 0.5f;
+            float dw = rrect_sdf(fpx, fpy, wfx, wfy, fw, fh, wfr);
+            float out_cov = f_clamp(dw + 0.5f, 0.0f, 1.0f);
+            if (out_cov <= 0.0f)
+                continue;
+            float d = rrect_sdf(fpx, fpy, fx, fy, fw, fh, fr);
+            if (d >= fb)
+                continue;
+            float a = (gaussian_cdf_tail(d * inv_sigma) - tail) * inv_span * out_cov;
+            if (a <= 0.002f)
+                continue;
+            if (a > 1.0f)
+                a = 1.0f;
+            row_px[px] = blend_px(row_px[px],
+                    scale_alpha(color, (uint32_t)(a * 256.0f + 0.5f)));
+        }
+    }
+}
+
 void dui_draw_frost(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
         int32_t r, uint32_t top, uint32_t bottom) {
     dui_draw_gradient(g, x, y, w, h, r, top, bottom, 0);
+}
+
+static inline uint32_t lerp_argb_fp16(int32_t r0, int32_t g0, int32_t b0, int32_t a0,
+        int32_t dr, int32_t dg, int32_t db, int32_t da, int32_t t16) {
+    int32_t rr = r0 + ((dr * t16) >> 16);
+    int32_t gg = g0 + ((dg * t16) >> 16);
+    int32_t bb = b0 + ((db * t16) >> 16);
+    int32_t aa = a0 + ((da * t16) >> 16);
+    if (rr < 0) rr = 0; else if (rr > 255) rr = 255;
+    if (gg < 0) gg = 0; else if (gg > 255) gg = 255;
+    if (bb < 0) bb = 0; else if (bb > 255) bb = 255;
+    if (aa < 0) aa = 0; else if (aa > 255) aa = 255;
+    return ((uint32_t)aa << 24) | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
 }
 
 void dui_draw_gradient(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
@@ -346,39 +499,96 @@ void dui_draw_gradient(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
     int32_t x0, y0, x1, y1;
     if (!clip_rect(g, x, y, w, h, &x0, &y0, &x1, &y1)) return;
     if (r < 0) r = 0;
-    float fx = (float)x, fy = (float)y, fw = (float)w, fh = (float)h, fr = (float)r;
+    if (c0 == c1) {
+        dui_draw_rrect_fill(g, x, y, w, h, r, c0);
+        return;
+    }
     int32_t r0 = (int32_t)((c0 >> 16) & 0xFFu), g0 = (int32_t)((c0 >> 8) & 0xFFu),
             b0 = (int32_t)(c0 & 0xFFu), a0 = (int32_t)(c0 >> 24);
-    int32_t r1 = (int32_t)((c1 >> 16) & 0xFFu), g1 = (int32_t)((c1 >> 8) & 0xFFu),
-            b1 = (int32_t)(c1 & 0xFFu), a1 = (int32_t)(c1 >> 24);
+    int32_t dr = (int32_t)((c1 >> 16) & 0xFFu) - r0;
+    int32_t dg = (int32_t)((c1 >> 8) & 0xFFu) - g0;
+    int32_t db = (int32_t)(c1 & 0xFFu) - b0;
+    int32_t da = (int32_t)(c1 >> 24) - a0;
+    float fx = (float)x, fy = (float)y, fw = (float)w, fh = (float)h, fr = (float)r;
+
+    if (horizontal == 0) {
+        /* Vertical gradient: color is constant across each row -> hoist color
+         * interpolation outside the inner loop and blast interior spans via NEON. */
+        int32_t denom = (h > 1) ? (h - 1) : 1;
+        for (int32_t py = y0; py < y1; py++) {
+            int32_t dy = py - y;
+            int32_t t16 = (h > 1) ? (int32_t)(((int64_t)dy << 16) / denom) : 0;
+            if (t16 < 0) t16 = 0; else if (t16 > 65536) t16 = 65536;
+            uint32_t col = lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da, t16);
+            if ((col >> 24) == 0u) continue;
+            if (r == 0) {
+                span_fill(g, py, x0, x1, col);
+                continue;
+            }
+            int32_t s0, s1;
+            inner_span_in(py, x, y, w, h, r, 1, x0, x1, &s0, &s1);
+            for (int32_t px = x0; px < s0; px++) {
+                int32_t c = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
+                        fx, fy, fw, fh, fr));
+                put_px(g, px, py, col, (uint32_t)c);
+            }
+            if (s1 > s0) {
+                span_fill(g, py, s0, s1, col);
+            }
+            for (int32_t px = s1; px < x1; px++) {
+                int32_t c = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
+                        fx, fy, fw, fh, fr));
+                put_px(g, px, py, col, (uint32_t)c);
+            }
+        }
+        return;
+    }
+
+    /* Horizontal gradient: precompute row colors once via integer step (zero
+     * per-pixel float division) and blend interior spans without SDF calls. */
+    int32_t span_w = x1 - x0;
+    uint32_t stack_cols[1024];
+    uint32_t* cols = (span_w <= 1024) ? stack_cols : NULL;
+    int32_t denom = (w > 1) ? (w - 1) : 1;
+    if (cols != NULL) {
+        for (int32_t i = 0; i < span_w; i++) {
+            int32_t dx = (x0 + i) - x;
+            int32_t t16 = (w > 1) ? (int32_t)(((int64_t)dx << 16) / denom) : 0;
+            if (t16 < 0) t16 = 0; else if (t16 > 65536) t16 = 65536;
+            cols[i] = lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da, t16);
+        }
+    }
     for (int32_t py = y0; py < y1; py++) {
+        uint32_t* drow = &g->px[(uint32_t)py * (uint32_t)g->stride_px];
         int32_t s0, s1;
-        inner_span_in(py, x, y, w, h, r, 1, x0, x1, &s0, &s1);
-        for (int32_t px = x0; px < x1; px++) {
-            int32_t c = (px >= s0 && px < s1) ? 256 :
-                    sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f, fx, fy, fw, fh, fr));
+        if (r == 0) {
+            s0 = x0;
+            s1 = x1;
+        } else {
+            inner_span_in(py, x, y, w, h, r, 1, x0, x1, &s0, &s1);
+        }
+        for (int32_t px = x0; px < s0; px++) {
+            int32_t c = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
+                    fx, fy, fw, fh, fr));
             if (c == 0) continue;
-            float t;
-            if (horizontal != 0)
-                t = (w > 1) ? ((float)(px - x) / (float)(w - 1)) : 0.0f;
-            else
-                t = (h > 1) ? ((float)(py - y) / (float)(h - 1)) : 0.0f;
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.0f) t = 1.0f;
-            int32_t rr = r0 + (int32_t)((float)(r1 - r0) * t);
-            int32_t gg = g0 + (int32_t)((float)(g1 - g0) * t);
-            int32_t bb_ = b0 + (int32_t)((float)(b1 - b0) * t);
-            int32_t aa = a0 + (int32_t)((float)(a1 - a0) * t);
-            if (rr < 0) rr = 0;
-            if (rr > 255) rr = 255;
-            if (gg < 0) gg = 0;
-            if (gg > 255) gg = 255;
-            if (bb_ < 0) bb_ = 0;
-            if (bb_ > 255) bb_ = 255;
-            if (aa < 0) aa = 0;
-            if (aa > 255) aa = 255;
-            uint32_t col = ((uint32_t)aa << 24) | ((uint32_t)rr << 16) |
-                    ((uint32_t)gg << 8) | (uint32_t)bb_;
+            uint32_t col = cols != NULL ? cols[px - x0]
+                    : lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da,
+                            (int32_t)(((int64_t)(px - x) << 16) / denom));
+            put_px(g, px, py, col, (uint32_t)c);
+        }
+        for (int32_t px = s0; px < s1; px++) {
+            uint32_t col = cols != NULL ? cols[px - x0]
+                    : lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da,
+                            (int32_t)(((int64_t)(px - x) << 16) / denom));
+            drow[px] = blend_px(drow[px], col);
+        }
+        for (int32_t px = s1; px < x1; px++) {
+            int32_t c = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,
+                    fx, fy, fw, fh, fr));
+            if (c == 0) continue;
+            uint32_t col = cols != NULL ? cols[px - x0]
+                    : lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da,
+                            (int32_t)(((int64_t)(px - x) << 16) / denom));
             put_px(g, px, py, col, (uint32_t)c);
         }
     }

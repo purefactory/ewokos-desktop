@@ -8,6 +8,8 @@
       { "id": "music", "label": "Music", "icon": "music", "app": "/bin/nsh", "args": ["--app-id", "music", "/apps/music"], "appId": "music" },
       { "id": "video", "label": "Video", "icon": "video", "app": "/bin/nsh", "args": ["--app-id", "video", "/apps/video"], "appId": "video" },
       { "id": "studio3d", "label": "Studio 3D", "icon": "studio3d", "app": "/bin/nsh", "args": ["--app-id", "studio3d", "/apps/studio3d"], "appId": "studio3d" },
+      { "id": "prism", "label": "Prism", "icon": "prism", "app": "/bin/nsh", "args": ["--app-id", "prism", "/apps/prism"], "appId": "prism" },
+      { "id": "weather", "label": "Weather", "icon": "weather", "app": "/bin/nsh", "args": ["--app-id", "weather", "/apps/weather"], "appId": "weather" },
       { "id": "settings", "label": "Settings", "icon": "settings", "app": "/bin/nsh", "args": ["--app-id", "settings", "/apps/settings"], "appId": "settings" },
       { "id": "hello", "label": "Hello", "app": "/bin/nsh", "args": ["--app-id", "hello", "/apps/hello"], "appId": "hello" },
       { "id": "taskmgr", "label": "Task Manager", "icon": "taskmgr", "app": "/bin/taskmgr", "args": [], "appId": "taskmgr" }

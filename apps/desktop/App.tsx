@@ -14,6 +14,7 @@ import { type DockItem, loadConfig, matches, type ShellConfig } from "./config";
 import { Desktop, DESKTOP_WINDOW } from "./Desktop";
 import { Dock, windowOf } from "./Dock";
 import { MenuBar } from "./MenuBar";
+import { wallpaperIdForPath, wallpaperImageFor } from "./shared/wallpapers";
 import { connect, display, mergePrefs, prefs, readText, type Rect, launch, setBackground, windows, wm } from "./system";
 
 connect();
@@ -25,41 +26,53 @@ let loading = false;
 effect(() => {
   if (display() === null || config() !== null || loading) return;
   loading = true;
-  Promise.all([loadConfig(), readText("/etc/desk/settings.json").catch(() => null), readText("/etc/desk/theme.json").catch(() => null)]).then(
-    ([c, saved, themeFile]) => {
-      config.set(c);
-      const base: Record<string, unknown> = {
-        desktopTitle: c.desktop.title,
-        desktopSubtitle: c.desktop.subtitle,
-        wallpaperFit: c.wallpaper?.fit ?? "cover",
-        wallpaperPreset: c.wallpaper ? "starwars" : "deep-space",
-      };
-      if (themeFile?.ok && themeFile.text) {
-        try {
-          const tj = JSON.parse(themeFile.text) as { theme?: string };
-          if (typeof tj.theme === "string" && tj.theme) base.theme = tj.theme;
-        } catch {}
-      }
-      if (saved?.ok && saved.text) {
-        try {
-          Object.assign(base, JSON.parse(saved.text));
-        } catch {}
-      }
-      mergePrefs(base);
-    },
-  );
+  Promise.all([
+    loadConfig(),
+    readText("/etc/desk/settings.json").catch(() => null),
+    readText("/tmp/desk-settings.json").catch(() => null),
+    readText("/etc/desk/theme.json").catch(() => null),
+    readText("/tmp/desk-theme.txt").catch(() => null),
+  ]).then(([c, saved, liveSaved, themeFile, themeTxt]) => {
+    config.set(c);
+    const base: Record<string, unknown> = {
+      desktopTitle: c.desktop.title,
+      desktopSubtitle: c.desktop.subtitle,
+      wallpaperFit: c.wallpaper?.fit ?? "cover",
+      wallpaperPreset: c.wallpaper ? (wallpaperIdForPath(c.wallpaper.image) ?? "starwars") : "deep-space",
+    };
+    if (themeFile?.ok && themeFile.text) {
+      try {
+        const tj = JSON.parse(themeFile.text) as { theme?: string };
+        if (typeof tj.theme === "string" && tj.theme) base.theme = tj.theme;
+      } catch {}
+    }
+    if (saved?.ok && saved.text) {
+      try {
+        Object.assign(base, JSON.parse(saved.text));
+      } catch {}
+    }
+    if (liveSaved?.ok && liveSaved.text) {
+      try {
+        Object.assign(base, JSON.parse(liveSaved.text));
+      } catch {}
+    }
+    if (themeTxt?.ok && themeTxt.text?.trim()) {
+      base.theme = themeTxt.text.trim();
+    }
+    mergePrefs(base);
+  });
 });
 
+let lastBgKey: string | null = null;
 effect(() => {
   const c = config();
   if (!c) return;
   const p = prefs();
-  if (p.wallpaperPreset === "starwars") {
-    const img = c.wallpaper?.image ?? "/usr/system/wallpapers/starwars.jpg";
-    setBackground(DESKTOP_WINDOW, img, p.wallpaperFit);
-  } else {
-    setBackground(DESKTOP_WINDOW, null, p.wallpaperFit);
-  }
+  const img = wallpaperImageFor(p.wallpaperPreset, c.wallpaper?.image);
+  const key = `${img ?? ""}::${p.wallpaperFit}`;
+  if (key === lastBgKey) return;
+  lastBgKey = key;
+  setBackground(DESKTOP_WINDOW, img, p.wallpaperFit);
 });
 
 function launchItem(item: DockItem) {

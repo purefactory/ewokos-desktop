@@ -35,6 +35,8 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_GET_DISPLAY,           (int16_t)sizeof(desk_req_get_display_t),        0, (int16_t)sizeof(desk_display_t), 0 },
     { DESK_REQ_DISCONNECT,            (int16_t)sizeof(desk_req_disconnect_t),         0, 0, 0 },
     { DESK_REQ_SET_DISPLAY_CONFIG,    (int16_t)sizeof(desk_req_set_display_config_t), 0, 0, 0 },
+    { DESK_REQ_SET_DISPLAY_MODE,      (int16_t)sizeof(desk_req_set_display_mode_t),   0, 0, 0 },
+    { DESK_REQ_SET_DISPLAY_POWER,     (int16_t)sizeof(desk_req_set_display_power_t),  0, 0, 0 },
 
     { DESK_REQ_SURFACE_CREATE,        (int16_t)sizeof(desk_req_surface_create_t),     0, (int16_t)sizeof(desk_rep_surface_create_t), 0 },
     { DESK_REQ_SURFACE_DESTROY,       (int16_t)sizeof(desk_req_surface_destroy_t),    0, 0, 0 },
@@ -66,12 +68,18 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_WIN_SET_PARENT,        (int16_t)sizeof(desk_req_win_set_parent_t),     0, 0, 0 },
     { DESK_REQ_WIN_INTERACTIVE_MOVE,  (int16_t)sizeof(desk_req_win_interactive_move_t), 0, 0, 0 },
     { DESK_REQ_WIN_INTERACTIVE_RESIZE,(int16_t)sizeof(desk_req_win_interactive_resize_t), 0, 0, 0 },
+    { DESK_REQ_WIN_ACK_CONFIGURE,     (int16_t)sizeof(desk_req_win_ack_configure_t),  0, 0, 0 },
+    { DESK_REQ_WIN_SET_SIZE_HINTS,    (int16_t)sizeof(desk_req_win_set_size_hints_t), 0, 0, 0 },
+    { DESK_REQ_WIN_SET_BACKDROP,      (int16_t)sizeof(desk_req_win_set_backdrop_t),   0, 0, 0 },
+    { DESK_REQ_WIN_SET_REGIONS,       (int16_t)sizeof(desk_req_win_set_regions_t),    0, 0, 0 },
+    { DESK_REQ_WIN_SET_TRANSFORM,     (int16_t)sizeof(desk_req_win_set_transform_t),  0, 0, 0 },
 
     { DESK_REQ_POINTER_GRAB,          (int16_t)sizeof(desk_req_pointer_grab_t),       0, 0, 0 },
     { DESK_REQ_POINTER_LOCK,          (int16_t)sizeof(desk_req_pointer_lock_t),       0, 0, 0 },
     { DESK_REQ_POINTER_WARP,          (int16_t)sizeof(desk_req_pointer_warp_t),       0, 0, 0 },
     { DESK_REQ_KEY_GRAB,              (int16_t)sizeof(desk_req_key_grab_t),           0, 0, 0 },
     { DESK_REQ_GESTURE_GRAB,          (int16_t)sizeof(desk_req_gesture_grab_t),       0, 0, 0 },
+    { DESK_REQ_INJECT_INPUT,          (int16_t)sizeof(desk_req_inject_input_t),       0, 0, 0 },
 
     { DESK_REQ_CLIPBOARD_SET,         -1, (int16_t)sizeof(desk_req_clipboard_set_t),  0, 0 },
     { DESK_REQ_CLIPBOARD_GET,         -1, (int16_t)sizeof(desk_req_clipboard_get_t),  -1, (int16_t)sizeof(desk_rep_clipboard_get_t) },
@@ -84,6 +92,8 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_TEXT_INPUT_STATE,      (int16_t)sizeof(desk_req_text_input_state_t),   0, 0, 0 },
     { DESK_REQ_IME_COMMIT,            (int16_t)sizeof(desk_req_ime_commit_t),         0, 0, 0 },
     { DESK_REQ_IME_PREEDIT,           (int16_t)sizeof(desk_req_ime_preedit_t),        0, 0, 0 },
+
+    { DESK_REQ_CAPTURE_FRAME,         (int16_t)sizeof(desk_req_capture_frame_t),      0, (int16_t)sizeof(desk_rep_capture_frame_t), 0 },
 };
 
 typedef struct {
@@ -100,6 +110,8 @@ static const desk_evt_info_t k_evts[] = {
     { DESK_EVT_FRAME_DONE,         (int16_t)sizeof(desk_evt_frame_done_t) },
     { DESK_EVT_WIN_INFO,           (int16_t)sizeof(desk_evt_win_info_t) },
     { DESK_EVT_DISPLAY_CHANGED,    (int16_t)sizeof(desk_evt_display_changed_t) },
+    { DESK_EVT_DISPLAY_POWER,      (int16_t)sizeof(desk_evt_display_power_t) },
+    { DESK_EVT_THEME_CHANGED,      (int16_t)sizeof(desk_evt_theme_changed_t) },
 
     { DESK_EVT_POINTER_ENTER,      (int16_t)sizeof(desk_evt_pointer_enter_t) },
     { DESK_EVT_POINTER_LEAVE,      (int16_t)sizeof(desk_evt_win_simple_t) },

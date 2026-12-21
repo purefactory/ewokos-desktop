@@ -3,15 +3,17 @@
   "name": "Studio 3D",
   "window": {
     "title": "Studio 3D — GPU Subsurface",
-    "width": 1080,
-    "height": 720,
-    "minWidth": 980,
-    "minHeight": 660
+    "width": 1160,
+    "height": 760,
+    "minWidth": 640,
+    "minHeight": 420
   },
   "capabilities": {
     "windows": true,
     "host": [
+      "ewok.fs.read",
       "ewok.gpu.info",
+      "ewok.window.setBackdrop",
       "ewok.subsurface.attach",
       "ewok.subsurface.cmd",
       "ewok.subsurface.status",

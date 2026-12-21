@@ -26,9 +26,9 @@ use nsh_core::{
 };
 use nsh_engine::{CacheOptions, EngineConfig, EngineControl, HostChannel, LocalEngine};
 use nsh_platform_ewokos::{
-    DEFAULT_FONT_SCALE, EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
+    EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
     Role, SourceImageCache, Surface, Surfaces, TreeSink, ViewTree, WireModifiers,
-    ewokos_environment_with_scale, paint_root, services as nsh_services,
+    ewokos_environment_with_ui_scale, paint_root, services as nsh_services,
     services::ServiceRequest,
     windows::DEFAULT_SIZE,
 };
@@ -37,7 +37,9 @@ use serde_json::{Value, json};
 use crate::desk_ffi::{
     DeskConn, EwokDeskEvent, EwokDisplayInfo, evt, input, klog_line, time_us, win_state,
 };
-use crate::services::{RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json};
+use crate::services::{
+    RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json, display_scale,
+};
 use crate::surface_mgr::DeskSurfaceSlot;
 use crate::tsx_loader::{LoadedApp, load_app};
 
@@ -116,9 +118,6 @@ pub struct AppInstance {
     backgrounds: HashMap<String, Value>,
     /// Active native Subsurface worker control ids owned by this app instance.
     subsurfaces: Vec<String>,
-    /// Per-app decoded source image cache and raster strip table.
-    source_images: SourceImageCache,
-    images: ImageTable,
     /// Optional app `assets/` provider (`asset:/...`).
     assets: Option<Arc<dyn nsh_engine::Assets>>,
     /// Pixel hit-testing & focus/hover/input controller.
@@ -175,13 +174,14 @@ impl AppInstance {
         let data_dir = PathBuf::from(format!("/tmp/nsh-data/{}", loaded.app_id));
         let _ = fs::create_dir_all(&data_dir);
 
+        let scale = display_scale(display);
         let mut cfg = EngineConfig::new(loaded.bundle);
         cfg.viewport = points(viewport);
-        cfg.environment = ewokos_environment_with_scale(
+        cfg.environment = ewokos_environment_with_ui_scale(
             viewport.0,
             viewport.1,
             ColorScheme::Dark,
-            DEFAULT_FONT_SCALE,
+            scale,
         );
         cfg.header_heights = NO_NATIVE_HEADER;
         cfg.ui_sets = vec![nsh_base::registry()];
@@ -210,8 +210,6 @@ impl AppInstance {
             slots: HashMap::new(),
             backgrounds: HashMap::new(),
             subsurfaces: Vec::new(),
-            source_images: SourceImageCache::default(),
-            images: ImageTable::new(),
             assets,
             input: InputController::new(),
             wm_subscribed: false,
@@ -233,20 +231,33 @@ impl AppInstance {
     }
 
     fn sync_display(&self, display: &EwokDisplayInfo) {
+        let s = display_scale(display);
+        let lw = (display.width as f32 / s).round().max(1.0) as i32;
+        let lh = (display.height as f32 / s).round().max(1.0) as i32;
+        let sx = (display.safe_x as f32 / s).round() as i32;
+        let sy = (display.safe_y as f32 / s).round() as i32;
+        let sw = (display.safe_w as f32 / s).round().max(1.0) as i32;
+        let sh = (display.safe_h as f32 / s).round().max(1.0) as i32;
         self.control.set_displays(vec![Display::new(
             DisplayId(1),
-            bounds(0, 0, display.width as i32, display.height as i32),
-            bounds(display.safe_x, display.safe_y, display.safe_w, display.safe_h),
+            bounds(0, 0, lw, lh),
+            bounds(sx, sy, sw, sh),
             true,
         )]);
     }
 
     fn emit_connected(&self, display: &EwokDisplayInfo) {
+        let s = display_scale(display);
+        let lw = (self.viewport.0 as f32 / s).round().max(1.0) as u32;
+        let lh = (self.viewport.1 as f32 / s).round().max(1.0) as u32;
         let _ = self.host.send(
             "ewok.connected",
             json!({
-                "width": self.viewport.0,
-                "height": self.viewport.1,
+                "width": lw,
+                "height": lh,
+                "scale": s,
+                "physicalWidth": self.viewport.0,
+                "physicalHeight": self.viewport.1,
                 "display": display_info_json(display),
             }),
         );
@@ -397,7 +408,11 @@ impl AppInstance {
         root: NodeId,
         cmd: DesktopCommand,
     ) -> bool {
-        let disp_size = Some((display.width, display.height));
+        let scale = display_scale(display);
+        let logical_disp = (
+            (display.width as f32 / scale).round().max(1.0) as u32,
+            (display.height as f32 / scale).round().max(1.0) as u32,
+        );
         let safe = [display.safe_x, display.safe_y, display.safe_w, display.safe_h];
 
         match cmd {
@@ -405,19 +420,38 @@ impl AppInstance {
                 if self.surfaces.by_root(root).is_some() {
                     return false;
                 }
-                let role = Role::of(open.options.kind, open.options.attributes.level);
+                let role = Role::of_window(open.options.kind, &open.options.attributes);
                 let main = role.can_be_main() && !self.surfaces.has_main();
                 let (sid, fallback) = if main {
-                    (0, self.viewport)
+                    (
+                        0,
+                        (
+                            (self.viewport.0 as f32 / scale).round().max(1.0) as u32,
+                            (self.viewport.1 as f32 / scale).round().max(1.0) as u32,
+                        ),
+                    )
                 } else {
                     (self.surfaces.next_sid(), DEFAULT_SIZE)
                 };
-                let mut surface = Surface::open(sid, root, &open, disp_size, fallback);
+                let mut surface = Surface::open(sid, root, &open, Some(logical_disp), fallback);
+                if role == Role::Desktop {
+                    surface.size = (display.width.max(1), display.height.max(1));
+                } else {
+                    surface.size = (
+                        scale_len_snapped(surface.size.0 as f32, scale, display.width),
+                        scale_len_snapped(surface.size.1 as f32, scale, display.height),
+                    );
+                }
                 if surface.centered {
                     surface.recenter_in(safe);
+                } else if let Some((lx, ly)) = surface.position {
+                    surface.position = Some((
+                        (lx as f32 * scale).round() as i32,
+                        (ly as f32 * scale).round() as i32,
+                    ));
                 }
                 if main {
-                    if !surface.centered {
+                    if !surface.centered && role != Role::Widget {
                         surface.position = None;
                     }
                     surface.default_title = self.title.clone();
@@ -486,6 +520,7 @@ impl AppInstance {
         if matches!(request, WindowRequest::Close) {
             return self.close_window(desk, root, WindowCloseCause::ClosePress);
         }
+        let scale = display_scale(display);
         let safe = [display.safe_x, display.safe_y, display.safe_w, display.safe_h];
         let Some(surface) = self.surfaces.by_root(root) else {
             return false;
@@ -522,20 +557,28 @@ impl AppInstance {
             }
             WindowRequest::SetBounds(frame) => {
                 let (mut x, mut y) = surface.position.unwrap_or_default();
-                x = frame.x.map_or(x, |v| v.0.round() as i32);
-                y = frame.y.map_or(y, |v| v.0.round() as i32);
+                x = frame.x.map_or(x, |v| (v.0 * scale).round() as i32);
+                y = frame.y.map_or(y, |v| (v.0 * scale).round() as i32);
                 if frame.x.is_some() || frame.y.is_some() {
                     surface.position = Some((x, y));
                 }
                 surface.size = (
-                    frame.width.map_or(old_size.0, |w| w.0.round().max(1.0) as u32),
-                    frame.height.map_or(old_size.1, |h| h.0.round().max(1.0) as u32),
+                    frame.width.map_or(old_size.0, |w| {
+                        scale_len_snapped(w.0, scale, display.width)
+                    }),
+                    frame.height.map_or(old_size.1, |h| {
+                        scale_len_snapped(h.0, scale, display.height)
+                    }),
                 );
             }
             WindowRequest::SetContentSize { width, height } => {
                 surface.size = (
-                    width.map_or(old_size.0, |w| w.0.round().max(1.0) as u32),
-                    height.map_or(old_size.1, |h| h.0.round().max(1.0) as u32),
+                    width.map_or(old_size.0, |w| {
+                        scale_len_snapped(w.0, scale, display.width)
+                    }),
+                    height.map_or(old_size.1, |h| {
+                        scale_len_snapped(h.0, scale, display.height)
+                    }),
                 );
             }
             WindowRequest::Center { .. } => {
@@ -555,6 +598,9 @@ impl AppInstance {
         }
         if let Some(slot) = self.slots.get_mut(&sid) {
             slot.sync_from_surface(desk, &surface_clone, extra_state, raise);
+            if new_size != old_size {
+                slot.invalidate_frame();
+            }
         }
         if extra_state == Some(win_state::MINIMIZED) || !vis_now {
             self.sync_subsurfaces_visibility(false);
@@ -635,6 +681,8 @@ impl AppInstance {
         &mut self,
         desk: &DeskConn,
         text_engine: &EwokTextEngine,
+        source_images: &mut SourceImageCache,
+        images: &mut ImageTable,
         win_index: &mut HashMap<i32, (u32, u32)>,
     ) {
         let (dirty_all, dirty_roots) = {
@@ -654,8 +702,8 @@ impl AppInstance {
                     false,
                     text_engine,
                     self.assets.as_deref(),
-                    &mut self.source_images,
-                    &mut self.images,
+                    source_images,
+                    images,
                 );
                 !frame.ops.is_empty()
             };
@@ -686,19 +734,36 @@ impl AppInstance {
                     surface.transparent(),
                     text_engine,
                     assets,
-                    &mut self.source_images,
-                    &mut self.images,
+                    source_images,
+                    images,
                 );
+                // Guard against flashing a visible transparent window to empty
+                // alpha pixels mid reactive-subtree teardown/rebuild (e.g.
+                // theme switch). Desktop wallpaper windows may legitimately
+                // have empty ops when the title overlay is hidden.
+                if surface.transparent()
+                    && frame.ops.is_empty()
+                    && slot.has_frame()
+                    && surface.id != "desktop"
+                {
+                    continue;
+                }
                 slot.update_frame(frame);
             }
         }
 
         for slot in self.slots.values_mut() {
-            slot.flush(desk, &self.images);
+            slot.flush(desk, images);
         }
     }
 
-    fn set_surface_background(&mut self, desk: &DeskConn, window_id: &str, spec: Option<Value>) {
+    fn set_surface_background(
+        &mut self,
+        desk: &DeskConn,
+        images: &ImageTable,
+        window_id: &str,
+        spec: Option<Value>,
+    ) {
         match &spec {
             Some(v) => {
                 self.backgrounds.insert(window_id.to_string(), v.clone());
@@ -726,7 +791,7 @@ impl AppInstance {
                 Some((p, f)) => slot.set_background(p, f),
                 None => slot.clear_background(),
             }
-            slot.flush(desk, &self.images);
+            slot.flush(desk, images);
         }
     }
 
@@ -762,6 +827,18 @@ impl AppInstance {
             .values()
             .find_map(|s| (s.conf.win_id > 0).then_some(s.conf.win_id))
             .unwrap_or(0)
+    }
+
+    fn desk_win_id_for_name(&mut self, name: &str) -> i32 {
+        for s in self.surfaces.iter_mut() {
+            if s.id == name
+                && let Some(slot) = self.slots.get(&s.sid)
+                && slot.conf.win_id > 0
+            {
+                return slot.conf.win_id;
+            }
+        }
+        0
     }
 
     fn find_sibling_at(&self, exclude_sid: u32, gx: i32, gy: i32) -> Option<(u32, i32, i32)> {
@@ -831,6 +908,10 @@ pub struct MultiAppRuntime {
     desk: DeskConn,
     display: EwokDisplayInfo,
     text_engine: EwokTextEngine,
+    /// Shared bounded source-image decode cache across all in-process apps (12 MiB cap).
+    source_images: SourceImageCache,
+    /// Shared bounded ARGB strip & fitted-image cache across all in-process apps (10 MiB cap).
+    images: ImageTable,
     apps: Vec<AppInstance>,
     /// Fast `deskd win_id -> (instance_id, sid)` lookup table.
     win_index: HashMap<i32, (u32, u32)>,
@@ -839,6 +920,9 @@ pub struct MultiAppRuntime {
     last_wm_push_us: u64,
     last_telemetry_us: u64,
     wm_dirty: bool,
+    /// Most recent `ewok.settings.changed` payload replayed to newly launched
+    /// apps so windows opened after a live theme switch always match instantly.
+    last_settings: Option<Value>,
 }
 
 impl MultiAppRuntime {
@@ -883,6 +967,8 @@ impl MultiAppRuntime {
             desk,
             display,
             text_engine,
+            source_images: SourceImageCache::with_limits(48, 12 * 1024 * 1024),
+            images: ImageTable::with_limits(384, 10 * 1024 * 1024),
             apps: Vec::new(),
             win_index: HashMap::new(),
             next_instance_id: 1,
@@ -890,6 +976,7 @@ impl MultiAppRuntime {
             last_wm_push_us: 0,
             last_telemetry_us: 0,
             wm_dirty: false,
+            last_settings: None,
         })
     }
 
@@ -919,7 +1006,18 @@ impl MultiAppRuntime {
         let mut inst =
             AppInstance::start(id, target, loaded, &self.text_engine, &self.display)?;
         inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
-        inst.paint_and_flush(&self.desk, &self.text_engine, &mut self.win_index);
+        if let Some(ref settings) = self.last_settings {
+            let _ = inst.host.send("ewok.settings.changed", settings.clone());
+            let _ = inst.pump();
+            inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
+        }
+        inst.paint_and_flush(
+            &self.desk,
+            &self.text_engine,
+            &mut self.source_images,
+            &mut self.images,
+            &mut self.win_index,
+        );
 
         let dt_us = time_us().saturating_sub(t0);
         inst.cpu_us_total = inst.cpu_us_total.saturating_add(dt_us);
@@ -955,9 +1053,39 @@ impl MultiAppRuntime {
                     let _ = app.pump();
                     app.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
                 }
-                app.paint_and_flush(&self.desk, &self.text_engine, &mut self.win_index);
+                app.paint_and_flush(
+                    &self.desk,
+                    &self.text_engine,
+                    &mut self.source_images,
+                    &mut self.images,
+                    &mut self.win_index,
+                );
                 let dt = time_us().saturating_sub(t0);
                 app.cpu_us_total = app.cpu_us_total.saturating_add(dt);
+            }
+
+            // 2b. Tick live `CAPTURE_FRAME` preview overlays (zero-overhead when unused).
+            let mut capture_wait_ms: Option<i32> = None;
+            let now_cap = time_us();
+            for app in &mut self.apps {
+                for slot in app.slots.values_mut() {
+                    if !slot.shown {
+                        continue;
+                    }
+                    let Some(ref mut cp) = slot.capture_preview else {
+                        continue;
+                    };
+                    let iv_ms = (cp.interval_us / 1000).clamp(8, 100) as i32;
+                    let due = now_cap.saturating_sub(cp.last_us) >= cp.interval_us;
+                    if due {
+                        cp.last_us = now_cap;
+                    }
+                    if due {
+                        slot.dirty = true;
+                        slot.flush(&self.desk, &self.images);
+                    }
+                    capture_wait_ms = Some(capture_wait_ms.map_or(iv_ms, |c| c.min(iv_ms)));
+                }
             }
 
             // 3. Push throttled `ewok.wm.windows` updates to subscribed apps.
@@ -994,6 +1122,9 @@ impl MultiAppRuntime {
 
             // 6. Wait for the next `deskd` event (bounded by timer wakeup or IPC poll).
             let mut wait_ms = if self.wm_dirty { 50 } else if self.daemon_mode { 100 } else { 250 };
+            if let Some(c_ms) = capture_wait_ms {
+                wait_ms = wait_ms.min(c_ms);
+            }
             if let Some(dl) = next_wakeup {
                 let rem = dl.saturating_duration_since(Instant::now());
                 let rem_ms = rem.as_millis().min(i32::MAX as u128) as i32;
@@ -1029,15 +1160,20 @@ impl MultiAppRuntime {
         let mut pending_launches: Vec<(String, Option<String>)> = Vec::new();
         let mut bg_updates: Vec<(usize, String, Option<Value>)> = Vec::new();
         let mut broadcasts: Vec<(String, Value)> = Vec::new();
+        let mut refresh_display = false;
 
         for (idx, app) in self.apps.iter_mut().enumerate() {
             let caller_win_id = app.primary_desk_win_id();
             let caller_inst_id = app.instance_id;
             while let Ok(req) = app.services_rx.try_recv() {
+                let target_win_id = match req.call.data().get("window").and_then(Value::as_str) {
+                    Some(name) if !name.is_empty() => app.desk_win_id_for_name(name),
+                    _ => caller_win_id,
+                };
                 let outcome = dispatch_service(
                     &self.desk,
                     &self.display,
-                    caller_win_id,
+                    target_win_id,
                     caller_inst_id,
                     &req,
                 );
@@ -1066,12 +1202,41 @@ impl MultiAppRuntime {
                         RuntimeAction::BroadcastEvent { name, payload } => {
                             broadcasts.push((name, payload));
                         }
+                        RuntimeAction::SetCapturePreview { preview } => {
+                            let clearing = preview.is_none();
+                            if let Some(slot) = app.slots.values_mut().next() {
+                                slot.capture_preview = preview;
+                                slot.dirty = true;
+                            }
+                            if clearing {
+                                crate::desk_ffi::release_capture_shm();
+                            }
+                        }
+                        RuntimeAction::RefreshDisplay => {
+                            refresh_display = true;
+                        }
                     }
                 }
             }
         }
 
+        if refresh_display {
+            self.refresh_display();
+        }
+
         for (name, payload) in broadcasts {
+            if name == "ewok.settings.changed" {
+                match (&mut self.last_settings, &payload) {
+                    (Some(Value::Object(dst)), Value::Object(src)) => {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    _ => {
+                        self.last_settings = Some(payload.clone());
+                    }
+                }
+            }
             for app in &self.apps {
                 let _ = app.host.send(&name, payload.clone());
             }
@@ -1079,7 +1244,7 @@ impl MultiAppRuntime {
 
         for (idx, win_id, spec) in bg_updates {
             if let Some(app) = self.apps.get_mut(idx) {
-                app.set_surface_background(&self.desk, &win_id, spec);
+                app.set_surface_background(&self.desk, &self.images, &win_id, spec);
             }
         }
 
@@ -1091,6 +1256,7 @@ impl MultiAppRuntime {
     }
 
     fn push_wm_windows(&mut self) {
+        let scale = display_scale(&self.display);
         let mut cache: HashMap<u32, Value> = HashMap::new();
         for app in &self.apps {
             if !app.wm_subscribed {
@@ -1098,7 +1264,7 @@ impl MultiAppRuntime {
             }
             let list = cache
                 .entry(app.wm_filter)
-                .or_insert_with(|| build_wm_windows_json(&self.desk, app.wm_filter));
+                .or_insert_with(|| build_wm_windows_json(&self.desk, app.wm_filter, scale));
             let _ = app
                 .host
                 .send("ewok.wm.windows", json!({ "windows": list.clone() }));
@@ -1107,10 +1273,14 @@ impl MultiAppRuntime {
 
     fn reap_ended_apps(&mut self) -> bool {
         let mut reaped = false;
+        let mut had_capture = false;
         let mut i = 0;
         while i < self.apps.len() {
             if self.apps[i].ended {
                 let mut dead = self.apps.remove(i);
+                if dead.slots.values().any(|s| s.capture_preview.is_some()) {
+                    had_capture = true;
+                }
                 klog_line(&format!(
                     "nsh: app '{}' (inst={}) stopped, freeing resources",
                     dead.app_id, dead.instance_id
@@ -1120,6 +1290,14 @@ impl MultiAppRuntime {
             } else {
                 i += 1;
             }
+        }
+        if had_capture
+            && !self
+                .apps
+                .iter()
+                .any(|a| a.slots.values().any(|s| s.capture_preview.is_some()))
+        {
+            crate::desk_ffi::release_capture_shm();
         }
         reaped
     }
@@ -1169,6 +1347,41 @@ impl MultiAppRuntime {
         }
     }
 
+    fn refresh_display(&mut self) {
+        if let Some(d) = self.desk.display(0) {
+            self.display = d;
+            let new_scale = display_scale(&self.display);
+            for app in &mut self.apps {
+                app.viewport = (d.width.max(1), d.height.max(1));
+                app.control.set_environment(ewokos_environment_with_ui_scale(
+                    app.viewport.0,
+                    app.viewport.1,
+                    ColorScheme::Dark,
+                    new_scale,
+                ));
+                app.sync_display(&self.display);
+                app.emit_connected(&self.display);
+                let mut roots: Vec<(NodeId, (u32, u32))> = Vec::new();
+                for surface in app.surfaces.iter_mut() {
+                    surface.last_frame = None;
+                    roots.push((surface.root, surface.size));
+                }
+                for (root, sz) in roots {
+                    if root == ROOT_ID {
+                        app.control.resize(points(sz));
+                    } else {
+                        app.control.set_root_size(root, points(sz), EdgeInsets::default());
+                    }
+                }
+                for slot in app.slots.values_mut() {
+                    slot.invalidate_frame();
+                }
+                app.mark_dirty();
+            }
+            self.wm_dirty = true;
+        }
+    }
+
     fn handle_desk_event(&mut self, ev: EwokDeskEvent) {
         match ev.kind {
             evt::WIN_INFO => {
@@ -1176,12 +1389,7 @@ impl MultiAppRuntime {
                 return;
             }
             evt::DISPLAY_CHANGED => {
-                if let Some(d) = self.desk.display(0) {
-                    self.display = d;
-                    for app in &self.apps {
-                        app.emit_connected(&self.display);
-                    }
-                }
+                self.refresh_display();
                 return;
             }
             _ => {}
@@ -1197,7 +1405,7 @@ impl MultiAppRuntime {
         match ev.kind {
             evt::FRAME_DONE => {
                 if let Some(slot) = app.slots.get_mut(&sid) {
-                    slot.on_frame_done(&self.desk, &app.images);
+                    slot.on_frame_done(&self.desk, &self.images);
                 }
             }
             evt::WIN_CONFIGURE => {
@@ -1332,6 +1540,13 @@ impl MultiAppRuntime {
                 } else {
                     PointerAction::Up
                 };
+                let slot_win_id = slot.conf.win_id;
+                let slot_role = slot.role;
+                let widget_movable = app
+                    .surfaces
+                    .by_sid(sid)
+                    .map(|s| s.attributes.movable.unwrap_or(true))
+                    .unwrap_or(true);
                 if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
                     && let Ok(mut t) = app.tree.lock()
                 {
@@ -1345,6 +1560,14 @@ impl MultiAppRuntime {
                         desk_button_to_wire(ev.u0),
                         WireModifiers(ev.u2),
                     );
+                }
+                if pressed
+                    && ev.u0 == input::BTN_LEFT
+                    && slot_role == Role::Widget
+                    && widget_movable
+                    && !app.input.last_down_interactive()
+                {
+                    self.desk.interactive_move(slot_win_id);
                 }
             }
             evt::POINTER_AXIS => {
@@ -1472,10 +1695,23 @@ fn load_shared_font() -> EwokTextEngine {
 fn role_layer(role: Role) -> u8 {
     match role {
         Role::Desktop => 0,
-        Role::Normal | Role::Dialog => 1,
-        Role::Panel => 2,
-        Role::Popup => 3,
-        Role::Overlay => 4,
+        Role::Widget => 1,
+        Role::Normal | Role::Dialog => 2,
+        Role::Panel => 3,
+        Role::Popup => 4,
+        Role::Overlay => 5,
+    }
+}
+
+/// Scales a logical length (`pt`) to physical pixels (`px`), snapping to
+/// `snap_target` when within 1 px so full-width/height panels & desktops never
+/// show a fractional rounding seam at `1.5x` scale.
+fn scale_len_snapped(logical: f32, scale: f32, snap_target: u32) -> u32 {
+    let px = (logical * scale).round().max(1.0) as u32;
+    if snap_target > 0 && px.abs_diff(snap_target) <= 1 {
+        snap_target
+    } else {
+        px
     }
 }
 

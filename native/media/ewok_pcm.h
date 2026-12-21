@@ -171,6 +171,13 @@ static inline uint64_t ewok_now_ms(void) {
     return kernel_tic_ms(0);
 }
 
+static inline uint64_t ewok_now_us(void) {
+    uint64_t ns = 0;
+    if (kernel_tic_nsec(&ns) == 0)
+        return ns / 1000ull;
+    return kernel_tic_ms(0) * 1000ull;
+}
+
 /* ---- Zero-copy SHM control & status channel (avoids /tmp ramfsd churn) --- */
 #define EWOK_SUB_CTL_MAGIC 0x44535542u /* "DSUB" */
 #define EWOK_SUB_CTL_SIZE  4096u

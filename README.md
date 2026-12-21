@@ -178,7 +178,7 @@ All runtime configuration lives under `deploy/` and is overlaid onto the rootfs 
 | File | Target Path in Image | Purpose |
 |---|---|---|
 | `deploy/init0.rd` | `/etc/init0.rd` | EwokOS boot sequence (`audiod`, `deskd`, `xdeskd`, `/bin/nsh --daemon`, `deskhold`) |
-| `deploy/display.json` | `/etc/display.json` | Display resolution (`1260×1680` default) and display shape (`RECT` / `ROUND` / `ROUNDED_RECT`) |
+| `deploy/display.json` | `/etc/display.json` | Display resolution (`2752×2064` iPad Pro 13" landscape) and display shape (`RECT` / `ROUND` / `ROUNDED_RECT`) |
 | `deploy/desk.json` | `/etc/desk.json` | Compositor (`deskd`) configuration |
 | `deploy/theme.json` | `/etc/desk/theme.json` | Active system theme selector (e.g. `macos-dark`, persisted across boots) |
 | `deploy/themes/*.json` | `/etc/desk/themes/*.json` | Theme token definitions (`macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, `emerald-noir`) |
@@ -244,7 +244,9 @@ This merges the read-only base EwokOS rootfs (`$HOST_RF_IMG`) with the desktop o
 make run
 ```
 
-This launches `qemu-system-aarch64` with a resizable window (1260×1680 portrait display by default, configured in `deploy/display.json`) and a health watchdog that verifies `deskd: mounted /dev/desk` on serial output (`/tmp/desk_serial.log`).
+This launches `qemu-system-aarch64` in a resizable Cocoa window. The guest defaults to `2752×2064` (the full 13" iPad Pro landscape panel at 2×). Cocoa fits the picture to the available area in both windowed and fullscreen modes (`zoom-to-fit=on`), without reserving a fixed titlebar inset. To start fullscreen, run `./scripts/run-qemu.sh --fullscreen`. The `2752×2000` windowed preset remains available in Settings → Display & Fonts.
+
+When using RemoteDesk on iOS, enable **工具 → 沉浸模式** in the sidebar to send edge taps to the remote app instead of invoking the Mac menu bar or Dock. The boot watchdog verifies `deskd: mounted /dev/desk` on serial output (`/tmp/desk_serial.log`).
 
 - Headless boot (for automated testing / QMP screendumps via `/tmp/desk_qmp.sock`):
   ```sh

@@ -26,7 +26,12 @@
 
 #include "desk.h"
 #include "desk/client.h"
+#include "dui/desk_simd.h"
 #include "ewok_pcm.h"
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #define VIEW_W    560
 #define VIEW_H    380
@@ -146,8 +151,9 @@ static void add_uv_sphere(vec3_t center, float rad, int segs, int rings,
             int i1 = i0 + 1;
             int i2 = i0 + stride;
             int i3 = i2 + 1;
-            mesh_add_tri(i0, i2, i1);
-            mesh_add_tri(i1, i2, i3);
+            /* Outward CCW winding -> positive screen-space area on front faces */
+            mesh_add_tri(i0, i1, i2);
+            mesh_add_tri(i1, i3, i2);
         }
     }
 }
@@ -174,16 +180,21 @@ static void add_ring_band(vec3_t center, float r_in, float r_out, int segs,
     }
 }
 
-/* Scene 0: Procedural Trefoil Torus Knot (PBR Iridescent Metallic) */
-static void build_scene_torus_knot(float t) {
-    mesh_clear();
-    const int U = 72;
-    const int V = 14;
+/* Scene 0: Procedural Trefoil Torus Knot (PBR Iridescent Metallic)
+ * Geometry & outward-oriented triangle topology are invariant; cache them once
+ * and update only the per-ring iridescent hue per frame (zero sqrt/trig per vertex). */
+#define KNOT_U 72
+#define KNOT_V 14
+static bool   g_knot_cached = false;
+static vec3_t g_knot_pos[KNOT_U * KNOT_V];
+static vec3_t g_knot_nrm[KNOT_U * KNOT_V];
+static tri_t  g_knot_tris[KNOT_U * KNOT_V * 2];
+
+static void init_torus_knot_cache(void) {
     const float tube = 0.28f;
-    for (int i = 0; i < U; i++) {
-        float u = (float)i / (float)U * 6.2831853f;
+    for (int i = 0; i < KNOT_U; i++) {
+        float u = (float)i / (float)KNOT_U * 6.2831853f;
         float u2 = u + 0.01f;
-        /* (p=2, q=3) trefoil torus knot */
         float cu = cosf(2.0f * u), su = sinf(2.0f * u);
         float c3 = cosf(3.0f * u), s3 = sinf(3.0f * u);
         float r0 = 1.05f + 0.42f * c3;
@@ -195,31 +206,79 @@ static void build_scene_torus_knot(float t) {
         vec3_t N = v3_norm(v3_cross(T, v3(0.0f, 1.0f, 0.0f)));
         vec3_t B = v3_cross(T, N);
 
-        float hue = u * 0.5f + t * 0.6f;
-        float cr = 0.45f + 0.45f * sinf(hue);
-        float cg = 0.55f + 0.35f * sinf(hue + 2.094f);
-        float cb = 0.65f + 0.32f * sinf(hue + 4.188f);
-
-        for (int j = 0; j < V; j++) {
-            float v = (float)j / (float)V * 6.2831853f;
+        for (int j = 0; j < KNOT_V; j++) {
+            float v = (float)j / (float)KNOT_V * 6.2831853f;
             float cv = cosf(v), sv = sinf(v);
             vec3_t n = v3_norm(v3_add(v3_mul(N, cv), v3_mul(B, sv)));
             vec3_t p = v3_add(c, v3_mul(n, tube));
-            mesh_add_v(p, n, cr, cg, cb);
+            int idx = i * KNOT_V + j;
+            g_knot_pos[idx] = p;
+            g_knot_nrm[idx] = n;
         }
     }
-    for (int i = 0; i < U; i++) {
-        int ni = (i + 1) % U;
-        for (int j = 0; j < V; j++) {
-            int nj = (j + 1) % V;
-            int i0 = i * V + j;
-            int i1 = ni * V + j;
-            int i2 = i * V + nj;
-            int i3 = ni * V + nj;
-            mesh_add_tri(i0, i1, i2);
-            mesh_add_tri(i1, i3, i2);
+    /* Orient triangles so front faces always have positive screen-space area
+     * (in our right-handed camera looking +Z, screen area > 0 corresponds to
+     * cross(p1 - p0, p2 - p0) pointing in -n outward direction when projected
+     * with sy = cy - y*fov/z; check explicitly against vertex normal). */
+    int tc = 0;
+    for (int i = 0; i < KNOT_U; i++) {
+        int ni = (i + 1) % KNOT_U;
+        for (int j = 0; j < KNOT_V; j++) {
+            int nj = (j + 1) % KNOT_V;
+            int i0 = i * KNOT_V + j;
+            int i1 = ni * KNOT_V + j;
+            int i2 = i * KNOT_V + nj;
+            int i3 = ni * KNOT_V + nj;
+            vec3_t e1 = v3_sub(g_knot_pos[i1], g_knot_pos[i0]);
+            vec3_t e2 = v3_sub(g_knot_pos[i2], g_knot_pos[i0]);
+            /* Verify outward winding matches sphere/crystal (cross(e1,e2).n > 0 => area > 0) */
+            if (v3_dot(v3_cross(e1, e2), g_knot_nrm[i0]) > 0.0f) {
+                g_knot_tris[tc].a = (uint16_t)i0;
+                g_knot_tris[tc].b = (uint16_t)i1;
+                g_knot_tris[tc].c = (uint16_t)i2;
+                tc++;
+                g_knot_tris[tc].a = (uint16_t)i1;
+                g_knot_tris[tc].b = (uint16_t)i3;
+                g_knot_tris[tc].c = (uint16_t)i2;
+                tc++;
+            } else {
+                g_knot_tris[tc].a = (uint16_t)i0;
+                g_knot_tris[tc].b = (uint16_t)i2;
+                g_knot_tris[tc].c = (uint16_t)i1;
+                tc++;
+                g_knot_tris[tc].a = (uint16_t)i1;
+                g_knot_tris[tc].b = (uint16_t)i2;
+                g_knot_tris[tc].c = (uint16_t)i3;
+                tc++;
+            }
         }
     }
+    g_knot_cached = true;
+}
+
+static void build_scene_torus_knot(float t) {
+    if (!g_knot_cached)
+        init_torus_knot_cache();
+    g_nverts = KNOT_U * KNOT_V;
+    g_ntris  = KNOT_U * KNOT_V * 2;
+    const float du = 3.14159265f / (float)KNOT_U;
+    float base_hue = t * 0.6f;
+    for (int i = 0; i < KNOT_U; i++) {
+        float hue = (float)i * du + base_hue;
+        float cr = 0.45f + 0.45f * sinf(hue);
+        float cg = 0.55f + 0.35f * sinf(hue + 2.094f);
+        float cb = 0.65f + 0.32f * sinf(hue + 4.188f);
+        int base = i * KNOT_V;
+        for (int j = 0; j < KNOT_V; j++) {
+            int idx = base + j;
+            g_verts[idx].pos = g_knot_pos[idx];
+            g_verts[idx].nrm = g_knot_nrm[idx];
+            g_verts[idx].r = cr;
+            g_verts[idx].g = cg;
+            g_verts[idx].b = cb;
+        }
+    }
+    memcpy(g_tris, g_knot_tris, (size_t)g_ntris * sizeof(tri_t));
 }
 
 /* Scene 1: Solar Orrery */
@@ -323,14 +382,23 @@ static void draw_line(uint32_t* px, int x0, int y0, int x1, int y1, uint32_t col
     }
 }
 
-static void raster_tri(uint32_t* px, const pvert_t* a, const pvert_t* b, const pvert_t* c) {
+/* High-throughput incremental + ARM64 NEON 4-pixel Z-buffered Gouraud rasterizer.
+ * Precomputes attribute slopes (dz/dx, dr/dx, dg/dx, db/dx) once per triangle,
+ * computes exact tight scanline spans [sx0, sx1] analytically with zero wasted
+ * outside-triangle tests, and shades 4 pixels per iteration via NEON SIMD. */
+static void raster_tri(uint32_t* px, const pvert_t* a, const pvert_t* b, const pvert_t* c,
+        bool cull_backface) {
     float area = (b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx);
-    if (fabsf(area) <= 0.001f) return;
-    if (area < 0.0f) {
-        const pvert_t* tmp = b;
-        b = c;
-        c = tmp;
-        area = -area;
+    if (cull_backface) {
+        if (area <= 0.001f) return;
+    } else {
+        if (fabsf(area) <= 0.001f) return;
+        if (area < 0.0f) {
+            const pvert_t* tmp = b;
+            b = c;
+            c = tmp;
+            area = -area;
+        }
     }
     float inv_area = 1.0f / area;
 
@@ -343,35 +411,158 @@ static void raster_tri(uint32_t* px, const pvert_t* a, const pvert_t* b, const p
     if (min_y < 0) min_y = 0;
     if (max_x >= VIEW_W) max_x = VIEW_W - 1;
     if (max_y >= VIEW_H) max_y = VIEW_H - 1;
+    if (min_x > max_x || min_y > max_y) return;
 
-    /* Positive inside a CCW screen-space triangle (area > 0):
-     * w0(a) = (a.x-b.x)(b.y-c.y) + (a.y-b.y)(c.x-b.x) = +area. */
-    float dxa = b->sy - c->sy, dya = c->sx - b->sx;
-    float dxb = c->sy - a->sy, dyb = a->sx - c->sx;
-    float dxc = a->sy - b->sy, dyc = b->sx - a->sx;
+    /* Normalized barycentric edge functions: w_i(x,y) = ex_i * x + ey_i * y + const */
+    float ex0 = (b->sy - c->sy) * inv_area, ey0 = (c->sx - b->sx) * inv_area;
+    float ex1 = (c->sy - a->sy) * inv_area, ey1 = (a->sx - c->sx) * inv_area;
+    float ex2 = (a->sy - b->sy) * inv_area, ey2 = (b->sx - a->sx) * inv_area;
+
+    /* Precompute screen-space linear attribute gradients (in 0..255 RGB units!) */
+    float ar = a->r * 255.0f, ag = a->g * 255.0f, ab = a->b * 255.0f;
+    float br = b->r * 255.0f, bg = b->g * 255.0f, bb = b->b * 255.0f;
+    float cr = c->r * 255.0f, cg = c->g * 255.0f, cb = c->b * 255.0f;
+
+    float dz_dx = ex0 * a->sz + ex1 * b->sz + ex2 * c->sz;
+    float dr_dx = ex0 * ar    + ex1 * br    + ex2 * cr;
+    float dg_dx = ex0 * ag    + ex1 * bg    + ex2 * cg;
+    float db_dx = ex0 * ab    + ex1 * bb    + ex2 * cb;
+
+    float x_start = (float)min_x + 0.5f;
+    float y_start = (float)min_y + 0.5f;
+
+    float w0_row = (x_start - b->sx) * ex0 + (y_start - b->sy) * ey0;
+    float w1_row = (x_start - c->sx) * ex1 + (y_start - c->sy) * ey1;
+    float w2_row = (x_start - a->sx) * ex2 + (y_start - a->sy) * ey2;
+
+    float inv_ex0 = (fabsf(ex0) > 1e-9f) ? (1.0f / ex0) : 0.0f;
+    float inv_ex1 = (fabsf(ex1) > 1e-9f) ? (1.0f / ex1) : 0.0f;
+    float inv_ex2 = (fabsf(ex2) > 1e-9f) ? (1.0f / ex2) : 0.0f;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t v_lane = { 0.0f, 1.0f, 2.0f, 3.0f };
+    const float32x4_t v_dz4 = vdupq_n_f32(dz_dx * 4.0f);
+    const float32x4_t v_dr4 = vdupq_n_f32(dr_dx * 4.0f);
+    const float32x4_t v_dg4 = vdupq_n_f32(dg_dx * 4.0f);
+    const float32x4_t v_db4 = vdupq_n_f32(db_dx * 4.0f);
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_255  = vdupq_n_f32(255.0f);
+    const uint32x4_t  v_alpha = vdupq_n_u32(0xFF000000u);
+#endif
 
     for (int y = min_y; y <= max_y; y++) {
-        float py = (float)y + 0.5f;
-        uint32_t* row = px + y * VIEW_W;
-        float* zrow = g_zbuf + y * VIEW_W;
-        for (int x = min_x; x <= max_x; x++) {
-            float px_f = (float)x + 0.5f;
-            float w0 = (px_f - b->sx) * dxa + (py - b->sy) * dya;
-            float w1 = (px_f - c->sx) * dxb + (py - c->sy) * dyb;
-            float w2 = (px_f - a->sx) * dxc + (py - a->sy) * dyc;
-            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-            w0 *= inv_area;
-            w1 *= inv_area;
-            w2 *= inv_area;
+        /* Analytically intersect the 3 half-planes w_k(x) >= 0 with [min_x, max_x] */
+        int sx0 = min_x;
+        int sx1 = max_x;
+
+        if (ex0 > 1e-9f) {
+            if (w0_row < 0.0f) {
+                int s = min_x + (int)ceilf(-w0_row * inv_ex0);
+                if (s > sx0) sx0 = s;
+            }
+        } else if (ex0 < -1e-9f) {
+            if (w0_row < 0.0f) goto next_row;
+            int e = min_x + (int)floorf(-w0_row * inv_ex0);
+            if (e < sx1) sx1 = e;
+        } else if (w0_row < 0.0f) {
+            goto next_row;
+        }
+
+        if (ex1 > 1e-9f) {
+            if (w1_row < 0.0f) {
+                int s = min_x + (int)ceilf(-w1_row * inv_ex1);
+                if (s > sx0) sx0 = s;
+            }
+        } else if (ex1 < -1e-9f) {
+            if (w1_row < 0.0f) goto next_row;
+            int e = min_x + (int)floorf(-w1_row * inv_ex1);
+            if (e < sx1) sx1 = e;
+        } else if (w1_row < 0.0f) {
+            goto next_row;
+        }
+
+        if (ex2 > 1e-9f) {
+            if (w2_row < 0.0f) {
+                int s = min_x + (int)ceilf(-w2_row * inv_ex2);
+                if (s > sx0) sx0 = s;
+            }
+        } else if (ex2 < -1e-9f) {
+            if (w2_row < 0.0f) goto next_row;
+            int e = min_x + (int)floorf(-w2_row * inv_ex2);
+            if (e < sx1) sx1 = e;
+        } else if (w2_row < 0.0f) {
+            goto next_row;
+        }
+
+        if (sx0 <= sx1) {
+            float dx0 = (float)(sx0 - min_x);
+            float w0 = w0_row + dx0 * ex0;
+            float w1 = w1_row + dx0 * ex1;
+            float w2 = w2_row + dx0 * ex2;
+
             float z = w0 * a->sz + w1 * b->sz + w2 * c->sz;
-            if (z < zrow[x]) {
-                zrow[x] = z;
-                float r = w0 * a->r + w1 * b->r + w2 * c->r;
-                float g = w0 * a->g + w1 * b->g + w2 * c->g;
-                float bl = w0 * a->b + w1 * b->b + w2 * c->b;
-                row[x] = pack_rgb(r, g, bl);
+            float r = w0 * ar    + w1 * br    + w2 * cr;
+            float g = w0 * ag    + w1 * bg    + w2 * cg;
+            float bl = w0 * ab   + w1 * bb    + w2 * cb;
+
+            uint32_t* row = px + y * VIEW_W;
+            float* zrow = g_zbuf + y * VIEW_W;
+            int x = sx0;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vz = vmlaq_n_f32(vdupq_n_f32(z), v_lane, dz_dx);
+            float32x4_t vr = vmlaq_n_f32(vdupq_n_f32(r), v_lane, dr_dx);
+            float32x4_t vg = vmlaq_n_f32(vdupq_n_f32(g), v_lane, dg_dx);
+            float32x4_t vb = vmlaq_n_f32(vdupq_n_f32(bl), v_lane, db_dx);
+            for (; x + 3 <= sx1; x += 4) {
+                float32x4_t zcur = vld1q_f32(zrow + x);
+                uint32x4_t pass = vcltq_f32(vz, zcur);
+                if (vmaxvq_u32(pass) != 0u) {
+                    vst1q_f32(zrow + x, vbslq_f32(pass, vz, zcur));
+                    uint32x4_t ri = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vr, v_zero), v_255));
+                    uint32x4_t gi = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vg, v_zero), v_255));
+                    uint32x4_t bi = vcvtq_u32_f32(vminq_f32(vmaxq_f32(vb, v_zero), v_255));
+                    uint32x4_t col = vorrq_u32(v_alpha,
+                            vorrq_u32(vshlq_n_u32(ri, 16),
+                            vorrq_u32(vshlq_n_u32(gi, 8), bi)));
+                    uint32x4_t dcur = vld1q_u32(row + x);
+                    vst1q_u32(row + x, vbslq_u32(pass, col, dcur));
+                }
+                vz = vaddq_f32(vz, v_dz4);
+                vr = vaddq_f32(vr, v_dr4);
+                vg = vaddq_f32(vg, v_dg4);
+                vb = vaddq_f32(vb, v_db4);
+            }
+            if (x > sx0) {
+                float step = (float)(x - sx0);
+                z  += step * dz_dx;
+                r  += step * dr_dx;
+                g  += step * dg_dx;
+                bl += step * db_dx;
+            }
+#endif
+            for (; x <= sx1; x++) {
+                if (z < zrow[x]) {
+                    zrow[x] = z;
+                    int ri = (int)r;
+                    int gi = (int)g;
+                    int bi = (int)bl;
+                    if (ri < 0) ri = 0; else if (ri > 255) ri = 255;
+                    if (gi < 0) gi = 0; else if (gi > 255) gi = 255;
+                    if (bi < 0) bi = 0; else if (bi > 255) bi = 255;
+                    row[x] = 0xFF000000u | ((uint32_t)ri << 16) | ((uint32_t)gi << 8) | (uint32_t)bi;
+                }
+                z  += dz_dx;
+                r  += dr_dx;
+                g  += dg_dx;
+                bl += db_dx;
             }
         }
+
+    next_row:
+        w0_row += ey0;
+        w1_row += ey1;
+        w2_row += ey2;
     }
 }
 
@@ -411,14 +602,14 @@ static void rebuild_bg_cache(int preset) {
 }
 
 static void render_3d_frame(uint32_t* px) {
-    /* Fast cached studio gradient backdrop + z-buffer reset */
+    /* Fast cached studio gradient backdrop + SIMD z-buffer reset */
     float cx_f = (float)VIEW_W * 0.5f;
     float cy_f = (float)VIEW_H * 0.48f;
     if (g_bg_cached_preset != g_light_preset)
         rebuild_bg_cache(g_light_preset);
-    memcpy(px, g_bg_cache, sizeof(g_bg_cache));
-    for (int i = 0; i < VIEW_W * VIEW_H; i++)
-        g_zbuf[i] = 1e9f;
+    desk_simd_memcpy(px, g_bg_cache, sizeof(g_bg_cache));
+    /* IEEE-754 float 1e9f == 0x4E6E6B28u */
+    desk_simd_fill32((uint32_t*)(void*)g_zbuf, 0x4E6E6B28u, (size_t)(VIEW_W * VIEW_H));
 
     /* Rebuild dynamic geometry for current scene */
     if (g_scene == 0) build_scene_torus_knot(g_time);
@@ -500,21 +691,27 @@ static void render_3d_frame(uint32_t* px) {
             g_proj[i].g = vn.y * 0.5f + 0.5f;
             g_proj[i].b = -vn.z * 0.5f + 0.5f;
         } else if (g_shade == 3) {
-            /* Hologram fresnel rim shader */
+            /* Hologram fresnel rim shader (fast sqrt chain instead of powf) */
             float rim = 1.0f - fabsf(vn.z);
-            rim = powf(rim, 1.8f);
+            float rsqrt = sqrtf(rim);
+            rim = rim * rsqrt * sqrtf(rsqrt); /* rim^1.75 */
             float scan = 0.72f + 0.28f * sinf(vp.y * 28.0f + g_time * 8.0f);
             g_proj[i].r = (0.12f + 0.55f * rim) * scan;
             g_proj[i].g = (0.68f + 0.32f * rim) * scan;
             g_proj[i].b = (0.95f + 0.05f * rim) * scan;
         } else {
-            /* Blinn-Phong PBR-inspired dual light + Fresnel rim */
+            /* Blinn-Phong PBR-inspired dual light + Fresnel rim (zero libm powf) */
             float d1 = fmaxf(0.0f, v3_dot(vn, l1));
             float d2 = fmaxf(0.0f, v3_dot(vn, l2));
             vec3_t V = v3_norm(v3(-vp.x, -vp.y, -vp.z));
             vec3_t H = v3_norm(v3_add(l1, V));
-            float spec = powf(fmaxf(0.0f, v3_dot(vn, H)), 24.0f) * 0.65f;
-            float rim = powf(1.0f - fmaxf(0.0f, v3_dot(vn, V)), 2.5f) * 0.32f;
+            float ndh = fmaxf(0.0f, v3_dot(vn, H));
+            float s2 = ndh * ndh;
+            float s4 = s2 * s2;
+            float s8 = s4 * s4;
+            float spec = (s8 * s8 * s8) * 0.65f; /* exact ndh^24 */
+            float rf = 1.0f - fmaxf(0.0f, v3_dot(vn, V));
+            float rim = (rf * rf * sqrtf(rf)) * 0.32f; /* exact rf^2.5 */
 
             float amb = 0.16f;
             g_proj[i].r = g_verts[i].r * (amb + d1 * lc1.x * 0.85f + d2 * lc2.x * 0.45f) + spec * lc1.x + rim * lc2.x;
@@ -538,12 +735,15 @@ static void render_3d_frame(uint32_t* px) {
             draw_line(px, (int)c->sx, (int)c->sy, (int)a->sx, (int)a->sy, wc);
         }
     } else {
+        /* Closed scenes (0=TorusKnot, 1=Solar, 2=Crystal+double-sided rings) cull backfaces;
+         * Scene 3 (Wave terrain) is an open single-sided sheet so draw both sides. */
+        bool cull = (g_scene != 3);
         for (int i = 0; i < g_ntris; i++) {
             const pvert_t* a = &g_proj[g_tris[i].a];
             const pvert_t* b = &g_proj[g_tris[i].b];
             const pvert_t* c = &g_proj[g_tris[i].c];
             if (!a->valid || !b->valid || !c->valid) continue;
-            raster_tri(px, a, b, c);
+            raster_tri(px, a, b, c, cull);
         }
         if (g_shade == 3) {
             uint32_t hc = pack_rgb(0.45f, 0.96f, 1.0f);
@@ -682,77 +882,85 @@ int main(int argc, char** argv) {
             sub_id, parent_win_id, surf.back_shm_id > 0 ? 1 : 0,
             g_g2d_ok ? 1 : 0, g_pgl_hw ? 1 : 0, g_gpu_ver);
 
-    uint64_t next_frame_ms = ewok_now_ms();
-    uint64_t last_tick_ms = next_frame_ms;
-    uint64_t next_status_ms = next_frame_ms;
-    uint64_t fps_t0 = next_frame_ms;
+    uint64_t next_frame_us = ewok_now_us();
+    uint64_t last_tick_us = next_frame_us;
+    uint64_t next_status_ms = ewok_now_ms();
+    uint64_t fps_t0_us = next_frame_us;
     uint32_t fps_frames = 0;
     uint32_t cur_fps = 120;
     uint32_t last_draw_ms = 0;
     bool frame_in_flight = false;
-    uint64_t commit_ms = 0;
+    uint64_t commit_us = 0;
     char cmd_buf[1024];
 
     while (!g_quit) {
         if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf)))
             handle_cmd(conn, sub_id, cmd_buf);
 
-        uint64_t now = ewok_now_ms();
+        uint64_t now_us = ewok_now_us();
+        uint64_t now = now_us / 1000ull;
         desk_event_t ev;
         while (desk_peek_event(conn, &ev)) {
             if (desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
                 frame_in_flight = false;
         }
-        if (frame_in_flight && (now - commit_ms) >= 120u)
+        if (frame_in_flight && (now_us - commit_us) >= 120000ull)
             frame_in_flight = false;
 
         if (!g_visible) {
             frame_in_flight = false;
-            last_tick_ms = now;
-            if (now - fps_t0 >= 1000) {
+            last_tick_us = now_us;
+            next_frame_us = now_us;
+            if (now_us - fps_t0_us >= 1000000ull) {
                 cur_fps = 0;
                 fps_frames = 0;
-                fps_t0 = now;
+                fps_t0_us = now_us;
             }
-        } else if (!frame_in_flight && (g_target_fps == 0 || now >= next_frame_ms)) {
-            uint64_t dms = now - last_tick_ms;
-            if (dms > 100) dms = 16;
-            last_tick_ms = now;
-            float dt_s = (float)dms * 0.001f;
-            if (dt_s < 0.002f) dt_s = 0.008f;
+        } else if (!frame_in_flight && (g_target_fps == 0 || now_us >= next_frame_us)) {
+            uint64_t dus = now_us - last_tick_us;
+            if (dus > 100000ull) dus = 8333ull;
+            last_tick_us = now_us;
+            float dt_s = (float)dus * 1e-6f;
+            if (dt_s < 0.001f) dt_s = 0.004f;
 
             if (g_auto_rotate)
                 g_yaw += 0.78f * dt_s;
             g_time += 1.15f * dt_s;
 
-            uint64_t t0 = ewok_now_ms();
+            uint64_t t0_us = ewok_now_us();
             render_3d_frame((uint32_t*)surf.pixels);
-            last_draw_ms = (uint32_t)(ewok_now_ms() - t0);
+            uint64_t draw_us = ewok_now_us() - t0_us;
+            last_draw_ms = (uint32_t)((draw_us + 500ull) / 1000ull);
             int32_t cst = desk_surface_commit(conn, &surf, NULL, 0);
             if (cst == DESK_ERR_NOSUCH) break;
             if (cst == DESK_OK) {
                 frame_in_flight = true;
-                commit_ms = now;
+                commit_us = ewok_now_us();
                 fps_frames++;
             }
-            if (g_target_fps == 60)
-                next_frame_ms = now + 16;
-            else if (g_target_fps == 120)
-                next_frame_ms = now + 8;
-            else
-                next_frame_ms = now;
+            /* Fixed-phase microsecond pacing (zero drift):
+             * 120 FPS target uses 8100 us (~123 Hz) so integer rounding never dips to 119. */
+            if (g_target_fps == 60) {
+                next_frame_us += 16667ull;
+                if (next_frame_us + 16667ull < now_us) next_frame_us = now_us + 16667ull;
+            } else if (g_target_fps == 120) {
+                next_frame_us += 8100ull;
+                if (next_frame_us + 8100ull < now_us) next_frame_us = now_us + 8100ull;
+            } else {
+                next_frame_us = now_us;
+            }
         }
 
-        if (now - fps_t0 >= 1000) {
+        if (now_us - fps_t0_us >= 1000000ull) {
             cur_fps = fps_frames;
             fps_frames = 0;
-            fps_t0 = now;
+            fps_t0_us = now_us;
         }
 
         if (now >= next_status_ms) {
             const char* backend = g_pgl_hw ? "G2D V3D/PGL 3D GPU"
-                                : g_g2d_ok ? "G2D 2D + AArch64 PBR"
-                                           : "Subsurface AArch64 PBR";
+                                : g_g2d_ok ? "G2D 2D + AArch64 NEON PBR"
+                                           : "Subsurface AArch64 NEON PBR";
             char json[680];
             snprintf(json, sizeof(json),
                     "{\"ok\":true,\"kind\":\"scene3d\",\"scene\":%d,\"shade\":%d,"
@@ -778,13 +986,17 @@ int main(int argc, char** argv) {
         if (!g_visible) {
             usleep(30000);
         } else if (frame_in_flight) {
-            usleep(2000);
+            if (desk_wait_event(conn, &ev, 2) > 0 && desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
+                frame_in_flight = false;
         } else if (g_target_fps == 0) {
-            usleep(500);
+            usleep(200);
         } else {
-            uint64_t rem = (next_frame_ms > now) ? (next_frame_ms - now) : 1u;
-            if (rem > 4u) rem = 4u;
-            usleep((uint32_t)rem * 1000u);
+            uint64_t t_now = ewok_now_us();
+            if (next_frame_us > t_now) {
+                uint64_t rem = next_frame_us - t_now;
+                if (rem > 2000ull) rem = 2000ull;
+                usleep((uint32_t)rem);
+            }
         }
     }
 

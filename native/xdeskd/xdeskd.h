@@ -34,6 +34,7 @@ extern "C" {
 
 #define XDESKD_MAX_WINS          64
 #define XDESKD_COMMIT_TIMEOUT_MS 200u
+#define XDESKD_RESIZE_TIMEOUT_MS 500u
 #define XDESKD_CLICK_SLOP_PX     6
 #define XDESKD_DBLCLICK_MS       380u
 
@@ -46,13 +47,25 @@ typedef struct xbridge_win {
     int32_t xinfo_shm_id;       /* shm id of client-created xinfo_t */
     xinfo_t* xinfo;             /* shmat() mapping of xinfo_t */
 
-    /* Desk compositor resources (zero-copy: xinfo->ws_g_shm_id == surf.shm_id) */
+    /* Desk compositor resources:
+     * - Same-UID clients: zero-copy (xinfo->ws_g_shm_id == surf.shm_id, fps_async=false).
+     * - Cross-UID clients: non-blocking double-buffer (client_ws_g -> surf, fps_async=true)
+     *   because kernel sys_proc_wakeup() denies cross-UID proc_wakeup_by(). */
     desk_surface_t surf;
+    graph_t* client_ws_g;       /* non-NULL only for cross-UID fps_async clients */
+    bool cross_uid;             /* client UID differs from xdeskd UID (and xdeskd != root) */
     int32_t desk_win_id;
     desk_win_configure_t conf;
     bool mapped;                /* last desk_win_show state */
     bool in_flight;             /* waiting for DESK_EVT_FRAME_DONE */
     uint64_t commit_ms;         /* timestamp of in-flight commit */
+
+    /* Coalesced single-in-flight resize state (deskd absolute -> X relative delta) */
+    int32_t target_w;           /* latest desired width from DESK_EVT_WIN_CONFIGURE */
+    int32_t target_h;           /* latest desired height from DESK_EVT_WIN_CONFIGURE */
+    bool resize_dirty;          /* target_w/h changed since last dispatched XEVT_WIN_RESIZE */
+    bool resize_in_flight;      /* waiting for client XWIN_CNTL_UPDATE_INFO rebuild */
+    uint64_t resize_sent_ms;    /* timestamp of in-flight XEVT_WIN_RESIZE */
 
     /* Cached metadata to avoid redundant Desk IPC calls */
     char last_title[XWIN_TITLE_MAX];
@@ -100,6 +113,7 @@ xbridge_win_t* xbridge_find_by_fd(xbridge_t* b, int32_t fd, int32_t from_pid);
 xbridge_win_t* xbridge_find_by_desk_win(xbridge_t* b, int32_t desk_win_id);
 xbridge_win_t* xbridge_find_by_name(xbridge_t* b, const char* name);
 void xbridge_push_event(xbridge_t* b, xbridge_win_t* win, xevent_t* ev);
+void xbridge_dispatch_resize(xbridge_t* b, xbridge_win_t* win, uint64_t now);
 void xbridge_release_painter(xbridge_win_t* win);
 void xbridge_broadcast_theme_repaint(xbridge_t* b);
 

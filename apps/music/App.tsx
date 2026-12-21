@@ -1,9 +1,11 @@
-// Music — Pure-NSH Responsive Audio Player for EwokOS Desktop
-// Clean, quiet Apple Music–inspired dark interface over Desk Protocol v1.1 Subsurface + /dev/audio mixer.
+// Music — Apple Music–inspired macOS Audio Player for EwokOS Desktop
+// Zero-latency reactive transport controls (permanently mounted controls + optimistic state)
+// over Desk Protocol v1.1 Subsurface Swapchain + /dev/audio mixer.
 
 import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const svgUri = (body: string) =>
   `data:image/svg+xml,${encodeURIComponent(
@@ -17,30 +19,40 @@ const ICONS = {
       `<line x1="5.2" y1="8.8" x2="7.2" y2="8.8" stroke="#c8c8d0" stroke-width="1.5" stroke-linecap="round"/>` +
       `<line x1="5.2" y1="12" x2="7.2" y2="12" stroke="#c8c8d0" stroke-width="1.5" stroke-linecap="round"/>`,
   ),
-  playDark: svgUri(
-    `<path d="M8.5 5.8C8.5 5.1 9.25 4.65 9.85 5.02L19.1 10.72C19.68 11.08 19.68 11.92 19.1 12.28L9.85 17.98C9.25 18.35 8.5 17.9 8.5 17.2V5.8Z" fill="#121215"/>`,
+  play: svgUri(
+    `<path d="M8.4 5.6C8.4 4.88 9.18 4.42 9.8 4.8L19.2 10.6C19.8 10.97 19.8 11.83 19.2 12.2L9.8 18C9.18 18.38 8.4 17.92 8.4 17.2V5.6Z" fill="#121215"/>`,
   ),
-  pauseDark: svgUri(
-    `<rect x="6.5" y="5" width="3.8" height="14" rx="1.4" fill="#121215"/>` +
-      `<rect x="13.7" y="5" width="3.8" height="14" rx="1.4" fill="#121215"/>`,
+  pause: svgUri(
+    `<rect x="6.5" y="4.8" width="3.9" height="14.4" rx="1.4" fill="#121215"/>` +
+      `<rect x="13.6" y="4.8" width="3.9" height="14.4" rx="1.4" fill="#121215"/>`,
   ),
   prev: svgUri(
-    `<rect x="4.5" y="6" width="2.4" height="12" rx="1" fill="#f5f5f7"/>` +
-      `<path d="M18.8 6.4C18.8 5.75 18.1 5.35 17.55 5.7L8.4 11.3C7.88 11.62 7.88 12.38 8.4 12.7L17.55 18.3C18.1 18.65 18.8 18.25 18.8 17.6V6.4Z" fill="#f5f5f7"/>`,
+    `<rect x="4.6" y="5.8" width="2.3" height="12.4" rx="1" fill="#f5f5f7"/>` +
+      `<path d="M18.8 6.3C18.8 5.65 18.1 5.25 17.55 5.6L8.4 11.3C7.88 11.62 7.88 12.38 8.4 12.7L17.55 18.4C18.1 18.75 18.8 18.35 18.8 17.7V6.3Z" fill="#f5f5f7"/>`,
   ),
   next: svgUri(
-    `<rect x="17.1" y="6" width="2.4" height="12" rx="1" fill="#f5f5f7"/>` +
-      `<path d="M5.2 6.4C5.2 5.75 5.9 5.35 6.45 5.7L15.6 11.3C16.12 11.62 16.12 12.38 15.6 12.7L6.45 18.3C5.9 18.65 5.2 18.25 5.2 17.6V6.4Z" fill="#f5f5f7"/>`,
+    `<rect x="17.1" y="5.8" width="2.3" height="12.4" rx="1" fill="#f5f5f7"/>` +
+      `<path d="M5.2 6.3C5.2 5.65 5.9 5.25 6.45 5.6L15.6 11.3C16.12 11.62 16.12 12.38 15.6 12.7L6.45 18.4C5.9 18.75 5.2 18.35 5.2 17.7V6.3Z" fill="#f5f5f7"/>`,
   ),
   volHigh: svgUri(
     `<path d="M4.5 9.6H8.2L12.8 5.8C13.3 5.4 14 5.75 14 6.4V17.6C14 18.25 13.3 18.6 12.8 18.2L8.2 14.4H4.5C3.95 14.4 3.5 13.95 3.5 13.4V10.6C3.5 10.05 3.95 9.6 4.5 9.6Z" fill="#c8c8d0"/>` +
       `<path d="M16.8 9.2C17.85 10.25 17.85 13.75 16.8 14.8" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>` +
       `<path d="M19.3 6.8C21.3 9.2 21.3 14.8 19.3 17.2" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>`,
   ),
+  volLow: svgUri(
+    `<path d="M4.5 9.6H8.2L12.8 5.8C13.3 5.4 14 5.75 14 6.4V17.6C14 18.25 13.3 18.6 12.8 18.2L8.2 14.4H4.5C3.95 14.4 3.5 13.95 3.5 13.4V10.6C3.5 10.05 3.95 9.6 4.5 9.6Z" fill="#c8c8d0"/>` +
+      `<path d="M16.8 9.2C17.85 10.25 17.85 13.75 16.8 14.8" stroke="#c8c8d0" stroke-width="1.8" stroke-linecap="round"/>`,
+  ),
   volMute: svgUri(
     `<path d="M4.5 9.6H8.2L12.8 5.8C13.3 5.4 14 5.75 14 6.4V17.6C14 18.25 13.3 18.6 12.8 18.2L8.2 14.4H4.5C3.95 14.4 3.5 13.95 3.5 13.4V10.6C3.5 10.05 3.95 9.6 4.5 9.6Z" fill="#8e8e98"/>` +
-      `<line x1="16.5" y1="9.2" x2="21" y2="14.8" stroke="#ff6961" stroke-width="1.9" stroke-linecap="round"/>` +
-      `<line x1="21" y1="9.2" x2="16.5" y2="14.8" stroke="#ff6961" stroke-width="1.9" stroke-linecap="round"/>`,
+      `<line x1="16.5" y1="9.2" x2="21" y2="14.8" stroke="#ff5f57" stroke-width="1.9" stroke-linecap="round"/>` +
+      `<line x1="21" y1="9.2" x2="16.5" y2="14.8" stroke="#ff5f57" stroke-width="1.9" stroke-linecap="round"/>`,
+  ),
+  waves: svgUri(
+    `<rect x="4" y="10" width="2.6" height="4" rx="1.3" fill="#ffffff"/>` +
+      `<rect x="8.4" y="6.5" width="2.6" height="11" rx="1.3" fill="#ffffff"/>` +
+      `<rect x="12.8" y="4" width="2.6" height="16" rx="1.3" fill="#ffffff"/>` +
+      `<rect x="17.2" y="8" width="2.6" height="8" rx="1.3" fill="#ffffff"/>`,
   ),
 } as const;
 
@@ -53,124 +65,55 @@ interface MusicUi {
   surface: string;
   control: string;
   controlHover: string;
+  controlActive: string;
   hoverSubtle: string;
+  activeSubtle: string;
   hairline: string;
   text: string;
   secondary: string;
   muted: string;
   accent: string;
-  accentHover: string;
   sliderTrack: string;
   sliderVol: string;
   playBg: string;
   playBgHover: string;
+  playBgActive: string;
   playIcon: string;
   icon: string;
+  badgeBg: string;
 }
 
-function buildMusicUi(theme: string, accent?: string): MusicUi {
-  const acc = accent && /^#[0-9a-fA-F]{6}$/.test(accent) ? accent : "#fa2d55";
-  if (theme === "apple-light") {
-    return {
-      isLight: true,
-      bg: "#ffffff",
-      sidebar: "#f3f4f7",
-      bar: "#f5f6f9",
-      stage: "#101014",
-      surface: "#e7e9ef",
-      control: "#ffffff",
-      controlHover: "#e2e5ed",
-      hoverSubtle: "#0000000c",
-      hairline: "#d8dce3",
-      text: "#1d1d1f",
-      secondary: "#515154",
-      muted: "#7c7c82",
-      accent: acc,
-      accentHover: acc,
-      sliderTrack: "#d1d5de",
-      sliderVol: "#515154",
-      playBg: "#1d1d1f",
-      playBgHover: "#333336",
-      playIcon: "#ffffff",
-      icon: "#3a3a3c",
-    };
-  }
-  if (theme === "midnight-ocean") {
-    return {
-      isLight: false,
-      bg: "#0e1526",
-      sidebar: "#121c30",
-      bar: "#131d33",
-      stage: "#090f1d",
-      surface: "#1a2742",
-      control: "#243557",
-      controlHover: "#304670",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#223352",
-      text: "#f0f7ff",
-      secondary: "#9bb3d4",
-      muted: "#6982a6",
-      accent: acc,
-      accentHover: acc,
-      sliderTrack: "#2a3d61",
-      sliderVol: "#c7daf2",
-      playBg: "#ffffff",
-      playBgHover: "#e6e6eb",
-      playIcon: "#121215",
-      icon: "#d1dceb",
-    };
-  }
-  if (theme === "emerald-noir") {
-    return {
-      isLight: false,
-      bg: "#0c1614",
-      sidebar: "#101d1a",
-      bar: "#111f1c",
-      stage: "#07100e",
-      surface: "#172b26",
-      control: "#203933",
-      controlHover: "#2a4a42",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#1f3630",
-      text: "#ecfdf5",
-      secondary: "#9abfb3",
-      muted: "#678c80",
-      accent: acc,
-      accentHover: acc,
-      sliderTrack: "#26423b",
-      sliderVol: "#cbe3db",
-      playBg: "#ffffff",
-      playBgHover: "#e6e6eb",
-      playIcon: "#121215",
-      icon: "#cde3db",
-    };
-  }
+function musicUiFromTokens(t: ThemeTokens): MusicUi {
+  const light = t["--is-light"];
   return {
-    isLight: false,
-    bg: "#161618",
-    sidebar: "#1c1c1e",
-    bar: "#19191c",
-    stage: "#101014",
-    surface: "#232326",
-    control: "#2c2c30",
-    controlHover: "#3a3a40",
-    hoverSubtle: "#ffffff0d",
-    hairline: "#2a2a2e",
-    text: "#f5f5f7",
-    secondary: "#98989f",
-    muted: "#63636a",
-    accent: acc,
-    accentHover: "#ff4569",
-    sliderTrack: "#38383f",
-    sliderVol: "#d1d1d6",
-    playBg: "#ffffff",
-    playBgHover: "#e6e6eb",
-    playIcon: "#121215",
-    icon: "#d1d1d6",
+    isLight: light,
+    bg: t["--bg-window"],
+    sidebar: t["--bg-sidebar"],
+    bar: t["--bg-titlebar"],
+    stage: t["--bg-stage"],
+    surface: t["--bg-surface"],
+    control: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    controlActive: light ? "#00000024" : "#ffffff2e",
+    hoverSubtle: t["--bg-hover"],
+    activeSubtle: light ? "#00000018" : "#ffffff24",
+    hairline: t["--border-hairline"],
+    text: t["--text-primary"],
+    secondary: t["--text-secondary"],
+    muted: t["--text-muted"],
+    accent: t["--color-accent"],
+    sliderTrack: light ? "#0000001c" : "#ffffff24",
+    sliderVol: light ? "#3a3a3c" : "#d1d1d6",
+    playBg: light ? "#1d1d1f" : "#ffffff",
+    playBgHover: light ? "#333336" : "#ececf0",
+    playBgActive: light ? "#48484c" : "#d1d1d8",
+    playIcon: light ? "#ffffff" : "#121215",
+    icon: t["--color-icon"],
+    badgeBg: light ? "#0000000e" : "#ffffff12",
   };
 }
 
-const ui = signal<MusicUi>(buildMusicUi("macos-dark"));
+const ui = signal<MusicUi>(musicUiFromTokens(resolveTokens({})));
 
 interface TrackInfo {
   name: string;
@@ -196,10 +139,15 @@ interface AudioStatus {
 }
 
 const KNOWN_META: Record<string, { title: string; artist: string }> = {
-  "01-Sleepy-Cat.mp3": { title: "Sleepy Cat", artist: "Alejandro Magana" },
-  "02-Sweet-September.mp3": { title: "Sweet September", artist: "Arulo" },
-  "03-You-Got-Jazz.mp3": { title: "You Got Jazz", artist: "Diego Nava" },
-  "04-Good-Morning.mp3": { title: "Good Morning", artist: "EwokOS Studio" },
+  "01-Sleepy-Cat-Alejandro-Magana.mp3": { title: "Sleepy Cat", artist: "Alejandro Magana" },
+  "02-Sweet-September-Arulo.mp3": { title: "Sweet September", artist: "Arulo" },
+  "03-Lo-Fi-01-Lily-J.mp3": { title: "Lo-Fi 01", artist: "Lily J" },
+  "04-Smooth-Meditation-Arulo.mp3": { title: "Smooth Meditation", artist: "Arulo" },
+  "05-You-Got-Jazz-Diego-Nava.mp3": { title: "You Got Jazz", artist: "Diego Nava" },
+  "06-Forest-Walk-Eugenio-Mininni.mp3": { title: "Forest Walk", artist: "Eugenio Mininni" },
+  "07-Hazy-After-Hours-Alejandro-Magana.mp3": { title: "Hazy After Hours", artist: "Alejandro Magana" },
+  "09-Cool-Vibes-Kevin-MacLeod.mp3": { title: "Cool Vibes", artist: "Kevin MacLeod" },
+  "10-Dreamy-Flashback-Kevin-MacLeod.mp3": { title: "Dreamy Flashback", artist: "Kevin MacLeod" },
 };
 
 const MODES = [
@@ -223,25 +171,59 @@ function prettyTrack(name: string, path: string, size: number): TrackInfo {
 }
 
 const SIDEBAR_W = 216;
-const TOP_H = 48;
-const BOTTOM_H = 96;
-const STAGE_PAD = 16;
+const TOP_H = 44;
+const BOTTOM_H = 88;
+const STAGE_PAD = 12;
 
 function App() {
   const tracks = signal<TrackInfo[]>([]);
   const currentIdx = signal(0);
-  const status = signal<AudioStatus>({});
   const subId = signal<string | null>(null);
   const showSidebar = signal(true);
-  const winSize = signal({ w: 900, h: 580 });
+  const winSize = signal({ w: 820, h: 520 });
   const lastRectKey = signal("");
 
-  const sendCmd = async (cmd: string) => {
+  // Fine-grained atomic signals so 220ms status polling NEVER destroys/remounts buttons or sliders!
+  const playing = signal(true);
+  const visMode = signal(0);
+  const volume = signal(85);
+  const savedVol = signal(85);
+  const positionMs = signal(0);
+  const durationMs = signal(0);
+  const sampleRate = signal(48000);
+  const bitrateKbps = signal(192);
+  const scrubVal = signal<number | null>(null);
+
+  const lockUntil: Record<string, number> = {};
+  const lockField = (field: string, ms = 450) => {
+    lockUntil[field] = Date.now() + ms;
+  };
+  const isLocked = (field: string) => (lockUntil[field] ?? 0) > Date.now();
+
+  const sendCmd = (cmd: string) => {
     const id = subId();
     if (!id) return;
-    try {
-      await host.call("ewok.subsurface.cmd", { id, cmd });
-    } catch {}
+    void host.call("ewok.subsurface.cmd", { id, cmd }).catch(() => {});
+  };
+
+  let lastVolSentAt = 0;
+  let pendingVolTimer: ReturnType<typeof setTimeout> | null = null;
+  const sendVolumeThrottled = (vol: number, immediate = false) => {
+    const now = Date.now();
+    if (immediate || now - lastVolSentAt >= 40) {
+      if (pendingVolTimer) {
+        clearTimeout(pendingVolTimer);
+        pendingVolTimer = null;
+      }
+      lastVolSentAt = now;
+      sendCmd(`volume ${vol}`);
+    } else if (!pendingVolTimer) {
+      pendingVolTimer = setTimeout(() => {
+        pendingVolTimer = null;
+        lastVolSentAt = Date.now();
+        sendCmd(`volume ${volume()}`);
+      }, 40);
+    }
   };
 
   const computeStageRect = (w: number, h: number, sidebar: boolean) => {
@@ -261,7 +243,7 @@ function App() {
     const key = `${r.x},${r.y},${r.w},${r.h}`;
     if (key === lastRectKey()) return;
     lastRectKey.set(key);
-    void sendCmd(`rect ${r.x} ${r.y} ${r.w} ${r.h} 1`);
+    sendCmd(`rect ${r.x} ${r.y} ${r.w} ${r.h} 1`);
   };
 
   const loadLibrary = async () => {
@@ -304,46 +286,66 @@ function App() {
     }
   };
 
-  const selectTrack = async (idx: number) => {
+  const selectTrack = (idx: number) => {
     const list = tracks();
     if (idx < 0 || idx >= list.length) return;
     currentIdx.set(idx);
-    await sendCmd(`load ${list[idx].path}`);
+    playing.set(true);
+    positionMs.set(0);
+    lockField("playing", 600);
+    lockField("pos", 600);
+    sendCmd(`load ${list[idx].path}`);
   };
 
-  const togglePlay = async () => {
-    await sendCmd(status().playing === false ? "play" : "pause");
+  const togglePlay = () => {
+    const next = !playing();
+    playing.set(next);
+    lockField("playing", 450);
+    sendCmd(next ? "play" : "pause");
   };
 
-  const stepTrack = async (delta: number) => {
+  const stepTrack = (delta: number) => {
     const list = tracks();
     if (list.length === 0) return;
-    await selectTrack((currentIdx() + delta + list.length) % list.length);
+    selectTrack((currentIdx() + delta + list.length) % list.length);
   };
 
-  const scrubVal = signal<number | null>(null);
-  const savedVol = signal(85);
+  const setMode = (id: number) => {
+    if (visMode() === id) return;
+    visMode.set(id);
+    lockField("mode", 450);
+    sendCmd(`mode ${id}`);
+  };
 
-  const seekToRatio = async (ratio: number) => {
-    const dur = status().durationMs ?? 0;
+  const seekToRatio = (ratio: number) => {
+    const dur = durationMs();
     if (dur <= 0) return;
     const ms = Math.max(0, Math.min(dur, Math.round(dur * ratio)));
-    await sendCmd(`seek ${ms}`);
+    positionMs.set(ms);
+    lockField("pos", 500);
+    sendCmd(`seek ${ms}`);
   };
 
-  const setVolume = async (vol: number) => {
+  const setVolume = (vol: number, immediate = false) => {
     const next = Math.max(0, Math.min(100, Math.round(vol)));
+    volume.set(next);
     if (next > 0) savedVol.set(next);
-    await sendCmd(`vol ${next}`);
+    lockField("vol", 500);
+    sendVolumeThrottled(next, immediate);
   };
 
-  const toggleMute = async () => {
-    const cur = status().volume ?? 85;
+  const toggleMute = () => {
+    const cur = volume();
     if (cur > 0) {
       savedVol.set(cur);
-      await sendCmd("vol 0");
+      volume.set(0);
+      lockField("vol", 500);
+      sendVolumeThrottled(0, true);
     } else {
-      await sendCmd(`vol ${Math.max(25, savedVol())}`);
+      const restored = Math.max(25, savedVol());
+      volume.set(restored);
+      lockField("vol", 500);
+      sendVolumeThrottled(restored, true);
     }
   };
 
@@ -352,32 +354,26 @@ function App() {
     syncSubsurfaceRect();
   };
 
-  const loadTheme = async () => {
-    try {
-      const [th, sh] = await Promise.all([
-        host.call("ewok.fs.read", { path: "/etc/desk/theme.json" }).catch(() => null),
-        host.call("ewok.fs.read", { path: "/etc/desk/shell.json" }).catch(() => null),
-      ]);
-      const thJson = (th as any)?.text ? JSON.parse((th as any).text) : null;
-      const shJson = (sh as any)?.text ? JSON.parse((sh as any).text) : null;
-      if (thJson?.theme || shJson?.accent) {
-        ui.set(buildMusicUi(thJson?.theme ?? "macos-dark", shJson?.accent));
-      }
-    } catch {}
+  const sliderProgress = () => {
+    const live = scrubVal();
+    if (live !== null) return live;
+    const dur = durationMs();
+    return dur > 0 ? Math.min(1000, Math.round((positionMs() * 1000) / dur)) : 0;
   };
 
+  const shownPosMs = () => {
+    const live = scrubVal();
+    const dur = durationMs();
+    return live !== null && dur > 0 ? Math.round((dur * live) / 1000) : positionMs();
+  };
+
+  createThemeStore({
+    syncBackdrop: true,
+    onChange: (tok) => ui.set(musicUiFromTokens(tok)),
+  });
+
   setTimeout(() => {
-    let curTheme = "macos-dark";
-    let curAccent: string | undefined;
-    host.on("ewok.settings.changed", (ev: any) => {
-      if (ev && typeof ev === "object") {
-        if (typeof ev.theme === "string") curTheme = ev.theme;
-        if (typeof ev.accent === "string") curAccent = ev.accent;
-        ui.set(buildMusicUi(curTheme, curAccent));
-      }
-    });
     void (async () => {
-      await loadTheme();
       const firstPath = await loadLibrary();
       await attachSubsurface(firstPath);
       syncSubsurfaceRect();
@@ -388,10 +384,36 @@ function App() {
       void (async () => {
         try {
           const st = (await host.call("ewok.subsurface.status", { id })) as AudioStatus;
-          if (st?.ok) status.set(st);
+          if (!st?.ok) return;
+          if (!isLocked("playing") && typeof st.playing === "boolean" && st.playing !== playing()) {
+            playing.set(st.playing);
+          }
+          if (!isLocked("mode") && typeof st.mode === "number" && st.mode !== visMode()) {
+            visMode.set(st.mode);
+          }
+          if (!isLocked("vol") && typeof st.volume === "number" && st.volume !== volume()) {
+            volume.set(st.volume);
+          }
+          if (
+            !isLocked("pos") &&
+            scrubVal() === null &&
+            typeof st.positionMs === "number" &&
+            st.positionMs !== positionMs()
+          ) {
+            positionMs.set(st.positionMs);
+          }
+          if (typeof st.durationMs === "number" && st.durationMs !== durationMs()) {
+            durationMs.set(st.durationMs);
+          }
+          if (typeof st.sampleRate === "number" && st.sampleRate > 0 && st.sampleRate !== sampleRate()) {
+            sampleRate.set(st.sampleRate);
+          }
+          if (typeof st.bitrateKbps === "number" && st.bitrateKbps > 0 && st.bitrateKbps !== bitrateKbps()) {
+            bitrateKbps.set(st.bitrateKbps);
+          }
         } catch {}
       })();
-    }, 200);
+    }, 220);
   }, 0);
 
   return (
@@ -415,7 +437,7 @@ function App() {
         flexDirection: "row",
       }}
     >
-      {/* Left Sidebar (Collapsible, Clean Apple Music Style) */}
+      {/* Left macOS Translucent Sidebar */}
       {() =>
         showSidebar() ? (
           <View
@@ -427,76 +449,134 @@ function App() {
               borderColor: ui().hairline,
               flexDirection: "column",
               paddingTop: 14,
-              paddingBottom: 14,
+              paddingBottom: 12,
               paddingHorizontal: 10,
             }}
           >
-            <Text
+            <View
               style={{
-                fontSize: 11,
-                fontWeight: "600",
-                color: ui().muted,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
                 paddingHorizontal: 10,
                 marginBottom: 8,
               }}
             >
-              LIBRARY
-            </Text>
+              <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted }}>
+                LIBRARY
+              </Text>
+              <Text style={{ fontSize: 13, color: ui().muted }}>
+                {() => `${tracks().length} Tracks`}
+              </Text>
+            </View>
 
-            <Scroll style={{ flex: 1 }}>
-              <View style={{ flexDirection: "column", gap: 2 }}>
+            <Scroll scrollbar={false} style={{ flex: 1 }}>
+              <View style={{ flexDirection: "column", gap: 3 }}>
                 {() =>
-                  tracks().map((t, idx) => {
-                    const active = idx === currentIdx();
-                    return (
-                      <Button
-                        key={t.path}
-                        onPress={() => void selectTrack(idx)}
-                        hoverStyle={{ backgroundColor: active ? ui().accentHover : "#ffffff0d" }}
+                  tracks().map((t, idx) => (
+                    <Button
+                      key={t.path}
+                      onPress={() => selectTrack(idx)}
+                      hoverStyle={{
+                        backgroundColor: idx === currentIdx() ? ui().accent : ui().hoverSubtle,
+                      }}
+                      activeStyle={{
+                        backgroundColor: idx === currentIdx() ? ui().accent : ui().activeSubtle,
+                        opacity: 0.86,
+                      }}
+                      style={{
+                        paddingVertical: 8,
+                        paddingHorizontal: 9,
+                        borderRadius: 9,
+                        backgroundColor: idx === currentIdx() ? ui().accent : "transparent",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                      }}
+                    >
+                      <View
                         style={{
-                          paddingVertical: 8,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: active ? ui().accent : "transparent",
-                          alignItems: "flex-start",
+                          width: 28,
+                          height: 28,
+                          borderRadius: 7,
+                          backgroundColor: idx === currentIdx() ? "#ffffff26" : ui().badgeBg,
+                          alignItems: "center",
+                          justifyContent: "center",
                         }}
                       >
-                        <View style={{ flexDirection: "column", gap: 1 }}>
-                          <Text
-                            style={{
-                              fontSize: 13,
-                              fontWeight: active ? "600" : "500",
-                              color: active ? "#ffffff" : ui().text,
-                            }}
-                          >
-                            {t.title}
-                          </Text>
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              color: active ? "#ffdbe3" : ui().secondary,
-                            }}
-                          >
-                            {t.artist}
-                          </Text>
-                        </View>
-                      </Button>
-                    );
-                  })
+                        {() =>
+                          idx === currentIdx() && playing() ? (
+                            <Image src={ICONS.waves} style={{ width: 15, height: 15, tintColor: "#ffffff" }} />
+                          ) : (
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                fontWeight: "600",
+                                color: idx === currentIdx() ? "#ffffff" : ui().secondary,
+                              }}
+                            >
+                              {`${idx + 1 < 10 ? "0" : ""}${idx + 1}`}
+                            </Text>
+                          )
+                        }
+                      </View>
+                      <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 15,
+                            fontWeight: idx === currentIdx() ? "600" : "500",
+                            color: idx === currentIdx() ? "#ffffff" : ui().text,
+                          }}
+                        >
+                          {t.title}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 13,
+                            color: idx === currentIdx() ? "#ffffffcc" : ui().secondary,
+                          }}
+                        >
+                          {t.artist}
+                        </Text>
+                      </View>
+                    </Button>
+                  ))
                 }
               </View>
             </Scroll>
+
+            {/* Subtle macOS Hardware Audio Output Footer */}
+            <View
+              style={{
+                marginTop: 8,
+                paddingTop: 10,
+                paddingHorizontal: 10,
+                borderTopWidth: 1,
+                borderColor: ui().hairline,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <Text style={{ fontSize: 13, color: ui().muted }}>Output</Text>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: ui().secondary }}>
+                {() => `${Math.round(sampleRate() / 1000)} kHz · MP3`}
+              </Text>
+            </View>
           </View>
         ) : null
       }
 
-      {/* Right Responsive Main Stage */}
+      {/* Right Main Stage */}
       <View style={{ flex: 1, height: "100%", flexDirection: "column" }}>
-        {/* Minimal Header Bar (48px) */}
+        {/* macOS Unified Toolbar Header (50px) — all buttons permanently mounted */}
         <View
           style={{
             height: TOP_H,
             paddingHorizontal: 16,
+            backgroundColor: ui().bar,
             borderBottomWidth: 1,
             borderColor: ui().hairline,
             flexDirection: "row",
@@ -504,89 +584,79 @@ function App() {
             justifyContent: "space-between",
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            {() => (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Button
+              onPress={toggleSidebar}
+              hoverStyle={{ backgroundColor: ui().controlHover }}
+              activeStyle={{ backgroundColor: ui().controlActive }}
+              style={{
+                width: 36,
+                height: 32,
+                borderRadius: 7,
+                backgroundColor: showSidebar() ? ui().control : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Image src={ICONS.sidebar} style={{ width: 16, height: 16, tintColor: ui().icon }} />
+            </Button>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={{ fontSize: 16, fontWeight: "600", color: ui().text }}>
+                {() => tracks()[currentIdx()]?.title ?? "Music"}
+              </Text>
+              <Text style={{ fontSize: 14, color: ui().muted }}>·</Text>
+              <Text style={{ fontSize: 14, color: ui().secondary }}>
+                {() => tracks()[currentIdx()]?.artist ?? "EwokOS Audio"}
+              </Text>
+            </View>
+          </View>
+
+          {/* Permanently Mounted Apple Segmented Mode Control */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              backgroundColor: ui().surface,
+              borderWidth: 1,
+              borderColor: ui().hairline,
+              borderRadius: 8,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            {MODES.map((m) => (
               <Button
-                onPress={toggleSidebar}
-                hoverStyle={{ backgroundColor: ui().controlHover }}
+                key={m.id}
+                onPress={() => setMode(m.id)}
+                hoverStyle={{
+                  backgroundColor: visMode() === m.id ? ui().controlHover : ui().hoverSubtle,
+                }}
+                activeStyle={{ backgroundColor: ui().controlActive }}
                 style={{
-                  width: 30,
-                  height: 28,
+                  height: 32,
+                  paddingHorizontal: 14,
                   borderRadius: 7,
-                  backgroundColor: showSidebar() ? ui().control : "transparent",
+                  backgroundColor: visMode() === m.id ? ui().control : "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
-                <Image src={ICONS.sidebar} style={{ width: 16, height: 16, tintColor: ui().icon }} />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: visMode() === m.id ? "600" : "500",
+                    color: visMode() === m.id ? ui().text : ui().secondary,
+                  }}
+                >
+                  {m.label}
+                </Text>
               </Button>
-            )}
-
-            {() => {
-              const cur = tracks()[currentIdx()];
-              return (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Text style={{ fontSize: 14, fontWeight: "600", color: ui().text }}>
-                    {cur ? cur.title : "Music"}
-                  </Text>
-                  {cur ? (
-                    <Text style={{ fontSize: 12, color: ui().secondary }}>
-                      {cur.artist}
-                    </Text>
-                  ) : null}
-                </View>
-              );
-            }}
+            ))}
           </View>
-
-          {/* Clean Apple Segmented Mode Control */}
-          {() => {
-            const activeMode = status().mode ?? 0;
-            return (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  backgroundColor: ui().surface,
-                  borderRadius: 8,
-                  padding: 2,
-                  gap: 2,
-                }}
-              >
-                {MODES.map((m) => {
-                  const sel = activeMode === m.id;
-                  return (
-                    <Button
-                      key={m.id}
-                      onPress={() => void sendCmd(`mode ${m.id}`)}
-                      hoverStyle={{ backgroundColor: sel ? ui().controlHover : "#ffffff0a" }}
-                      style={{
-                        height: 24,
-                        paddingHorizontal: 10,
-                        borderRadius: 6,
-                        backgroundColor: sel ? ui().control : "transparent",
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: sel ? "600" : "400",
-                          color: sel ? ui().text : ui().secondary,
-                        }}
-                      >
-                        {m.label}
-                      </Text>
-                    </Button>
-                  );
-                })}
-              </View>
-            );
-          }}
         </View>
 
-        {/* Responsive Subsurface Visualizer Frame */}
+        {/* Studio Visualizer Stage Frame */}
         <View style={{ flex: 1, padding: STAGE_PAD }}>
           <View
             style={{
@@ -599,12 +669,12 @@ function App() {
           />
         </View>
 
-        {/* Minimal Apple Transport & Scrubber Bar (96px) */}
+        {/* Apple Music Transport & Scrubber Bar (100px) — ZERO remounting on status ticks */}
         <View
           style={{
             height: BOTTOM_H,
-            paddingHorizontal: 20,
-            paddingTop: 4,
+            paddingHorizontal: 22,
+            paddingTop: 6,
             paddingBottom: 14,
             borderTopWidth: 1,
             borderColor: ui().hairline,
@@ -613,172 +683,183 @@ function App() {
             justifyContent: "space-between",
           }}
         >
-          {/* Sleek Timeline Slider (vertically centered) */}
-          {() => {
-            const st = status();
-            const dur = st.durationMs ?? 0;
-            const live = scrubVal();
-            const val =
-              live !== null
-                ? live
-                : dur > 0
-                  ? Math.min(1000, Math.round(((st.positionMs ?? 0) * 1000) / dur))
-                  : 0;
-            const shownPos = live !== null && dur > 0 ? Math.round((dur * live) / 1000) : (st.positionMs ?? 0);
-            return (
-              <View style={{ height: 22, flexDirection: "row", alignItems: "center", gap: 10 }}>
-                <Text style={{ width: 38, fontSize: 11, color: ui().secondary }}>
-                  {formatTime(shownPos)}
-                </Text>
-                <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
-                  <Slider
-                    value={val}
-                    min={0}
-                    max={1000}
-                    step={2}
-                    onChange={({ value }: { value: number }) => {
-                      if (typeof value === "number") scrubVal.set(value);
-                    }}
-                    onChangeEnd={({ value }: { value: number }) => {
-                      scrubVal.set(null);
-                      if (typeof value === "number") void seekToRatio(value / 1000);
-                    }}
-                    trackStyle={{ height: 20, justifyContent: "center" }}
-                    indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: "#38383f" }}
-                    rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().accent }}
-                    thumbStyle={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: 6,
-                      backgroundColor: "#ffffff",
-                      borderWidth: 1,
-                      borderColor: "#00000044",
-                    }}
-                  />
-                </View>
-                <Text style={{ width: 38, fontSize: 11, color: ui().secondary, textAlign: "right" }}>
-                  {formatTime(dur)}
-                </Text>
-              </View>
-            );
-          }}
+          {/* Timeline Scrubber (permanently mounted Slider) */}
+          <View style={{ height: 26, flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Text style={{ width: 56, fontSize: 13, color: ui().secondary }}>
+              {() => formatTime(shownPosMs())}
+            </Text>
+            <View style={{ flex: 1, height: 22, justifyContent: "center" }}>
+              <Slider
+                value={sliderProgress()}
+                min={0}
+                max={1000}
+                step={1}
+                onChange={({ value }: { value: number }) => {
+                  if (typeof value === "number") scrubVal.set(value);
+                }}
+                onChangeEnd={({ value }: { value: number }) => {
+                  scrubVal.set(null);
+                  if (typeof value === "number") seekToRatio(value / 1000);
+                }}
+                trackStyle={{ height: 20, justifyContent: "center" }}
+                indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
+                rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().accent }}
+                thumbStyle={{
+                  width: 12,
+                  height: 12,
+                  borderRadius: 6,
+                  backgroundColor: "#ffffff",
+                  borderWidth: 1,
+                  borderColor: "#00000038",
+                }}
+              />
+            </View>
+            <Text style={{ width: 56, fontSize: 13, color: ui().secondary, textAlign: "right" }}>
+              {() => formatTime(durationMs())}
+            </Text>
+          </View>
 
-          {/* Transport Controls + Volume */}
-          {() => {
-            const st = status();
-            const playing = st.playing !== false;
-            const vol = st.volume ?? 85;
-            const muted = vol <= 0;
-            return (
+          {/* Balanced 3-Column Transport Deck (permanently mounted Buttons & Volume Slider) */}
+          <View
+            style={{
+              height: 44,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            {/* Left Now Playing Summary (170pt balanced with right volume cluster) */}
+            <View style={{ width: 170, flexDirection: "row", alignItems: "center", gap: 8 }}>
               <View
                 style={{
-                  height: 40,
-                  flexDirection: "row",
+                  width: 30,
+                  height: 30,
+                  borderRadius: 7,
+                  backgroundColor: ui().accent,
                   alignItems: "center",
-                  justifyContent: "space-between",
+                  justifyContent: "center",
                 }}
               >
-                {/* Subtle left info (balanced width with right volume cluster) */}
-                <Text style={{ width: 146, fontSize: 11, color: ui().muted }}>
-                  {`${st.fps ?? 0} fps · ${Math.round((st.sampleRate ?? 48000) / 1000)} kHz`}
-                </Text>
-
-                {/* Centered Play Controls */}
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
-                  <Button
-                    onPress={() => void stepTrack(-1)}
-                    hoverStyle={{ backgroundColor: ui().hoverSubtle }}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 17,
-                      backgroundColor: "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image src={ICONS.prev} style={{ width: 16, height: 16, tintColor: ui().text }} />
-                  </Button>
-
-                  <Button
-                    onPress={() => void togglePlay()}
-                    hoverStyle={{ backgroundColor: ui().playBgHover }}
-                    style={{
-                      width: 38,
-                      height: 38,
-                      borderRadius: 19,
-                      backgroundColor: ui().playBg,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image
-                      src={playing ? ICONS.pauseDark : ICONS.playDark}
-                      style={{ width: 18, height: 18, tintColor: ui().playIcon }}
-                    />
-                  </Button>
-
-                  <Button
-                    onPress={() => void stepTrack(1)}
-                    hoverStyle={{ backgroundColor: ui().hoverSubtle }}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 17,
-                      backgroundColor: "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image src={ICONS.next} style={{ width: 16, height: 16, tintColor: ui().text }} />
-                  </Button>
-                </View>
-
-                {/* Right Speaker Mute Toggle + Centered Volume Slider */}
-                <View style={{ width: 146, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Button
-                    onPress={() => void toggleMute()}
-                    hoverStyle={{ backgroundColor: "#ffffff14" }}
-                    style={{
-                      width: 26,
-                      height: 26,
-                      borderRadius: 6,
-                      backgroundColor: "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Image
-                      src={muted ? ICONS.volMute : ICONS.volHigh}
-                      style={{ width: 16, height: 16, tintColor: muted ? undefined : ui().icon }}
-                    />
-                  </Button>
-                  <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
-                    <Slider
-                      value={vol}
-                      min={0}
-                      max={100}
-                      step={2}
-                      onChange={({ value }: { value: number }) => {
-                        if (typeof value === "number") void setVolume(value);
-                      }}
-                      trackStyle={{ height: 20, justifyContent: "center" }}
-                      indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
-                      rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderVol }}
-                      thumbStyle={{
-                        width: 12,
-                        height: 12,
-                        borderRadius: 6,
-                        backgroundColor: "#ffffff",
-                        borderWidth: 1,
-                        borderColor: "#00000044",
-                      }}
-                    />
-                  </View>
-                </View>
+                <Image src={ICONS.waves} style={{ width: 15, height: 15, tintColor: "#ffffff" }} />
               </View>
-            );
-          }}
+              <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
+                <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "600", color: ui().text }}>
+                  {() => tracks()[currentIdx()]?.title ?? "Music"}
+                </Text>
+                <Text numberOfLines={1} style={{ fontSize: 12, color: ui().muted }}>
+                  {() => `${bitrateKbps()} kbps · ${playing() ? "Playing" : "Paused"}`}
+                </Text>
+              </View>
+            </View>
+
+            {/* Center Primary Playback Controls */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+              <Button
+                onPress={() => stepTrack(-1)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 18,
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image src={ICONS.prev} style={{ width: 17, height: 17, tintColor: ui().text }} />
+              </Button>
+
+              <Button
+                onPress={togglePlay}
+                hoverStyle={{ backgroundColor: ui().playBgHover }}
+                activeStyle={{ backgroundColor: ui().playBgActive }}
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: 21,
+                  backgroundColor: ui().playBg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={playing() ? ICONS.pause : ICONS.play}
+                  style={{ width: 19, height: 19, tintColor: ui().playIcon }}
+                />
+              </Button>
+
+              <Button
+                onPress={() => stepTrack(1)}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 18,
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image src={ICONS.next} style={{ width: 17, height: 17, tintColor: ui().text }} />
+              </Button>
+            </View>
+
+            {/* Right Precision Volume Cluster (170pt) */}
+            <View style={{ width: 170, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Button
+                onPress={toggleMute}
+                hoverStyle={{ backgroundColor: ui().hoverSubtle }}
+                activeStyle={{ backgroundColor: ui().activeSubtle }}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  backgroundColor: volume() <= 0 ? "#ff453a20" : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={volume() <= 0 ? ICONS.volMute : volume() < 50 ? ICONS.volLow : ICONS.volHigh}
+                  style={{
+                    width: 16,
+                    height: 16,
+                    tintColor: volume() <= 0 ? undefined : ui().icon,
+                  }}
+                />
+              </Button>
+              <View style={{ flex: 1, height: 20, justifyContent: "center" }}>
+                <Slider
+                  value={volume()}
+                  min={0}
+                  max={100}
+                  step={1}
+                  onChange={({ value }: { value: number }) => {
+                    if (typeof value === "number") setVolume(value, false);
+                  }}
+                  onChangeEnd={({ value }: { value: number }) => {
+                    if (typeof value === "number") setVolume(value, true);
+                  }}
+                  trackStyle={{ height: 20, justifyContent: "center" }}
+                  indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderTrack }}
+                  rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: ui().sliderVol }}
+                  thumbStyle={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: 6,
+                    backgroundColor: "#ffffff",
+                    borderWidth: 1,
+                    borderColor: "#00000038",
+                  }}
+                />
+              </View>
+              <Text style={{ width: 46, fontSize: 13, color: ui().muted, textAlign: "right" }}>
+                {() => `${volume()}%`}
+              </Text>
+            </View>
+          </View>
         </View>
       </View>
     </View>
@@ -786,7 +867,7 @@ function App() {
 }
 
 mount(() => (
-  <Window id="main" defaultSize={{ width: 900, height: 580 }}>
+  <Window id="main" transparent defaultSize={{ width: 820, height: 520 }}>
     {App}
   </Window>
 ));

@@ -102,7 +102,7 @@ for f in main_entry musl_shim desk_bridge; do
         -march=armv8-a -Wall -Wextra -fPIC \
         -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
         -Wno-unused-parameter -mno-outline-atomics -std=gnu11 \
-        -D__ewokos__=1 -DARCH_BOOST -O2 \
+        -D__ewokos__=1 -DARCH_BOOST -O3 \
         -I"$EWOK_SDK/include" \
         -I"$ROOT/libs/protocol/include" \
         -I"$ROOT/libs/protocol/include/desk" \

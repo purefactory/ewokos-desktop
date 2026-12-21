@@ -74,7 +74,8 @@ static struct {
     glyph_entry_t glyphs[GLYPH_SLOTS];
     uint16_t srgb_to_lin[256];      /* sRGB [0..255] -> linear [0..65535] */
     uint8_t  lin_to_srgb[LIN_LUT_SIZE]; /* linear [0..4095] -> sRGB [0..255] */
-    uint8_t  cov_light[256];        /* stem contrast LUT for light-on-dark */
+    uint8_t  cov_light[256];        /* stem curve for light-on-dark text */
+    uint8_t  cov_dark[256];         /* stem darkening LUT for dark-on-light text */
 } g_font;
 
 static const char* k_role_names[DUI_FONT_ROLE_MAX] = {
@@ -86,25 +87,34 @@ static const char* k_role_names[DUI_FONT_ROLE_MAX] = {
 static void luts_init(void) {
     if (g_font.luts_ready)
         return;
+    /* macOS CoreGraphics-style 1.8 text compositing gamma with separate
+     * light-on-dark and dark-on-light stem contrast curves: avoids bloated
+     * white diagonals on dark glass while preventing thin/washed-out black
+     * stems on light surfaces. */
+    const double text_gamma = 1.8;
     for (uint32_t i = 0; i < 256u; i++) {
         double x = (double)i / 255.0;
-        double lin = pow(x, 2.2);
+        double lin = pow(x, text_gamma);
         int32_t v = (int32_t)(lin * 65535.0 + 0.5);
         if (v < 0) v = 0;
         if (v > 65535) v = 65535;
         g_font.srgb_to_lin[i] = (uint16_t)v;
 
-        /* Gentle stem boost for light-on-dark text so 1px antialiased stems
-         * stay crisp and solid without bloating counters. */
-        double boosted = i == 0u ? 0.0 : pow(x, 0.85);
-        int32_t bv = (int32_t)(boosted * 255.0 + 0.5);
-        if (bv < 0) bv = 0;
-        if (bv > 255) bv = 255;
-        g_font.cov_light[i] = (uint8_t)bv;
+        double bl = i == 0u ? 0.0 : pow(x, 0.94);
+        int32_t blv = (int32_t)(bl * 255.0 + 0.5);
+        if (blv < 0) blv = 0;
+        if (blv > 255) blv = 255;
+        g_font.cov_light[i] = (uint8_t)blv;
+
+        double bd = i == 0u ? 0.0 : pow(x, 0.86);
+        int32_t bdv = (int32_t)(bd * 255.0 + 0.5);
+        if (bdv < 0) bdv = 0;
+        if (bdv > 255) bdv = 255;
+        g_font.cov_dark[i] = (uint8_t)bdv;
     }
     for (uint32_t i = 0; i < LIN_LUT_SIZE; i++) {
         double x = (double)i / (double)(LIN_LUT_SIZE - 1u);
-        double sr = pow(x, 1.0 / 2.2);
+        double sr = pow(x, 1.0 / text_gamma);
         int32_t v = (int32_t)(sr * 255.0 + 0.5);
         if (v < 0) v = 0;
         if (v > 255) v = 255;
@@ -660,9 +670,15 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             if (!bold) {
                 cov = srow[i];
             } else {
+                /* Balanced screen-blended 3-tap stem widening: gives a smooth
+                 * macOS Semibold weight without hard-clamped 1px horizontal
+                 * step smears. */
                 uint32_t c0 = i < bw ? srow[i] : 0u;
-                uint32_t c1 = i > 0 ? srow[i - 1] : 0u;
-                cov = c0 + ((c1 * 135u) >> 8);
+                uint32_t cl = i > 0 ? srow[i - 1] : 0u;
+                uint32_t cr_s = (i + 1 < bw) ? srow[i + 1] : 0u;
+                uint32_t extra = (cl * 84u + cr_s * 36u) >> 8;
+                if (extra > 255u) extra = 255u;
+                cov = c0 + (((255u - c0) * extra + 127u) >> 8);
                 if (cov > 255u) cov = 255u;
             }
             if (cov == 0u)
@@ -671,11 +687,17 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             uint32_t dst = drow[dx + i];
             uint32_t da = dst >> 24;
 
-            /* Boost thin stems for light-on-dark or transparent dark-overlay
-             * text so strokes stay solid and crisp. */
+            /* Apply polarity-matched stem curve so both dark-on-light and
+             * light-on-dark glyphs keep even visual weight and smooth edges. */
             if (da == 0u) {
-                uint32_t eff = fg_luma >= 128u ? g_font.cov_light[cov] : cov;
-                uint32_t a = (ca * eff + 127u) / 255u;
+                uint32_t eff = fg_luma >= 128u ? g_font.cov_light[cov] : g_font.cov_dark[cov];
+                uint32_t a;
+                if (ca == 255u) {
+                    a = eff;
+                } else {
+                    uint32_t t = ca * eff + 128u;
+                    a = (t + (t >> 8)) >> 8;
+                }
                 if (a > 0u)
                     drow[dx + i] = (a << 24) | rgb;
                 continue;
@@ -685,8 +707,14 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             uint32_t dg = (dst >> 8) & 0xFFu;
             uint32_t db = dst & 0xFFu;
             uint32_t bg_luma = (dr * 77u + dg * 150u + db * 29u) >> 8;
-            uint32_t eff = fg_luma > bg_luma ? g_font.cov_light[cov] : cov;
-            uint32_t a = (ca * eff + 127u) / 255u;
+            uint32_t eff = fg_luma > bg_luma ? g_font.cov_light[cov] : g_font.cov_dark[cov];
+            uint32_t a;
+            if (ca == 255u) {
+                a = eff;
+            } else {
+                uint32_t t = ca * eff + 128u;
+                a = (t + (t >> 8)) >> 8;
+            }
             if (a == 0u)
                 continue;
             if (a == 255u) {
@@ -696,10 +724,13 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
 
             uint32_t inv = 255u - a;
             if (da == 255u) {
-                /* Fast opaque-dest gamma-correct blend in linear light. */
-                uint32_t lr = (fr_lin * a + (uint32_t)g_font.srgb_to_lin[dr] * inv + 127u) / 255u;
-                uint32_t lg = (fg_lin * a + (uint32_t)g_font.srgb_to_lin[dg] * inv + 127u) / 255u;
-                uint32_t lb = (fb_lin * a + (uint32_t)g_font.srgb_to_lin[db] * inv + 127u) / 255u;
+                /* Fast zero-division opaque-dest gamma-correct blend in linear light. */
+                uint32_t lr = fr_lin * a + (uint32_t)g_font.srgb_to_lin[dr] * inv + 128u;
+                uint32_t lg = fg_lin * a + (uint32_t)g_font.srgb_to_lin[dg] * inv + 128u;
+                uint32_t lb = fb_lin * a + (uint32_t)g_font.srgb_to_lin[db] * inv + 128u;
+                lr = (lr + (lr >> 8)) >> 8;
+                lg = (lg + (lg >> 8)) >> 8;
+                lb = (lb + (lb >> 8)) >> 8;
                 drow[dx + i] = 0xFF000000u |
                         ((uint32_t)lin16_to_srgb8(lr) << 16) |
                         ((uint32_t)lin16_to_srgb8(lg) << 8) |
@@ -707,7 +738,8 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             } else {
                 /* Straight-alpha Porter-Duff over translucent surface (menus,
                  * Dock, transparent menubar) in linear light. */
-                uint32_t dw = (da * inv + 127u) / 255u;
+                uint32_t dw_t = da * inv + 128u;
+                uint32_t dw = (dw_t + (dw_t >> 8)) >> 8;
                 uint32_t out_a = a + dw;
                 if (out_a == 0u) {
                     drow[dx + i] = 0u;

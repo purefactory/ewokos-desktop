@@ -26,6 +26,7 @@
 
 #include "desk.h"
 #include "desk/client.h"
+#include "dui/desk_simd.h"
 #include "ewok_pcm.h"
 
 typedef struct {
@@ -73,7 +74,7 @@ static uint32_t g_rw = 640, g_rh = 360;
 
 static uint32_t g_cur_vframe = 0;
 static uint32_t g_cur_achunk = 0;
-static uint64_t g_play_base_ms = 0;
+static uint64_t g_play_base_us = 0;
 static uint32_t g_play_pos_ms = 0;
 
 /* Portable in-memory JPEG source manager (works with every libjpeg build) */
@@ -115,22 +116,42 @@ static void mem_skip_input_data(j_decompress_ptr cinfo, long num_bytes) {
 
 static void mem_term_source(j_decompress_ptr cinfo) { (void)cinfo; }
 
+/* Persistent libjpeg-turbo decompress context: eliminates 120 Hz malloc/free
+ * of Huffman tables & IDCT state, and decodes JCS_EXT_BGRA (little-endian
+ * ARGB8888) directly into the swapchain surface with zero intermediate copies. */
+static struct jpeg_decompress_struct g_jdec;
+static quiet_jerr_t g_jerr;
+static bool g_jdec_ready = false;
+
+static void jdec_shutdown(void) {
+    if (g_jdec_ready) {
+        jpeg_destroy_decompress(&g_jdec);
+        g_jdec_ready = false;
+    }
+}
+
 static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
         uint32_t* dst, uint32_t dst_w, uint32_t dst_h) {
-    struct jpeg_decompress_struct cinfo;
-    quiet_jerr_t jerr;
     mem_src_mgr_t src;
 
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jerr_exit;
-    jerr.pub.output_message = jerr_output;
-
-    if (setjmp(jerr.env)) {
-        jpeg_destroy_decompress(&cinfo);
-        return false;
+    if (!g_jdec_ready) {
+        g_jdec.err = jpeg_std_error(&g_jerr.pub);
+        g_jerr.pub.error_exit = jerr_exit;
+        g_jerr.pub.output_message = jerr_output;
+        if (setjmp(g_jerr.env)) {
+            jpeg_destroy_decompress(&g_jdec);
+            g_jdec_ready = false;
+            return false;
+        }
+        jpeg_create_decompress(&g_jdec);
+        g_jdec_ready = true;
+    } else {
+        if (setjmp(g_jerr.env)) {
+            jpeg_abort_decompress(&g_jdec);
+            return false;
+        }
     }
 
-    jpeg_create_decompress(&cinfo);
     src.pub.init_source = mem_init_source;
     src.pub.fill_input_buffer = mem_fill_input_buffer;
     src.pub.skip_input_data = mem_skip_input_data;
@@ -140,22 +161,36 @@ static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
     src.pub.bytes_in_buffer = len;
     src.data = jpg;
     src.len = len;
-    cinfo.src = &src.pub;
+    g_jdec.src = &src.pub;
 
-    jpeg_read_header(&cinfo, TRUE);
-    cinfo.out_color_space = JCS_RGB;
-    cinfo.dct_method = JDCT_IFAST;
-    cinfo.do_fancy_upsampling = FALSE;
-    cinfo.do_block_smoothing = FALSE;
-    jpeg_start_decompress(&cinfo);
+    jpeg_read_header(&g_jdec, TRUE);
+    g_jdec.out_color_space = JCS_EXT_BGRA;
+    g_jdec.dct_method = JDCT_IFAST;
+    g_jdec.do_fancy_upsampling = FALSE;
+    g_jdec.do_block_smoothing = FALSE;
+    jpeg_start_decompress(&g_jdec);
 
-    uint32_t jw = cinfo.output_width;
-    uint32_t jh = cinfo.output_height;
-    uint32_t row_stride = jw * 3u;
-    static uint8_t row_buf[8][1920 * 3];
-    if (row_stride > sizeof(row_buf[0])) {
-        jpeg_finish_decompress(&cinfo);
-        jpeg_destroy_decompress(&cinfo);
+    uint32_t jw = g_jdec.output_width;
+    uint32_t jh = g_jdec.output_height;
+
+    /* Zero-copy direct decode fast path when JPEG fits exact surface dimensions */
+    if (jw == dst_w && jh == dst_h) {
+        while (g_jdec.output_scanline < jh) {
+            JSAMPROW rowp[16];
+            uint32_t y = g_jdec.output_scanline;
+            uint32_t want = jh - y;
+            if (want > 16u) want = 16u;
+            for (uint32_t k = 0; k < want; k++)
+                rowp[k] = (JSAMPROW)(dst + (size_t)(y + k) * (size_t)dst_w);
+            (void)jpeg_read_scanlines(&g_jdec, rowp, want);
+        }
+        jpeg_finish_decompress(&g_jdec);
+        return true;
+    }
+
+    static uint32_t row_buf[8][1920];
+    if (jw > 1920u) {
+        jpeg_abort_decompress(&g_jdec);
         return false;
     }
 
@@ -165,37 +200,30 @@ static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
     uint32_t oy = (dst_h > copy_h) ? (dst_h - copy_h) / 2u : 0u;
 
     if (oy > 0) {
-        memset(dst, 0, (size_t)oy * dst_w * 4u);
-        memset(dst + (oy + copy_h) * dst_w, 0, (size_t)(dst_h - oy - copy_h) * dst_w * 4u);
+        desk_simd_fill32(dst, 0xFF000000u, (size_t)oy * (size_t)dst_w);
+        desk_simd_fill32(dst + (size_t)(oy + copy_h) * (size_t)dst_w,
+                0xFF000000u, (size_t)(dst_h - oy - copy_h) * (size_t)dst_w);
     }
 
     uint32_t y = 0;
-    while (cinfo.output_scanline < jh) {
+    while (g_jdec.output_scanline < jh) {
         JSAMPROW rowp[8];
-        uint32_t want = jh - cinfo.output_scanline;
+        uint32_t want = jh - g_jdec.output_scanline;
         if (want > 8u) want = 8u;
-        for (uint32_t k = 0; k < want; k++) rowp[k] = row_buf[k];
-        JDIMENSION got = jpeg_read_scanlines(&cinfo, rowp, want);
+        for (uint32_t k = 0; k < want; k++) rowp[k] = (JSAMPROW)row_buf[k];
+        JDIMENSION got = jpeg_read_scanlines(&g_jdec, rowp, want);
         for (JDIMENSION k = 0; k < got; k++, y++) {
             if (y < copy_h) {
-                uint32_t* out = dst + (oy + y) * dst_w;
-                if (ox > 0) memset(out, 0, ox * 4u);
-                uint32_t* p = out + ox;
-                const uint8_t* s = row_buf[k];
-                for (uint32_t x = 0; x < copy_w; x++, s += 3) {
-                    p[x] = 0xFF000000u |
-                           ((uint32_t)s[0] << 16) |
-                           ((uint32_t)s[1] << 8) |
-                           (uint32_t)s[2];
-                }
+                uint32_t* out = dst + (size_t)(oy + y) * (size_t)dst_w;
+                if (ox > 0) desk_simd_fill32(out, 0xFF000000u, ox);
+                desk_simd_memcpy(out + ox, row_buf[k], (size_t)copy_w * 4u);
                 if (ox + copy_w < dst_w)
-                    memset(out + ox + copy_w, 0, (dst_w - ox - copy_w) * 4u);
+                    desk_simd_fill32(out + ox + copy_w, 0xFF000000u, dst_w - ox - copy_w);
             }
         }
     }
 
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
+    jpeg_finish_decompress(&g_jdec);
     return true;
 }
 
@@ -400,7 +428,7 @@ static bool avi_open(avi_media_t* m, const char* path) {
     g_cur_vframe = 0;
     g_cur_achunk = 0;
     g_play_pos_ms = 0;
-    g_play_base_ms = ewok_now_ms();
+    g_play_base_us = ewok_now_us();
 
     /* Preload clip into RAM (up to 48 MB) so 60/120 FPS playback incurs zero
      * per-frame VFS IPC overhead. */
@@ -496,7 +524,7 @@ static void seek_to_ms(uint32_t ms) {
     if (g_avi.vcount == 0) return;
     if (ms >= g_avi.duration_ms) ms = 0;
     g_play_pos_ms = ms;
-    g_play_base_ms = ewok_now_ms() - ms;
+    g_play_base_us = ewok_now_us() - (uint64_t)ms * 1000ull;
     g_cur_vframe = (uint32_t)(((uint64_t)ms * (uint64_t)g_avi.vcount) / (uint64_t)g_avi.duration_ms);
     if (g_cur_vframe >= g_avi.vcount) g_cur_vframe = g_avi.vcount - 1;
     if (g_avi.acount > 0) {
@@ -516,14 +544,14 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, desk_surface_t* surf, 
         } else if (strncmp(line, "play", 4) == 0) {
             if (!g_playing) {
                 g_playing = true;
-                g_play_base_ms = ewok_now_ms() - g_play_pos_ms;
+                g_play_base_us = ewok_now_us() - (uint64_t)g_play_pos_ms * 1000ull;
             }
         } else if (strncmp(line, "pause", 5) == 0) {
             g_playing = false;
         } else if (strncmp(line, "toggle", 6) == 0) {
             g_playing = !g_playing;
             if (g_playing)
-                g_play_base_ms = ewok_now_ms() - g_play_pos_ms;
+                g_play_base_us = ewok_now_us() - (uint64_t)g_play_pos_ms * 1000ull;
         } else if (strncmp(line, "load ", 5) == 0) {
             const char* p = line + 5;
             while (*p == ' ') p++;
@@ -537,8 +565,9 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, desk_surface_t* surf, 
             *force_draw = true;
         } else if (strncmp(line, "mute ", 5) == 0) {
             g_muted = (atoi(line + 5) != 0);
-        } else if (strncmp(line, "volume ", 7) == 0) {
-            g_volume = atoi(line + 7);
+        } else if (strncmp(line, "volume ", 7) == 0 || strncmp(line, "vol ", 4) == 0) {
+            const char* vp = (line[3] == ' ') ? (line + 4) : (line + 7);
+            g_volume = atoi(vp);
             if (g_volume < 0) g_volume = 0;
             if (g_volume > 100) g_volume = 100;
         } else if (strncmp(line, "visible ", 8) == 0) {
@@ -631,44 +660,49 @@ int main(int argc, char** argv) {
             sub_id, parent_win_id, surf.back_shm_id > 0 ? 1 : 0, surf.gpu_flags, gpu.g2d_available);
 
     uint64_t next_status_ms = ewok_now_ms();
-    uint64_t fps_t0 = ewok_now_ms();
+    uint64_t fps_t0_us = ewok_now_us();
     uint32_t fps_frames = 0;
-    uint32_t cur_fps = 24;
+    uint32_t cur_fps = 120;
     uint32_t last_drawn_frame = 0xFFFFFFFFu;
     bool frame_in_flight = false;
-    uint64_t commit_ms = 0;
+    uint64_t commit_us = 0;
     char cmd_buf[1024];
 
     while (!g_quit) {
-        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf)))
+        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf))) {
             handle_cmd(conn, sub_id, &surf, cmd_buf, &force_draw);
+            /* Flush updated playback/mute/volume/seek state immediately (<1ms) */
+            next_status_ms = 0;
+        }
 
-        uint64_t now = ewok_now_ms();
+        uint64_t now_us = ewok_now_us();
+        uint64_t now = now_us / 1000ull;
         desk_event_t ev;
         while (desk_peek_event(conn, &ev)) {
             if (desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
                 frame_in_flight = false;
         }
-        if (frame_in_flight && (now - commit_ms) >= 120u)
+        if (frame_in_flight && (now_us - commit_us) >= 120000ull)
             frame_in_flight = false;
 
         if (!g_visible)
             frame_in_flight = false;
 
-        if (g_avi.vcount > 0) {
+        uint64_t dur_us = (uint64_t)g_avi.duration_ms * 1000ull;
+        uint64_t elapsed_us = 0;
+        if (g_avi.vcount > 0 && dur_us > 0) {
             if (g_playing) {
-                uint64_t elapsed = now - g_play_base_ms;
-                if (elapsed >= g_avi.duration_ms) {
-                    /* Seamless loop */
-                    g_play_base_ms = now;
-                    elapsed = 0;
+                elapsed_us = (now_us >= g_play_base_us) ? (now_us - g_play_base_us) : 0ull;
+                if (elapsed_us >= dur_us) {
+                    /* Seamless loop (preserve sub-frame phase) */
+                    g_play_base_us = now_us - (elapsed_us % dur_us);
+                    elapsed_us = now_us - g_play_base_us;
                     g_cur_vframe = 0;
                     g_cur_achunk = 0;
                     mp3dec_init(&g_mp3d);
                 }
-                g_play_pos_ms = (uint32_t)elapsed;
-                uint32_t target = (uint32_t)(((uint64_t)g_play_pos_ms *
-                        (uint64_t)g_avi.vcount) / (uint64_t)g_avi.duration_ms);
+                g_play_pos_ms = (uint32_t)(elapsed_us / 1000ull);
+                uint32_t target = (uint32_t)((elapsed_us * (uint64_t)g_avi.vcount) / dur_us);
                 if (target >= g_avi.vcount) target = g_avi.vcount - 1;
                 g_cur_vframe = target;
                 pump_video_audio(&g_avi, g_play_pos_ms);
@@ -681,7 +715,7 @@ int main(int argc, char** argv) {
                     if (cst == DESK_ERR_NOSUCH) break;
                     if (cst == DESK_OK) {
                         frame_in_flight = true;
-                        commit_ms = now;
+                        commit_us = ewok_now_us();
                         last_drawn_frame = g_cur_vframe;
                         force_draw = false;
                         fps_frames++;
@@ -690,10 +724,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (now - fps_t0 >= 1000) {
+        if (now_us - fps_t0_us >= 1000000ull) {
             cur_fps = fps_frames;
             fps_frames = 0;
-            fps_t0 = now;
+            fps_t0_us = now_us;
         }
 
         if (now >= next_status_ms) {
@@ -722,16 +756,26 @@ int main(int argc, char** argv) {
         }
 
         if (!g_visible) {
-            usleep((g_playing && g_avi.has_audio) ? 8000 : 30000);
+            usleep((g_playing && g_avi.has_audio) ? 8000 : 24000);
         } else if (!g_playing) {
-            usleep(16000);
+            usleep(8000);
         } else if (frame_in_flight) {
-            usleep(2000);
+            if (desk_wait_event(conn, &ev, 2) > 0 && desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
+                frame_in_flight = false;
+        } else if (g_avi.vcount > 0 && dur_us > 0) {
+            uint64_t next_vframe_us = (((uint64_t)g_cur_vframe + 1ull) * dur_us) / (uint64_t)g_avi.vcount;
+            uint64_t cur_elapsed_us = (ewok_now_us() >= g_play_base_us) ? (ewok_now_us() - g_play_base_us) : 0ull;
+            if (next_vframe_us > cur_elapsed_us) {
+                uint64_t rem = next_vframe_us - cur_elapsed_us;
+                if (rem > 2000ull) rem = 2000ull;
+                usleep((uint32_t)rem);
+            }
         } else {
-            usleep(1500);
+            usleep(400);
         }
     }
 
+    jdec_shutdown();
     ewok_pcm_close(&g_pcm);
     avi_close(&g_avi);
     desk_subsurface_destroy(conn, sub_id);

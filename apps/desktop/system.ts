@@ -5,6 +5,14 @@
 // Every call needs `"host": ["ewok.*"]` (or the names) in nsh.json.
 
 import { host, signal } from "nsh";
+import {
+  DEFAULT_THEME_PREFS,
+  GLASS_TINTS,
+  type GlassStyle,
+  type GlassTintId,
+  resolveTokens,
+  type ThemeTokens,
+} from "./shared/theme";
 
 export interface Rect {
   x: number;
@@ -16,6 +24,9 @@ export interface Rect {
 export interface Display {
   width: number;
   height: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
+  scale?: number;
   /** `rect`, `round` or `rounded_rect`. */
   shape: string;
   radius: number;
@@ -47,6 +58,9 @@ export interface FileText {
 export interface ShellPrefs {
   theme: string;
   accent: string;
+  glassStyle: GlassStyle;
+  glassRadius: number;
+  glassTint: GlassTintId;
   wallpaperPreset: string;
   wallpaperFit: "cover" | "contain" | "fill";
   showDesktopTitle: boolean;
@@ -54,11 +68,15 @@ export interface ShellPrefs {
   desktopSubtitle: string;
   menuBarStyle: "auto" | "dark" | "light";
   dockStyle: "auto" | "dark" | "light";
+  dockMode: "show" | "auto-hide" | "hidden";
 }
 
 export const DEFAULT_PREFS: ShellPrefs = {
-  theme: "macos-dark",
-  accent: "#0a84ff",
+  theme: DEFAULT_THEME_PREFS.theme,
+  accent: DEFAULT_THEME_PREFS.accent,
+  glassStyle: DEFAULT_THEME_PREFS.glassStyle,
+  glassRadius: DEFAULT_THEME_PREFS.glassRadius,
+  glassTint: DEFAULT_THEME_PREFS.glassTint,
   wallpaperPreset: "starwars",
   wallpaperFit: "cover",
   showDesktopTitle: true,
@@ -66,6 +84,7 @@ export const DEFAULT_PREFS: ShellPrefs = {
   desktopSubtitle: "A long time ago in a galaxy far, far away…",
   menuBarStyle: "auto",
   dockStyle: "auto",
+  dockMode: "show",
 };
 
 /** The display geometry published by `/bin/nsh`. */
@@ -74,6 +93,8 @@ export const display = signal<Display | null>(null);
 export const windows = signal<WinInfo[]>([]);
 /** Live system appearance & desktop preferences. */
 export const prefs = signal<ShellPrefs>(DEFAULT_PREFS);
+/** Live unified CSS theme tokens derived from `prefs()`. */
+export const tokens = (): ThemeTokens => resolveTokens(prefs());
 
 export function mergePrefs(raw: Partial<ShellPrefs> | null | undefined): ShellPrefs {
   const cur = prefs();
@@ -81,6 +102,14 @@ export function mergePrefs(raw: Partial<ShellPrefs> | null | undefined): ShellPr
   const next: ShellPrefs = {
     theme: typeof raw.theme === "string" && raw.theme ? raw.theme : cur.theme,
     accent: typeof raw.accent === "string" && raw.accent ? raw.accent : cur.accent,
+    glassStyle:
+      raw.glassStyle === "blur" ? "blur" : raw.glassStyle === "acrylic" ? "acrylic" : cur.glassStyle,
+    glassRadius:
+      typeof raw.glassRadius === "number" && raw.glassRadius >= 4 ? raw.glassRadius : cur.glassRadius,
+    glassTint:
+      raw.glassTint && GLASS_TINTS.some((g) => g.id === raw.glassTint)
+        ? raw.glassTint
+        : cur.glassTint,
     wallpaperPreset:
       typeof raw.wallpaperPreset === "string" && raw.wallpaperPreset
         ? raw.wallpaperPreset
@@ -103,6 +132,10 @@ export function mergePrefs(raw: Partial<ShellPrefs> | null | undefined): ShellPr
       raw.dockStyle === "dark" || raw.dockStyle === "light" || raw.dockStyle === "auto"
         ? raw.dockStyle
         : cur.dockStyle,
+    dockMode:
+      raw.dockMode === "show" || raw.dockMode === "auto-hide" || raw.dockMode === "hidden"
+        ? raw.dockMode
+        : cur.dockMode,
   };
   prefs.set(next);
   return next;
@@ -177,4 +210,48 @@ export function readText(path: string): Promise<FileText> {
 /** Paints `image` (an EwokOS path) under window `window`'s content. */
 export function setBackground(window: string, image: string | null, fit: "cover" | "contain" | "fill" = "cover") {
   return call<null>("window.background", { window, image, fit }).catch(warn("window.background"));
+}
+
+/** Applies or clears Desk Protocol v1.2 frosted-glass backdrop on one named shell window. */
+export function setWindowBackdrop(
+  window: string,
+  opts: {
+    style: "acrylic" | "blur" | "none";
+    radius: number;
+    tint: string | number;
+    cornerRadius: number;
+  },
+) {
+  return call<{ ok?: boolean }>("window.setBackdrop", {
+    window,
+    style: opts.style,
+    radius: opts.radius,
+    tint: opts.tint,
+    cornerRadius: opts.cornerRadius,
+  }).catch(() => {});
+}
+
+/** Smoothly animates translation/scale/opacity on one named shell window via deskd. */
+export function setWindowTransform(
+  window: string,
+  opts: {
+    tx?: number;
+    ty?: number;
+    scaleX?: number;
+    scaleY?: number;
+    opacity?: number;
+    durationMs?: number;
+    ease?: "out" | "spring";
+  },
+) {
+  return call<{ ok?: boolean }>("window.setTransform", {
+    window,
+    tx: opts.tx ?? 0,
+    ty: opts.ty ?? 0,
+    scaleX: opts.scaleX ?? 1,
+    scaleY: opts.scaleY ?? 1,
+    opacity: opts.opacity ?? 255,
+    durationMs: opts.durationMs ?? 0,
+    ease: opts.ease ?? "out",
+  }).catch(() => {});
 }

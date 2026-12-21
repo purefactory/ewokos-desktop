@@ -1,7 +1,8 @@
 //! Live `deskd` surface & window lifecycle manager for NSH surfaces.
 //!
-//! Direct Rust ownership of `EwokSurfaceInfo` and `EwokWinConf` — zero wire
-//! serialization between NSH `Surface` state and `deskd`.
+//! Direct Rust ownership of `EwokSurfaceInfo` and `EwokWinConf` with zero-copy
+//! double-buffered swapchains (`DESK_SURFACE_FLAG_DOUBLE_BUFFER`) and exact
+//! per-buffer dirty-rect tracking for partial rendering and minimal damage commits.
 
 use nsh_platform_ewokos::paint::PaintedFrame;
 use nsh_platform_ewokos::raster::ImageTable;
@@ -9,10 +10,66 @@ use nsh_platform_ewokos::windows::{Role, Surface};
 use serde_json::Value;
 
 use crate::desk_ffi::{
-    DeskConn, EwokSurfaceInfo, EwokWinConf, klog_line, load_bg_scaled, surf_flag, win_flag,
-    win_state, win_type,
+    DeskConn, EwokSurfaceInfo, EwokWinConf, surf_flag, win_flag, win_state, win_type,
 };
 use crate::renderer::render_frame;
+
+/// Optional live `DESK_REQ_CAPTURE_FRAME` mirror blitted directly into a surface rect.
+#[derive(Debug, Clone, Copy)]
+pub struct CapturePreview {
+    /// Target window id (`<= 0` captures the full composited display).
+    pub target_win_id: i32,
+    /// Destination X in surface coordinates.
+    pub x: i32,
+    /// Destination Y in surface coordinates.
+    pub y: i32,
+    /// Destination width in pixels.
+    pub w: i32,
+    /// Destination height in pixels.
+    pub h: i32,
+    /// Rounded-corner clipping radius in pixels.
+    pub radius: i32,
+    /// Whether to include the hardware/software cursor.
+    pub include_cursor: bool,
+    /// Minimum refresh interval in microseconds (e.g. 66_000 for 15 fps).
+    pub interval_us: u64,
+    /// Last capture timestamp in microseconds.
+    pub last_us: u64,
+}
+
+#[inline]
+fn union_rect_raw(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+#[inline]
+fn merge_damage(slot: &mut Option<[i32; 4]>, r: [i32; 4]) {
+    *slot = Some(match *slot {
+        Some(prev) => union_rect_raw(prev, r),
+        None => r,
+    });
+}
+
+fn surface_flags_for(role: Role, alpha: bool) -> u32 {
+    let base = if alpha {
+        surf_flag::ALPHA
+    } else {
+        surf_flag::OPAQUE
+    };
+    // Double-buffer all interactive surfaces (windows, panels, popups, dialogs, widgets)
+    // so `deskd` skips synchronous `surface_snapshot()` memcpy on every commit.
+    // Keep the full-screen Desktop wallpaper layer single-buffered with NO_SNAPSHOT
+    // so neither `nsh` nor `deskd` keeps redundant full-screen copies in RAM/SHM.
+    if matches!(role, Role::Desktop) {
+        base | surf_flag::NO_SNAPSHOT
+    } else {
+        base | surf_flag::DOUBLE_BUFFER
+    }
+}
 
 /// One live `deskd` window + shm pixel buffer backing an NSH `Surface`.
 pub struct DeskSurfaceSlot {
@@ -34,10 +91,21 @@ pub struct DeskSurfaceSlot {
     pub in_flight: bool,
     /// Whether new pixels should be rendered & committed when ready.
     pub dirty: bool,
-    /// Cached scaled wallpaper path + fit mode + pixel buffer.
+    /// Active back-buffer index (`0` or `1`) mirroring `libdesk`'s `draw_idx`.
+    draw_idx: usize,
+    /// Per-swapchain-buffer full-repaint flags.
+    buf_full_dirty: [bool; 2],
+    /// Per-swapchain-buffer accumulated dirty rectangles (exact buffer-age-2 tracking).
+    buf_damage: [Option<[i32; 4]>; 2],
+    /// Whether the next commit to `deskd` requires full-surface damage.
+    commit_full_dirty: bool,
+    /// Accumulated screen-facing damage for the next `deskd` commit.
+    commit_damage: Option<[i32; 4]>,
+    /// Wallpaper path + fit mode (stream-blitted directly into shm on repaint).
     bg_spec: Option<(String, String)>,
-    bg_pixels: Option<Vec<u32>>,
-    /// Cached last rendered frame (for resize / background repaints).
+    /// Optional live compositor capture mirror overlay (v1.2).
+    pub capture_preview: Option<CapturePreview>,
+    /// Cached last rendered frame (for resize / background repaints / frame diffing).
     last_frame: Option<PaintedFrame>,
     /// Last title sent to `deskd`.
     last_title: String,
@@ -72,16 +140,17 @@ impl DeskSurfaceSlot {
         let h = surface.size.1.max(1);
         let role = surface.role();
         let alpha = surface.transparent()
-            || matches!(role, Role::Panel | Role::Popup | Role::Overlay);
-        let sflags = if alpha {
-            surf_flag::ALPHA
-        } else {
-            surf_flag::OPAQUE
-        };
+            || matches!(
+                role,
+                Role::Panel | Role::Popup | Role::Overlay | Role::Widget
+            );
+        let sflags = surface_flags_for(role, alpha);
         let surf = desk.create_surface(w, h, sflags)?;
 
         let (kind, wflags) = desk_type_and_flags(surface);
-        let (x, y) = surface.position.unwrap_or((0, 0));
+        // Pass (-1, -1) when no explicit position is set so deskd applies
+        // macOS optical-center + cascade placement instead of pinning to (0, 0).
+        let (x, y) = surface.position.unwrap_or((-1, -1));
         let title = surface_title(surface);
 
         let Some(conf) = desk.create_window(&surf, kind, wflags, x, y, title, app_id) else {
@@ -99,8 +168,13 @@ impl DeskSurfaceSlot {
             grabbed: false,
             in_flight: false,
             dirty: true,
+            draw_idx: 0,
+            buf_full_dirty: [true, true],
+            buf_damage: [None, None],
+            commit_full_dirty: true,
+            commit_damage: None,
             bg_spec: None,
-            bg_pixels: None,
+            capture_preview: None,
             last_frame: None,
             last_title: title.to_string(),
             last_flags: wflags,
@@ -114,6 +188,14 @@ impl DeskSurfaceSlot {
             slot.apply_visibility(desk, true);
         }
         Some(slot)
+    }
+
+    fn mark_full_dirty(&mut self) {
+        self.buf_full_dirty = [true, true];
+        self.buf_damage = [None, None];
+        self.commit_full_dirty = true;
+        self.commit_damage = None;
+        self.dirty = true;
     }
 
     /// Reconciles `deskd` window metadata (size, position, title, flags, visibility,
@@ -139,13 +221,14 @@ impl DeskSurfaceSlot {
         }
 
         let (want_w, want_h) = (surface.size.0.max(1), surface.size.1.max(1));
-        if want_w != self.surf.width || want_h != self.surf.height {
+        let size_changed = want_w != self.surf.width || want_h != self.surf.height;
+        if size_changed {
             self.resize_surface(desk, want_w, want_h);
         }
 
-        if let Some((x, y)) = surface.position
-            && (x != self.conf.x || y != self.conf.y)
-        {
+        let (x, y) = surface.position.unwrap_or((self.conf.x, self.conf.y));
+        let pos_changed = surface.position.is_some() && (x != self.conf.x || y != self.conf.y);
+        if size_changed || pos_changed {
             desk.set_geometry(
                 self.conf.win_id,
                 x,
@@ -188,36 +271,18 @@ impl DeskSurfaceSlot {
             .bg_spec
             .as_ref()
             .is_none_or(|(p, f)| p != path || f != fit);
-        if !changed && self.bg_pixels.is_some() {
+        if !changed {
             return;
         }
         self.bg_spec = Some((path.to_string(), fit.to_string()));
-        self.reload_background();
-        self.dirty = true;
+        self.mark_full_dirty();
     }
 
     /// Clears any bound wallpaper image.
     pub fn clear_background(&mut self) {
-        if self.bg_spec.is_some() || self.bg_pixels.is_some() {
+        if self.bg_spec.is_some() {
             self.bg_spec = None;
-            self.bg_pixels = None;
-            self.dirty = true;
-        }
-    }
-
-    fn reload_background(&mut self) {
-        let Some((ref path, ref fit)) = self.bg_spec else {
-            self.bg_pixels = None;
-            return;
-        };
-        let fit_mode = match fit.as_str() {
-            "contain" => 1,
-            "fill" => 2,
-            _ => 0,
-        };
-        self.bg_pixels = load_bg_scaled(path, self.surf.width, self.surf.height, fit_mode);
-        if self.bg_pixels.is_none() {
-            klog_line(&format!("nsh: bg load failed for {path}"));
+            self.mark_full_dirty();
         }
     }
 
@@ -228,11 +293,7 @@ impl DeskSurfaceSlot {
         if w == self.surf.width && h == self.surf.height {
             return;
         }
-        let sflags = if self.alpha {
-            surf_flag::ALPHA
-        } else {
-            surf_flag::OPAQUE
-        };
+        let sflags = surface_flags_for(self.role, self.alpha);
         let Some(new_surf) = desk.create_surface(w, h, sflags) else {
             return;
         };
@@ -242,12 +303,13 @@ impl DeskSurfaceSlot {
             self.conf.surface_id = new_surf.id;
             self.conf.w = w as i32;
             self.conf.h = h as i32;
-            desk.destroy_surface(&old);
-            if self.bg_spec.is_some() {
-                self.reload_background();
+            if self.conf.epoch > 0 {
+                let _ = desk.ack_configure(self.conf.win_id, self.conf.epoch);
             }
-            self.dirty = true;
+            desk.destroy_surface(&old);
+            self.draw_idx = 0;
             self.in_flight = false;
+            self.mark_full_dirty();
         } else {
             desk.destroy_surface(&new_surf);
         }
@@ -257,15 +319,35 @@ impl DeskSurfaceSlot {
     ///
     /// Returns `true` if the frame changed and the surface was marked dirty.
     pub fn update_frame(&mut self, frame: PaintedFrame) -> bool {
-        if self
-            .last_frame
-            .as_ref()
-            .is_some_and(|prev| prev.clear == frame.clear && prev.ops == frame.ops)
-        {
-            return false;
+        if let Some(ref prev) = self.last_frame {
+            if prev.content_eq(&frame) {
+                return false;
+            }
+            let dmg = frame.compute_dirty_rect(
+                prev,
+                self.surf.width as i32,
+                self.surf.height as i32,
+            );
+            match dmg {
+                Some(r) => {
+                    for b in 0..2 {
+                        if !self.buf_full_dirty[b] {
+                            merge_damage(&mut self.buf_damage[b], r);
+                        }
+                    }
+                    if !self.commit_full_dirty {
+                        merge_damage(&mut self.commit_damage, r);
+                    }
+                    self.dirty = true;
+                }
+                None => {
+                    self.mark_full_dirty();
+                }
+            }
+        } else {
+            self.mark_full_dirty();
         }
         self.last_frame = Some(frame);
-        self.dirty = true;
         true
     }
 
@@ -277,7 +359,7 @@ impl DeskSurfaceSlot {
     /// Drops the cached frame (e.g. after resize) so the next paint commits fresh ops.
     pub fn invalidate_frame(&mut self) {
         self.last_frame = None;
-        self.dirty = true;
+        self.mark_full_dirty();
     }
 
     /// Renders and commits the latest frame if dirty and not blocked on `FRAME_DONE`.
@@ -288,10 +370,53 @@ impl DeskSurfaceSlot {
         let Some(ref frame) = self.last_frame else {
             return;
         };
-        render_frame(&self.surf, frame, images, self.bg_pixels.as_deref());
-        let rc = desk.commit_surface(&self.surf, &[]);
+
+        let dbl = self.surf.double_buffered != 0;
+        let idx = if dbl { self.draw_idx } else { 0 };
+        let has_capture = self.capture_preview.is_some();
+
+        let paint_clip = if has_capture || self.buf_full_dirty[idx] {
+            None
+        } else {
+            self.buf_damage[idx]
+        };
+
+        let bg_ref = self
+            .bg_spec
+            .as_ref()
+            .map(|(p, f)| (p.as_str(), f.as_str()));
+        render_frame(&self.surf, frame, images, bg_ref, paint_clip);
+
+        if let Some(ref cp) = self.capture_preview {
+            let _ = desk.capture_blit(
+                &self.surf,
+                cp.target_win_id,
+                cp.x,
+                cp.y,
+                cp.w,
+                cp.h,
+                cp.radius,
+                cp.include_cursor,
+            );
+        }
+
+        let commit_rc = if has_capture || self.commit_full_dirty {
+            desk.commit_surface(&mut self.surf, &[])
+        } else if let Some(cd) = self.commit_damage {
+            desk.commit_surface(&mut self.surf, &[cd])
+        } else {
+            desk.commit_surface(&mut self.surf, &[])
+        };
+
         self.dirty = false;
-        if rc == 0 {
+        if commit_rc == 0 {
+            self.buf_full_dirty[idx] = false;
+            self.buf_damage[idx] = None;
+            self.commit_full_dirty = false;
+            self.commit_damage = None;
+            if dbl {
+                self.draw_idx ^= 1;
+            }
             self.in_flight = true;
         }
     }
@@ -319,20 +444,19 @@ impl DeskSurfaceSlot {
             if matches!(self.role, Role::Popup) && desk.pointer_grab(self.conf.win_id, true) == 0 {
                 self.grabbed = true;
             }
-            self.dirty = true;
+            self.mark_full_dirty();
         }
     }
 
-    /// Exact shared-memory framebuffer footprint (`width * height * 4`).
+    /// Exact shared-memory framebuffer footprint (`width * height * 4 * buffers`).
     pub fn shm_bytes(&self) -> u64 {
-        (self.surf.width as u64) * (self.surf.height as u64) * 4
+        let mult = if self.surf.double_buffered != 0 { 2 } else { 1 };
+        (self.surf.width as u64) * (self.surf.height as u64) * 4 * mult
     }
 
-    /// Cached scaled wallpaper pixel buffer footprint on the heap.
+    /// Cached scaled wallpaper pixel buffer footprint on the heap (zero: stream-blitted to shm).
     pub fn bg_bytes(&self) -> u64 {
-        self.bg_pixels
-            .as_ref()
-            .map_or(0, |v| (v.capacity() as u64) * 4)
+        0
     }
 
     /// Destroys the window and its backing shm surface cleanly.
@@ -346,12 +470,12 @@ impl DeskSurfaceSlot {
     }
 }
 
-/// Maps NSH `Surface` role + attributes to exact `deskd` window type & flags
 /// Maps an NSH `Surface` into `deskd` window type and flags.
 pub fn desk_type_and_flags(surface: &Surface) -> (u32, u32) {
     let role = surface.role();
     let kind = match role {
         Role::Desktop => win_type::DESKTOP,
+        Role::Widget => win_type::WIDGET,
         Role::Panel => win_type::PANEL,
         Role::Popup => win_type::POPUP,
         Role::Overlay => win_type::NOTIFICATION,
@@ -364,6 +488,20 @@ pub fn desk_type_and_flags(surface: &Surface) -> (u32, u32) {
     match role {
         Role::Desktop | Role::Panel => {
             flags |= win_flag::NO_FOCUS | win_flag::SKIP_TASKBAR | win_flag::POSITION_FIXED;
+        }
+        Role::Widget => {
+            flags |= win_flag::SKIP_TASKBAR;
+            if a.focusable.unwrap_or(true) {
+                flags |= win_flag::TAKE_FOCUS;
+            } else {
+                flags |= win_flag::NO_FOCUS;
+            }
+            if surface.position.is_some() {
+                flags |= win_flag::POSITION_FIXED;
+            }
+            if a.closable == Some(false) {
+                flags |= win_flag::NO_WIDGET_BAR;
+            }
         }
         Role::Popup => {
             flags |= win_flag::SKIP_TASKBAR | win_flag::POSITION_FIXED;

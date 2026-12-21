@@ -169,6 +169,36 @@ static const tok_def_t k_defaults[] = {
     { "--shell-wallpaper-glow",       TK_COLOR, "#2E55A8", false },
     { "--shell-wallpaper-hero",       TK_COLOR, "#EEF2FF", false },
     { "--shell-wallpaper-sub",        TK_COLOR, "#7F93C4", false },
+
+    /* unified application semantic tokens (mirrors apps/shared/theme.ts 1:1) */
+    { "--color-scheme",               TK_STR,   "dark",      false },
+    { "--bg-window",                  TK_COLOR, "#161619",   false },
+    { "--bg-titlebar",                TK_COLOR, "#212126",   false },
+    { "--bg-sidebar",                 TK_COLOR, "#1D1D21",   false },
+    { "--bg-inspector",               TK_COLOR, "#1B1B1F",   false },
+    { "--bg-card",                    TK_COLOR, "#232328",   false },
+    { "--bg-surface",                 TK_COLOR, "#2C2C32",   false },
+    { "--bg-control",                 TK_COLOR, "#34343C",   false },
+    { "--bg-control-hover",           TK_COLOR, "#42424C",   false },
+    { "--bg-control-active",          TK_COLOR, "#4E4E5A",   false },
+    { "--bg-field",                   TK_COLOR, "#1A1A1E",   false },
+    { "--bg-zebra",                   TK_COLOR, "#FFFFFF08", false },
+    { "--bg-hover",                   TK_COLOR, "#FFFFFF12", false },
+    { "--bg-stage",                   TK_COLOR, "#0B0C10",   false },
+    { "--border-hairline",            TK_COLOR, "#2F2F36",   false },
+    { "--border-control",             TK_COLOR, "#3E3E48",   false },
+    { "--text-primary",               TK_COLOR, "#F5F5F7",   false },
+    { "--text-secondary",             TK_COLOR, "#A1A1AA",   false },
+    { "--text-muted",                 TK_COLOR, "#71717A",   false },
+    { "--text-disabled",              TK_COLOR, "#52525B",   false },
+    { "--text-on-accent",             TK_COLOR, "#FFFFFF",   false },
+    { "--color-success",              TK_COLOR, "#30D158",   false },
+    { "--color-warning",              TK_COLOR, "#FF9F0A",   false },
+    { "--color-danger",               TK_COLOR, "#FF453A",   false },
+    { "--color-icon",                 TK_COLOR, "#D4D4D8",   false },
+    { "--backdrop-style",             TK_STR,   "none",      false },
+    { "--backdrop-radius",            TK_PX,    "0px",       false },
+    { "--backdrop-tint",              TK_COLOR, "#00000000", false },
 };
 
 #define NDEFAULTS ((int)(sizeof(k_defaults) / sizeof(k_defaults[0])))
@@ -617,6 +647,187 @@ void dui_theme_load_default(void) {
     if (nm[0] == 0)
         return;
     dui_theme_load(nm);
+}
+
+void dui_theme_load_active(void) {
+    /* Respect explicit DUI_THEME_DIR test override before checking /tmp. */
+    const char* env = getenv("DUI_THEME_DIR");
+    if (env == NULL || env[0] == 0) {
+        int len = 0;
+        char* txt = read_text_file("/tmp/desk-theme.txt", &len);
+        if (txt != NULL) {
+            char nm[THEME_NAME_LEN];
+            int n = 0;
+            while (n < len && n < (int)sizeof(nm) - 1 &&
+                    txt[n] != '\n' && txt[n] != '\r' && txt[n] != ' ' && txt[n] != '\t') {
+                nm[n] = txt[n];
+                n++;
+            }
+            nm[n] = 0;
+            free(txt);
+            if (nm[0] != 0 && dui_theme_load(nm))
+                return;
+        }
+    }
+    dui_theme_load_default();
+}
+
+static bool json_extract_str(const char* txt, const char* key, char* out, size_t cap) {
+    if (txt == NULL || key == NULL || out == NULL || cap == 0) return false;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(txt, pat);
+    if (p == NULL) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (p == NULL) return false;
+    p++;
+    skip_ws(&p);
+    if (*p != '"') return false;
+    return parse_string(&p, out, cap);
+}
+
+static bool json_extract_int(const char* txt, const char* key, int32_t* out) {
+    if (txt == NULL || key == NULL || out == NULL) return false;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(txt, pat);
+    if (p == NULL) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (p == NULL) return false;
+    p++;
+    skip_ws(&p);
+    if (*p == '"') {
+        char buf[32];
+        if (!parse_string(&p, buf, sizeof(buf))) return false;
+        return parse_px(buf, out);
+    }
+    if (!isdigit((unsigned char)*p) && *p != '-') return false;
+    char* end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) return false;
+    *out = (int32_t)v;
+    return true;
+}
+
+static inline uint32_t with_alpha(uint32_t argb, uint32_t a) {
+    return ((a & 0xFFu) << 24) | (argb & 0x00FFFFFFu);
+}
+
+/* Glass tint presets matching GLASS_TINTS in apps/shared/theme.ts 1:1. */
+static void resolve_glass_tint(const char* id, uint32_t* out_tint, uint32_t* out_shell_bg) {
+    if (id != NULL && strcmp(id, "glacier") == 0) {
+        *out_tint = 0x4C122A44u; *out_shell_bg = 0x200E223Au;
+    } else if (id != NULL && strcmp(id, "aurora") == 0) {
+        *out_tint = 0x4C102E2Bu; *out_shell_bg = 0x200B2421u;
+    } else if (id != NULL && strcmp(id, "nebula") == 0) {
+        *out_tint = 0x5423123Au; *out_shell_bg = 0x241E1032u;
+    } else if (id != NULL && strcmp(id, "clear") == 0) {
+        *out_tint = 0x180F172Au; *out_shell_bg = 0x120B101Bu;
+    } else {
+        /* obsidian (default) */
+        *out_tint = 0x580B101Bu; *out_shell_bg = 0x240B101Bu;
+    }
+}
+
+void dui_theme_resolve_app_current(dui_app_theme_t* out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    str_copy(out->name, sizeof(out->name), g_name);
+
+    const char* scheme = dui_theme_str("--color-scheme", "dark");
+    out->is_light = (strcmp(scheme, "light") == 0);
+    out->win_radius = dui_theme_px("--win-radius");
+    if (out->win_radius < 0) out->win_radius = 20;
+
+    out->bg_window         = dui_theme_color("--bg-window");
+    out->bg_titlebar       = dui_theme_color("--bg-titlebar");
+    out->bg_sidebar        = dui_theme_color("--bg-sidebar");
+    out->bg_inspector      = dui_theme_color("--bg-inspector");
+    out->bg_card           = dui_theme_color("--bg-card");
+    out->bg_surface        = dui_theme_color("--bg-surface");
+    out->bg_control        = dui_theme_color("--bg-control");
+    out->bg_control_hover  = dui_theme_color("--bg-control-hover");
+    out->bg_control_active = dui_theme_color("--bg-control-active");
+    out->bg_field          = dui_theme_color("--bg-field");
+    out->bg_zebra          = dui_theme_color("--bg-zebra");
+    out->bg_hover          = dui_theme_color("--bg-hover");
+    out->bg_stage          = dui_theme_color("--bg-stage");
+
+    out->border_outer      = dui_theme_color("--win-border-outer");
+    out->border_inner      = dui_theme_color("--win-border-inner");
+    out->border_hairline   = dui_theme_color("--border-hairline");
+    out->border_control    = dui_theme_color("--border-control");
+
+    out->text_primary      = dui_theme_color("--text-primary");
+    out->text_secondary    = dui_theme_color("--text-secondary");
+    out->text_muted        = dui_theme_color("--text-muted");
+    out->text_disabled     = dui_theme_color("--text-disabled");
+    out->text_on_accent    = dui_theme_color("--text-on-accent");
+
+    out->color_accent      = dui_theme_color("--color-accent");
+    out->color_success     = dui_theme_color("--color-success");
+    out->color_warning     = dui_theme_color("--color-warning");
+    out->color_danger      = dui_theme_color("--color-danger");
+    out->color_icon        = dui_theme_color("--color-icon");
+
+    const char* bstyle = dui_theme_str("--backdrop-style", "none");
+    if (strcmp(bstyle, "acrylic") == 0)      out->backdrop_style = 2u;
+    else if (strcmp(bstyle, "blur") == 0)    out->backdrop_style = 1u;
+    else                                     out->backdrop_style = 0u;
+    out->is_glass = (out->backdrop_style != 0u);
+    int32_t brad = dui_theme_px("--backdrop-radius");
+    out->backdrop_radius = (brad > 0) ? (uint32_t)brad : 0u;
+    out->backdrop_tint = dui_theme_color("--backdrop-tint");
+
+    /* Overlay user preferences from live /tmp/desk-settings.json (when no
+     * DUI_THEME_DIR test override is set), falling back to <theme_dir>/settings.json. */
+    int slen = 0;
+    char* stxt = NULL;
+    const char* env_dir = getenv("DUI_THEME_DIR");
+    if (env_dir == NULL || env_dir[0] == 0)
+        stxt = read_text_file("/tmp/desk-settings.json", &slen);
+    if (stxt == NULL) {
+        char spath[THEME_PATH_LEN];
+        snprintf(spath, sizeof(spath), "%s/settings.json", theme_dir());
+        stxt = read_text_file(spath, &slen);
+    }
+    if (stxt != NULL) {
+        char accent_s[32];
+        uint32_t accent_c;
+        if (json_extract_str(stxt, "accent", accent_s, sizeof(accent_s)) &&
+                parse_color(accent_s, &accent_c)) {
+            out->color_accent = 0xFF000000u | (accent_c & 0x00FFFFFFu);
+        }
+        if (out->is_glass) {
+            char gstyle[24], gtint[24];
+            int32_t grad = 0;
+            if (json_extract_str(stxt, "glassStyle", gstyle, sizeof(gstyle))) {
+                if (strcmp(gstyle, "blur") == 0) out->backdrop_style = 1u;
+                else if (strcmp(gstyle, "acrylic") == 0) out->backdrop_style = 2u;
+            }
+            if (json_extract_int(stxt, "glassRadius", &grad) && grad >= 4 && grad <= 48) {
+                out->backdrop_radius = (uint32_t)grad;
+            }
+            if (json_extract_str(stxt, "glassTint", gtint, sizeof(gtint))) {
+                uint32_t tint_argb = 0, shell_bg = 0;
+                resolve_glass_tint(gtint, &tint_argb, &shell_bg);
+                out->backdrop_tint = tint_argb;
+                out->bg_window = shell_bg;
+            }
+        }
+        free(stxt);
+    }
+
+    out->color_accent_soft  = with_alpha(out->color_accent, 0x28u);
+    out->bg_active          = with_alpha(out->color_accent, out->is_light ? 0x26u : 0x38u);
+    out->color_success_soft = with_alpha(out->color_success, out->is_light ? 0x1Fu : 0x24u);
+    out->color_warning_soft = with_alpha(out->color_warning, out->is_light ? 0x1Fu : 0x24u);
+    out->color_danger_soft  = with_alpha(out->color_danger,  out->is_light ? 0x1Fu : 0x24u);
+}
+
+void dui_theme_resolve_app(dui_app_theme_t* out) {
+    dui_theme_load_active();
+    dui_theme_resolve_app_current(out);
 }
 
 /* ---- public readers ------------------------------------------------------ */

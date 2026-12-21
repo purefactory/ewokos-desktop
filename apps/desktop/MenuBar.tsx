@@ -3,13 +3,13 @@
 // glyphs and the clock on the right. It never takes the focus, so the
 // front app stays the one its menus act on.
 
-import { cleanup, Image, signal, Text, View } from "nsh";
+import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import type { DockItem } from "./config";
 import { GLYPHS, GLYPHS_DARK } from "./icons";
 import { type MenuItem, type MenuSpec, menuSize, MenuWindow } from "./Menu";
-import { type Rect, prefs, type WinInfo, windows, wm } from "./system";
-import { theme } from "./theme";
+import { display, type Rect, prefs, setWindowBackdrop, type WinInfo, windows, wm } from "./system";
+import { resolveMenuBarTheme, theme } from "./theme";
 
 const b = theme.menuBar;
 export const SHELL_APP_ID = "desktop";
@@ -44,6 +44,7 @@ export function MenuBar(props: {
 }) {
   const clock = useClock();
   const opened = signal<string | null>(null);
+  const hoveredId = signal<string | null>(null);
   // A press on the open menu's own title dismisses it first; that press
   // must not open it again.
   let dismissed: { id: string; at: number } | null = null;
@@ -68,45 +69,22 @@ export function MenuBar(props: {
   const taskmgr = props.dock.find((i) => i.id === "taskmgr");
   const finder = props.dock.find((i) => i.id === "finder");
 
-  const barColors = () => {
-    const p = prefs();
-    const isLight =
-      p.menuBarStyle === "light" || (p.menuBarStyle === "auto" && p.theme === "apple-light");
-    if (isLight) {
-      return {
-        isLight: true,
-        bg: "#F4F5F8E8",
-        border: "#00000018",
-        text: "#1D1D1F",
-        titleOpen: "#0000001A",
-      };
-    }
-    if (p.menuBarStyle === "auto" && p.theme === "midnight-ocean") {
-      return {
-        isLight: false,
-        bg: "#0C1526DC",
-        border: "#7DD3FC22",
-        text: "#FFFFFF",
-        titleOpen: "#FFFFFF2A",
-      };
-    }
-    if (p.menuBarStyle === "auto" && p.theme === "emerald-noir") {
-      return {
-        isLight: false,
-        bg: "#0A1714DC",
-        border: "#6EE7B722",
-        text: "#FFFFFF",
-        titleOpen: "#FFFFFF2A",
-      };
-    }
-    return {
-      isLight: false,
-      bg: b.background,
-      border: b.border,
-      text: b.text,
-      titleOpen: b.titleOpen,
-    };
+  const barColors = () => resolveMenuBarTheme(prefs());
+
+  const syncBackdrop = () => {
+    const c = barColors();
+    void setWindowBackdrop("menubar", {
+      style: c.backdropStyle,
+      radius: c.backdropRadius,
+      tint: c.backdropTint,
+      cornerRadius: 0,
+    });
   };
+  effect(() => {
+    syncBackdrop();
+  });
+  const initTimer = setTimeout(syncBackdrop, 30);
+  cleanup(() => clearTimeout(initTimer));
 
   const menus: MenuSpec[] = [
     {
@@ -227,37 +205,74 @@ export function MenuBar(props: {
     dismissed = byDismiss ? { id, at: Date.now() } : null;
     opened.set(null);
   };
+  const liveArea = (): Rect => display()?.safe ?? props.area;
+  let lastBarX = props.area.x;
+  let lastBarY = props.area.y;
+  let lastBarW = props.area.width;
+  effect(() => {
+    const a = liveArea();
+    if (a.x === lastBarX && a.y === lastBarY && a.width === lastBarW) return;
+    lastBarX = a.x;
+    lastBarY = a.y;
+    lastBarW = a.width;
+    Window.get("menubar")?.setBounds({
+      origin: { x: a.x, y: a.y },
+      size: { width: a.width, height: b.height },
+    });
+  });
+
   const popupPos = (spec: MenuSpec) => {
-    const rawX = props.area.x + (titleX[spec.id] ?? 0);
+    const a = liveArea();
+    const rawX = a.x + (titleX[spec.id] ?? 0);
     const { width } = menuSize(spec.items());
-    const maxX = Math.max(props.area.x + 6, props.area.x + props.area.width - width - 6);
-    return { x: Math.min(rawX, maxX), y: props.area.y + b.height };
+    const maxX = Math.max(a.x + 6, a.x + a.width - width - 6);
+    return { x: Math.min(rawX, maxX), y: a.y + b.height };
   };
 
   const title = (spec: MenuSpec) => (
     <View
       onLayout={(e: { bounds: { origin: { x: number } } }) => (titleX[spec.id] = e.bounds.origin.x)}
       onPressDown={() => toggle(spec.id)}
-      onMouseEnter={() => hoverSwitch(spec.id)}
+      onMouseEnter={() => {
+        hoveredId.set(spec.id);
+        hoverSwitch(spec.id);
+      }}
+      onMouseLeave={() => {
+        if (hoveredId() === spec.id) hoveredId.set(null);
+      }}
       role="menu"
       accessibilityLabel={spec.label ?? (spec.id === "system" ? "EwokOS" : appName())}
-      class={opened() === spec.id ? "" : "hover:bg-[#FFFFFF1A]"}
       style={{
-        height: b.height - 6,
-        paddingHorizontal: b.titlePadX,
-        borderRadius: b.titleRadius,
+        // A pointer pushed against the top edge must still hit the menu.
+        alignSelf: "stretch",
+        paddingVertical: 4,
         flexDirection: "row",
         alignItems: "center",
-        backgroundColor: opened() === spec.id ? barColors().titleOpen : "transparent",
       }}
     >
-      {spec.id === "system" ? (
-        <Image src={barColors().isLight ? GLYPHS_DARK.ewok : GLYPHS.ewok} style={{ width: b.glyph, height: b.glyph }} />
-      ) : (
-        <Text style={{ fontSize: b.fontSize, fontWeight: spec.bold ? "bold" : "normal", color: barColors().text }}>
-          {spec.id === "app" ? appName() : spec.label}
-        </Text>
-      )}
+      <View
+        style={{
+          alignSelf: "stretch",
+          paddingHorizontal: b.titlePadX,
+          borderRadius: b.titleRadius,
+          flexDirection: "row",
+          alignItems: "center",
+          backgroundColor:
+            opened() === spec.id
+              ? barColors().titleOpen
+              : hoveredId() === spec.id
+                ? barColors().titleHover
+                : "transparent",
+        }}
+      >
+        {spec.id === "system" ? (
+          <Image src={barColors().isLight ? GLYPHS_DARK.ewok : GLYPHS.ewok} style={{ width: b.glyph, height: b.glyph }} />
+        ) : (
+          <Text style={{ fontSize: b.fontSize, fontWeight: spec.bold ? "bold" : "normal", color: barColors().text }}>
+            {spec.id === "app" ? appName() : spec.label}
+          </Text>
+        )}
+      </View>
     </View>
   );
 
@@ -284,8 +299,6 @@ export function MenuBar(props: {
             paddingHorizontal: b.padX - b.titlePadX,
             gap: b.gap,
             backgroundColor: barColors().bg,
-            borderBottomWidth: 1,
-            borderColor: barColors().border,
           }}
         >
           <Each of={menus}>{(spec) => title(spec())}</Each>

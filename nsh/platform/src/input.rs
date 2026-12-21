@@ -39,6 +39,10 @@ pub struct InputController {
     clipboard: String,
     /// Pending clipboard text to publish back to the desktop (`deskd`).
     pending_clipboard: Option<String>,
+    /// Whether the most recent `PointerAction::Down` hit an interactive node
+    /// (pressable control, `<Input>`, or explicit mouse handler). Used by
+    /// desktop widgets to initiate blank-area window dragging automatically.
+    last_down_interactive: bool,
 }
 
 impl Default for InputController {
@@ -60,7 +64,13 @@ impl InputController {
             root: ROOT_ID,
             clipboard: String::new(),
             pending_clipboard: None,
+            last_down_interactive: false,
         }
+    }
+
+    /// Returns whether the last `PointerAction::Down` hit an interactive element.
+    pub fn last_down_interactive(&self) -> bool {
+        self.last_down_interactive
     }
 
     /// Updates the local clipboard cache from the desktop (`deskd` clipboard event).
@@ -124,6 +134,7 @@ impl InputController {
                 }
             }
             PointerAction::Down => {
+                self.last_down_interactive = false;
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
@@ -135,6 +146,7 @@ impl InputController {
                             if let Some(node) = tree.nodes.get(&nid)
                                 && node.events.contains(EventKind::ContextMenu)
                             {
+                                self.last_down_interactive = true;
                                 let local = to_local(tree, nid, page);
                                 control.dispatch_event(
                                     nid,
@@ -162,6 +174,7 @@ impl InputController {
                     && let Some(node) = tree.nodes.get_mut(&fid)
                     && node.kind == ViewKind::Input
                 {
+                    self.last_down_interactive = true;
                     let now = Instant::now();
                     let is_dbl = self.last_input_click.is_some_and(|(t, prev_id, p)| {
                         prev_id == fid
@@ -188,6 +201,7 @@ impl InputController {
                 if let Some(target) = hit
                     && let Some(press_target) = find_press_target(tree, target)
                 {
+                    self.last_down_interactive = true;
                     self.pressed = Some((press_target, page));
                     set_node_state_bit(tree, control, press_target, tw_state::PRESSED, true);
                     if let Some(node) = tree.nodes.get(&press_target)
@@ -360,11 +374,34 @@ impl InputController {
         ke.modifiers = nsh_mods;
         ke.timestamp = self.epoch.elapsed().as_secs_f64() * 1000.0;
 
+        let mut dispatched = false;
         for nid in tree.ancestors(target) {
             if let Some(node) = tree.nodes.get(&nid)
                 && node.events.contains(kind)
             {
                 control.dispatch_event(nid, kind, EventPayload::Key(ke.clone()));
+                dispatched = true;
+            }
+        }
+        // When no specific control is focused, fall back to dispatching window-level
+        // key listeners mounted on top-level `<View onKeyDown={...}>` descendants.
+        if !dispatched && tree.focused.is_none() {
+            let mut queue = std::collections::VecDeque::new();
+            if let Some(root_node) = tree.nodes.get(&self.root) {
+                for &child in &root_node.children {
+                    queue.push_back(child);
+                }
+            }
+            while let Some(nid) = queue.pop_front() {
+                if let Some(node) = tree.nodes.get(&nid) {
+                    if node.events.contains(kind) {
+                        control.dispatch_event(nid, kind, EventPayload::Key(ke.clone()));
+                        break;
+                    }
+                    for &child in &node.children {
+                        queue.push_back(child);
+                    }
+                }
             }
         }
 

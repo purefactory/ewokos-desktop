@@ -31,6 +31,73 @@ bool     dui_theme_load(const char* theme_name);
 /* Load the active theme named by /etc/desk/theme.json, else defaults. */
 void     dui_theme_load_default(void);
 
+/* Load the live active desktop theme (/tmp/desk-theme.txt when present,
+ * falling back to /etc/desk/theme.json, else compiled-in defaults). */
+void     dui_theme_load_active(void);
+
+/* Unified semantic application theme palette — mirrors apps/shared/theme.ts
+ * 1:1 so native C apps and NSH apps render identically across all 5 desktop
+ * themes, custom accent colors, and Prism Glass frosted backdrops. */
+typedef struct {
+    char     name[48];
+    bool     is_light;
+    bool     is_glass;
+    int32_t  win_radius;
+
+    /* Surfaces */
+    uint32_t bg_window;
+    uint32_t bg_titlebar;
+    uint32_t bg_sidebar;
+    uint32_t bg_inspector;
+    uint32_t bg_card;
+    uint32_t bg_surface;
+    uint32_t bg_control;
+    uint32_t bg_control_hover;
+    uint32_t bg_control_active;
+    uint32_t bg_field;
+    uint32_t bg_zebra;
+    uint32_t bg_hover;
+    uint32_t bg_active;
+    uint32_t bg_stage;
+
+    /* Borders */
+    uint32_t border_outer;
+    uint32_t border_inner;
+    uint32_t border_hairline;
+    uint32_t border_control;
+
+    /* Typography */
+    uint32_t text_primary;
+    uint32_t text_secondary;
+    uint32_t text_muted;
+    uint32_t text_disabled;
+    uint32_t text_on_accent;
+
+    /* Semantic accent & status */
+    uint32_t color_accent;
+    uint32_t color_accent_soft;
+    uint32_t color_success;
+    uint32_t color_success_soft;
+    uint32_t color_warning;
+    uint32_t color_warning_soft;
+    uint32_t color_danger;
+    uint32_t color_danger_soft;
+    uint32_t color_icon;
+
+    /* Compositor backdrop (Desk Protocol v1.2 DESK_BACKDROP_NONE/BLUR/ACRYLIC) */
+    uint32_t backdrop_style;
+    uint32_t backdrop_radius;
+    uint32_t backdrop_tint;
+} dui_app_theme_t;
+
+/* Populate `out` from the currently loaded theme + /etc/desk/settings.json
+ * overrides (accent color and Prism Glass style/radius/tint). */
+void     dui_theme_resolve_app_current(dui_app_theme_t* out);
+
+/* Reload live active desktop theme and resolve `out` in one call.
+ * Recommended entry point at C app startup and on DESK_EVT_THEME_CHANGED. */
+void     dui_theme_resolve_app(dui_app_theme_t* out);
+
 /* Resolve a color token to ARGB 0xAARRGGBB (alpha-over). Invalid or missing
  * values return the compiled-in default (0 if the token is unknown). */
 uint32_t dui_theme_color(const char* token);

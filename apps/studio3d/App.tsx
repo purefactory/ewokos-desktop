@@ -4,6 +4,7 @@
 import { host, Image, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const INSPECTOR_ICON = `data:image/svg+xml,${encodeURIComponent(
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">` +
@@ -32,93 +33,27 @@ interface StudioUi {
   icon: string;
 }
 
-function buildStudioUi(theme: string, accent?: string): StudioUi {
-  const acc = accent && /^#[0-9a-fA-F]{6}$/.test(accent)
-    ? accent
-    : theme === "apple-light"
-      ? "#007aff"
-      : theme === "midnight-ocean"
-        ? "#38bdf8"
-        : theme === "emerald-noir"
-          ? "#34d399"
-          : "#0a84ff";
-  if (theme === "apple-light") {
-    return {
-      isLight: true,
-      bg: "#f5f6f9",
-      bar: "#f5f6f9",
-      inspector: "#f0f2f6",
-      stage: "#0d0f15",
-      surface: "#e6e8ef",
-      control: "#ffffff",
-      controlHover: "#e2e5ed",
-      hoverSubtle: "#0000000c",
-      hairline: "#d8dce3",
-      text: "#1d1d1f",
-      secondary: "#515154",
-      muted: "#7c7c82",
-      accent: acc,
-      icon: "#3a3a3c",
-    };
-  }
-  if (theme === "midnight-ocean") {
-    return {
-      isLight: false,
-      bg: "#0e1526",
-      bar: "#131d33",
-      inspector: "#111b2e",
-      stage: "#080d1a",
-      surface: "#1a2742",
-      control: "#243557",
-      controlHover: "#304670",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#223352",
-      text: "#f0f7ff",
-      secondary: "#9bb3d4",
-      muted: "#6982a6",
-      accent: acc,
-      icon: "#d1dceb",
-    };
-  }
-  if (theme === "emerald-noir") {
-    return {
-      isLight: false,
-      bg: "#0c1614",
-      bar: "#111f1c",
-      inspector: "#0f1c19",
-      stage: "#07100e",
-      surface: "#172b26",
-      control: "#203933",
-      controlHover: "#2a4a42",
-      hoverSubtle: "#ffffff0d",
-      hairline: "#1f3630",
-      text: "#ecfdf5",
-      secondary: "#9abfb3",
-      muted: "#678c80",
-      accent: acc,
-      icon: "#cde3db",
-    };
-  }
+function studioUiFromTokens(t: ThemeTokens): StudioUi {
   return {
-    isLight: false,
-    bg: "#121316",
-    bar: "#18191d",
-    inspector: "#1c1d21",
-    stage: "#0d0f15",
-    surface: "#23252b",
-    control: "#2c2e36",
-    controlHover: "#393c46",
-    hoverSubtle: "#ffffff0d",
-    hairline: "#292b32",
-    text: "#f5f5f7",
-    secondary: "#989aa3",
-    muted: "#64666f",
-    accent: acc,
-    icon: "#c8c8d0",
+    isLight: t["--is-light"],
+    bg: t["--bg-window"],
+    bar: t["--bg-titlebar"],
+    inspector: t["--bg-inspector"],
+    stage: t["--bg-stage"],
+    surface: t["--bg-surface"],
+    control: t["--bg-control"],
+    controlHover: t["--bg-control-hover"],
+    hoverSubtle: t["--bg-hover"],
+    hairline: t["--border-hairline"],
+    text: t["--text-primary"],
+    secondary: t["--text-secondary"],
+    muted: t["--text-muted"],
+    accent: t["--color-accent"],
+    icon: t["--color-icon"],
   };
 }
 
-const ui = signal<StudioUi>(buildStudioUi("macos-dark"));
+const ui = signal<StudioUi>(studioUiFromTokens(resolveTokens({})));
 
 interface Scene3dStatus {
   ok?: boolean;
@@ -156,16 +91,16 @@ const LIGHTS = [
   { id: 2, label: "Emerald" },
 ] as const;
 
-const INSPECTOR_W = 232;
+const INSPECTOR_W = 216;
 const TOP_H = 44;
-const BOTTOM_H = 50;
-const STAGE_PAD = 12;
+const BOTTOM_H = 46;
+const STAGE_PAD = 10;
 
 function App() {
   const status = signal<Scene3dStatus>({});
   const subId = signal<string | null>(null);
   const showInspector = signal(true);
-  const winSize = signal({ w: 980, h: 620 });
+  const winSize = signal({ w: 820, h: 520 });
   const lastRectKey = signal("");
 
   const sendCmd = async (cmd: string) => {
@@ -243,32 +178,13 @@ function App() {
     syncSubsurfaceRect();
   };
 
-  const loadTheme = async () => {
-    try {
-      const [th, sh] = await Promise.all([
-        host.call("ewok.fs.read", { path: "/etc/desk/theme.json" }).catch(() => null),
-        host.call("ewok.fs.read", { path: "/etc/desk/shell.json" }).catch(() => null),
-      ]);
-      const thJson = (th as any)?.text ? JSON.parse((th as any).text) : null;
-      const shJson = (sh as any)?.text ? JSON.parse((sh as any).text) : null;
-      if (thJson?.theme || shJson?.accent) {
-        ui.set(buildStudioUi(thJson?.theme ?? "macos-dark", shJson?.accent));
-      }
-    } catch {}
-  };
+  createThemeStore({
+    syncBackdrop: true,
+    onChange: (tok) => ui.set(studioUiFromTokens(tok)),
+  });
 
   setTimeout(() => {
-    let curTheme = "macos-dark";
-    let curAccent: string | undefined;
-    host.on("ewok.settings.changed", (ev: any) => {
-      if (ev && typeof ev === "object") {
-        if (typeof ev.theme === "string") curTheme = ev.theme;
-        if (typeof ev.accent === "string") curAccent = ev.accent;
-        ui.set(buildStudioUi(curTheme, curAccent));
-      }
-    });
     void (async () => {
-      await loadTheme();
       await attach3D();
       syncSubsurfaceRect();
     })();
@@ -278,7 +194,21 @@ function App() {
       void (async () => {
         try {
           const st = (await host.call("ewok.subsurface.status", { id })) as Scene3dStatus;
-          if (st?.ok) status.set(st);
+          if (st?.ok) {
+            const prev = status();
+            if (
+              prev.fps !== st.fps ||
+              prev.drawMs !== st.drawMs ||
+              prev.targetFps !== st.targetFps ||
+              prev.autoRotate !== st.autoRotate ||
+              prev.zoom !== st.zoom ||
+              prev.scene !== st.scene ||
+              prev.tris !== st.tris ||
+              prev.backend !== st.backend
+            ) {
+              status.set(st);
+            }
+          }
         } catch {}
       })();
     }, 200);
@@ -325,10 +255,10 @@ function App() {
             const scene = SCENES[st.scene ?? 0]?.label ?? "Torus Knot";
             return (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                <Text style={{ fontSize: 14, fontWeight: "600", color: ui().text }}>
+                <Text style={{ fontSize: 16, fontWeight: "600", color: ui().text }}>
                   {scene}
                 </Text>
-                <Text style={{ fontSize: 11, color: ui().secondary }}>
+                <Text style={{ fontSize: 13, color: ui().secondary }}>
                   {`${st.fps ?? 0} fps · ${st.drawMs ?? 0} ms`}
                 </Text>
               </View>
@@ -343,7 +273,7 @@ function App() {
                   onPress={() => void cycleRefresh()}
                   hoverStyle={{ backgroundColor: ui().controlHover }}
                   style={{
-                    height: 26,
+                    height: 34,
                     paddingHorizontal: 10,
                     borderRadius: 6,
                     backgroundColor: ui().control,
@@ -351,7 +281,7 @@ function App() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: ui().text }}>
+                  <Text style={{ fontSize: 13, fontWeight: "600", color: ui().text }}>
                     {target === 0 ? "MAX" : `${target} Hz`}
                   </Text>
                 </Button>
@@ -363,8 +293,8 @@ function App() {
                 onPress={toggleInspector}
                 hoverStyle={{ backgroundColor: ui().controlHover }}
                 style={{
-                  width: 28,
-                  height: 26,
+                  width: 34,
+                  height: 32,
                   borderRadius: 6,
                   backgroundColor: showInspector() ? ui().control : "transparent",
                   alignItems: "center",
@@ -415,15 +345,15 @@ function App() {
                 onPress={() => void orbit(b.dyaw, b.dpitch)}
                 hoverStyle={{ backgroundColor: ui().controlHover }}
                 style={{
-                  width: 30,
-                  height: 28,
+                  width: 36,
+                  height: 34,
                   borderRadius: 6,
                   backgroundColor: ui().control,
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ fontSize: 13, color: ui().text }}>{b.label}</Text>
+                <Text style={{ fontSize: 15, color: ui().text }}>{b.label}</Text>
               </Button>
             ))}
 
@@ -433,29 +363,29 @@ function App() {
               onPress={() => void adjustZoom(45)}
               hoverStyle={{ backgroundColor: ui().controlHover }}
               style={{
-                width: 30,
-                height: 28,
+                width: 36,
+                height: 34,
                 borderRadius: 6,
                 backgroundColor: ui().control,
                 alignItems: "center",
                 justifyContent: "center",
               }}
             >
-              <Text style={{ fontSize: 14, color: ui().text }}>−</Text>
+              <Text style={{ fontSize: 16, color: ui().text }}>−</Text>
             </Button>
             <Button
               onPress={() => void adjustZoom(-45)}
               hoverStyle={{ backgroundColor: ui().controlHover }}
               style={{
-                width: 30,
-                height: 28,
+                width: 36,
+                height: 34,
                 borderRadius: 6,
                 backgroundColor: ui().control,
                 alignItems: "center",
                 justifyContent: "center",
               }}
             >
-              <Text style={{ fontSize: 14, color: ui().text }}>+</Text>
+              <Text style={{ fontSize: 16, color: ui().text }}>+</Text>
             </Button>
           </View>
 
@@ -467,7 +397,7 @@ function App() {
                   onPress={() => void toggleSpin()}
                   hoverStyle={{ backgroundColor: spinning ? "#1e90ff" : ui().controlHover }}
                   style={{
-                    height: 28,
+                    height: 34,
                     paddingHorizontal: 12,
                     borderRadius: 6,
                     backgroundColor: spinning ? ui().accent : ui().control,
@@ -475,7 +405,7 @@ function App() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 12, fontWeight: "500", color: "#ffffff" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "500", color: "#ffffff" }}>
                     {spinning ? "Spin" : "Paused"}
                   </Text>
                 </Button>
@@ -484,7 +414,7 @@ function App() {
                   onPress={() => void sendCmd("reset")}
                   hoverStyle={{ backgroundColor: ui().controlHover }}
                   style={{
-                    height: 28,
+                    height: 34,
                     paddingHorizontal: 10,
                     borderRadius: 6,
                     backgroundColor: "transparent",
@@ -492,7 +422,7 @@ function App() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 12, color: ui().secondary }}>Reset</Text>
+                  <Text style={{ fontSize: 14, color: ui().secondary }}>Reset</Text>
                 </Button>
               </View>
             );
@@ -525,7 +455,7 @@ function App() {
                 <View style={{ flexDirection: "column", gap: 18 }}>
                   {/* Scene Picker */}
                   <View style={{ flexDirection: "column", gap: 4 }}>
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: ui().muted, paddingHorizontal: 8, marginBottom: 4 }}>
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted, paddingHorizontal: 8, marginBottom: 4 }}>
                       SCENE
                     </Text>
                     {SCENES.map((sc) => {
@@ -536,7 +466,7 @@ function App() {
                           onPress={() => void sendCmd(`scene ${sc.id}`)}
                           hoverStyle={{ backgroundColor: active ? "#0a84ff33" : "#ffffff0d" }}
                           style={{
-                            height: 32,
+                            height: 40,
                             paddingHorizontal: 10,
                             borderRadius: 7,
                             backgroundColor: active ? "#0a84ff26" : "transparent",
@@ -546,7 +476,7 @@ function App() {
                         >
                           <Text
                             style={{
-                              fontSize: 13,
+                              fontSize: 15,
                               fontWeight: active ? "600" : "400",
                               color: active ? "#5eb0ff" : ui().text,
                             }}
@@ -560,7 +490,7 @@ function App() {
 
                   {/* Shading Segmented Grid */}
                   <View style={{ flexDirection: "column", gap: 6 }}>
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: ui().muted, paddingHorizontal: 8 }}>
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted, paddingHorizontal: 8 }}>
                       SHADING
                     </Text>
                     <View style={{ flexDirection: "column", gap: 4 }}>
@@ -578,7 +508,7 @@ function App() {
                                 hoverStyle={{ backgroundColor: active ? ui().controlHover : "#ffffff0d" }}
                                 style={{
                                   flex: 1,
-                                  height: 30,
+                                  height: 36,
                                   borderRadius: 7,
                                   backgroundColor: active ? ui().control : ui().surface,
                                   alignItems: "center",
@@ -587,7 +517,7 @@ function App() {
                               >
                                 <Text
                                   style={{
-                                    fontSize: 12,
+                                    fontSize: 14,
                                     fontWeight: active ? "600" : "400",
                                     color: active ? ui().text : ui().secondary,
                                   }}
@@ -604,7 +534,7 @@ function App() {
 
                   {/* Lighting Segmented Bar */}
                   <View style={{ flexDirection: "column", gap: 6 }}>
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: ui().muted, paddingHorizontal: 8 }}>
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted, paddingHorizontal: 8 }}>
                       LIGHTING
                     </Text>
                     <View
@@ -625,7 +555,7 @@ function App() {
                             hoverStyle={{ backgroundColor: active ? ui().controlHover : "#ffffff0a" }}
                             style={{
                               flex: 1,
-                              height: 26,
+                              height: 34,
                               borderRadius: 6,
                               backgroundColor: active ? ui().control : "transparent",
                               alignItems: "center",
@@ -634,7 +564,7 @@ function App() {
                           >
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: 13,
                                 fontWeight: active ? "600" : "400",
                                 color: active ? ui().text : ui().secondary,
                               }}
@@ -654,7 +584,7 @@ function App() {
             {() => {
               const st = status();
               return (
-                <Text style={{ fontSize: 11, color: ui().muted, paddingHorizontal: 6 }}>
+                <Text style={{ fontSize: 13, color: ui().muted, paddingHorizontal: 6 }}>
                   {`Desk v1.1 · ${st.g2d ? "G2D" : "CPU"} · ${st.triangles ?? 0} tris`}
                 </Text>
               );
@@ -667,7 +597,7 @@ function App() {
 }
 
 mount(() => (
-  <Window id="main" defaultSize={{ width: 980, height: 620 }}>
+  <Window id="main" transparent defaultSize={{ width: 820, height: 520 }}>
     {App}
   </Window>
 ));

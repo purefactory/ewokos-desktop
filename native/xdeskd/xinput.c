@@ -106,16 +106,12 @@ void xbridge_handle_desk_event(xbridge_t* b, const desk_event_t* ev) {
         w->xinfo->winr.y = c->y;
 
         if (c->width > 0 && c->height > 0) {
-            int32_t dw = (int32_t)c->width - w->xinfo->wsr.w;
-            int32_t dh = (int32_t)c->height - w->xinfo->wsr.h;
-            if (dw != 0 || dh != 0) {
-                xevent_t xev;
-                memset(&xev, 0, sizeof(xev));
-                xev.type = XEVT_WIN;
-                xev.value.window.event = XEVT_WIN_RESIZE;
-                xev.value.window.v0 = dw;
-                xev.value.window.v1 = dh;
-                xbridge_push_event(b, w, &xev);
+            int32_t cw = (int32_t)c->width;
+            int32_t ch = (int32_t)c->height;
+            if (cw != w->target_w || ch != w->target_h) {
+                w->target_w = cw;
+                w->target_h = ch;
+                w->resize_dirty = true;
             }
         }
         break;
@@ -282,6 +278,69 @@ void xbridge_handle_desk_event(xbridge_t* b, const desk_event_t* ev) {
                 push_im(b, w, XIM_STATE_RELEASE, (int32_t)ch, 0, 0);
             }
         }
+        break;
+    }
+
+    case DESK_EVT_TOUCH_DOWN:
+    case DESK_EVT_TOUCH_MOTION:
+    case DESK_EVT_TOUCH_UP:
+    case DESK_EVT_TOUCH_CANCEL: {
+        const desk_evt_touch_t* te = &ev->u.touch;
+        xbridge_win_t* w = xbridge_find_by_desk_win(b, te->win_id);
+        if (w == NULL || w->xinfo == NULL)
+            break;
+
+        int32_t tst = TOUCH_STATE_RELEASE;
+        if (ev->hdr.type == DESK_EVT_TOUCH_DOWN) tst = TOUCH_STATE_PRESS;
+        else if (ev->hdr.type == DESK_EVT_TOUCH_MOTION) tst = TOUCH_STATE_MOVE;
+        else if (ev->hdr.type == DESK_EVT_TOUCH_CANCEL) tst = TOUCH_STATE_CANCEL;
+
+        xevent_t xev;
+        memset(&xev, 0, sizeof(xev));
+        xev.type = XEVT_TOUCH_MT;
+        xev.state = 1;
+        xev.value.touch.touchs[0].id = (uint32_t)te->id;
+        xev.value.touch.touchs[0].x = te->x;
+        xev.value.touch.touchs[0].y = te->y;
+        xev.value.touch.touchs[0].state = tst;
+        xbridge_push_event(b, w, &xev);
+
+        /* Primary finger also drives XEVT_MOUSE so legacy widgets work seamlessly. */
+        if (te->slot == 0) {
+            b->ptr_x = te->x;
+            b->ptr_y = te->y;
+            if (tst == TOUCH_STATE_PRESS) {
+                w->btn_down = true;
+                w->down_btn = DESK_BTN_LEFT;
+                w->down_x = te->x;
+                w->down_y = te->y;
+                w->dragged = false;
+                push_mouse(b, w, MOUSE_STATE_DOWN, MOUSE_BUTTON_LEFT,
+                        te->x, te->y, te->x, te->y);
+            } else if (tst == TOUCH_STATE_MOVE) {
+                if (!w->dragged &&
+                        (abs_i32(te->x - w->down_x) > XDESKD_CLICK_SLOP_PX ||
+                         abs_i32(te->y - w->down_y) > XDESKD_CLICK_SLOP_PX))
+                    w->dragged = true;
+                push_mouse(b, w, MOUSE_STATE_DRAG, MOUSE_BUTTON_LEFT,
+                        te->x, te->y, w->down_x, w->down_y);
+            } else {
+                bool was_click = (tst == TOUCH_STATE_RELEASE) && w->btn_down && !w->dragged;
+                int32_t fx = w->down_x, fy = w->down_y;
+                w->btn_down = false;
+                w->dragged = false;
+                push_mouse(b, w, MOUSE_STATE_UP, MOUSE_BUTTON_LEFT,
+                        te->x, te->y, fx, fy);
+                if (was_click)
+                    push_mouse(b, w, MOUSE_STATE_CLICK, MOUSE_BUTTON_LEFT,
+                            te->x, te->y, fx, fy);
+            }
+        }
+        break;
+    }
+
+    case DESK_EVT_THEME_CHANGED: {
+        xbridge_broadcast_theme_repaint(b);
         break;
     }
 

@@ -149,7 +149,11 @@ int main(void) {
     CHECK(strcmp(dui_theme_name(), "macos-dark") == 0);
     CHECK(dui_theme_color("--titlebar-active-top") != 0xF03A3D45u);
     CHECK(dui_theme_px("--shell-dock-height") == 72);       /* layout identical */
-    CHECK(dui_theme_px("--win-radius") == 10);
+    CHECK(dui_theme_px("--win-radius") == 20);
+    CHECK(dui_theme_px("--title-h") == 56);
+    CHECK(dui_theme_load("prism-glass") == true);
+    CHECK(dui_theme_px("--win-radius") == 20);
+    CHECK(dui_theme_load("macos-dark") == true);
     CHECK(dui_theme_color("--shell-wallpaper-top") != 0xFF0A1428u);
 
     /* 10. every non-default token used by our sources exists in the defaults
@@ -179,12 +183,68 @@ int main(void) {
     CHECK(dui_theme_color("--shell-dock-shadow") == 0x4D000000u);
     CHECK(dui_theme_color("--shell-menubar-bg-top") == 0xF00E1014u);
     CHECK(dui_theme_color("--shell-dock-tooltip-bg") == 0xF20B0D11u);
-    CHECK(dui_theme_color("--color-accent") == 0xFF5B9DFFu);
+    CHECK(dui_theme_color("--color-accent") == 0xFF0A84FFu);
     CHECK(dui_theme_color("--shell-icon-demo-top") == 0xFF6A5AF0u);
     CHECK(dui_theme_color("--shell-wallpaper-bottom") == 0xFF0A1222u);
     CHECK(dui_theme_px("--shell-menubar-height") == 32);
     CHECK(dui_theme_px("--shell-dock-tooltip-font") == 15);
     CHECK(strcmp(dui_theme_str("--font-ui", "x"), "ui") == 0);
+
+    /* 12. unified C/NSH app semantic theme resolution across all 5 themes */
+    dui_app_theme_t at;
+    CHECK(dui_theme_load("macos-dark") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass);
+    CHECK(at.bg_window == 0xFF161619u);
+    CHECK(at.bg_card == 0xFF232328u);
+    CHECK(at.text_primary == 0xFFF5F5F7u);
+    CHECK(at.backdrop_style == 0u);
+
+    CHECK(dui_theme_load("apple-light") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.is_light && !at.is_glass);
+    CHECK(at.bg_window == 0xFFF2F3F7u);
+    CHECK(at.bg_card == 0xFFFFFFFFu);
+    CHECK(at.text_primary == 0xFF1D1D1Fu);
+
+    CHECK(dui_theme_load("midnight-ocean") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass);
+    CHECK(at.bg_window == 0xFF0D1526u);
+    CHECK(at.bg_card == 0xFF162440u);
+
+    CHECK(dui_theme_load("emerald-noir") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass);
+    CHECK(at.bg_window == 0xFF0C1714u);
+    CHECK(at.bg_card == 0xFF152924u);
+
+    CHECK(dui_theme_load("prism-glass") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && at.is_glass);
+    CHECK(at.backdrop_style == 2u);
+    CHECK(at.backdrop_radius == 18u);
+    CHECK(at.backdrop_tint == 0x580B101Bu);
+    CHECK(at.bg_window == 0x240B101Bu);
+
+    /* 13. settings.json accent + Prism Glass overrides */
+    setenv("DUI_THEME_DIR", g_dir, 1);
+    write_file("themes/prism-glass.json",
+        "{\"name\":\"prism-glass\",\"tokens\":{"
+        "\"--color-scheme\":\"dark\",\"--backdrop-style\":\"acrylic\","
+        "\"--backdrop-radius\":\"18px\",\"--backdrop-tint\":\"#0B101B58\","
+        "\"--bg-window\":\"#0B101B24\"}}");
+    write_file("settings.json",
+        "{\"accent\":\"#af52de\",\"glassStyle\":\"blur\",\"glassRadius\":24,\"glassTint\":\"nebula\"}");
+    CHECK(dui_theme_load("prism-glass") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.is_glass);
+    CHECK(at.color_accent == 0xFFAF52DEu);
+    CHECK(at.color_accent_soft == 0x28AF52DEu);
+    CHECK(at.backdrop_style == 1u);
+    CHECK(at.backdrop_radius == 24u);
+    CHECK(at.backdrop_tint == 0x5423123Au);
+    CHECK(at.bg_window == 0x241E1032u);
 
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", g_dir);

@@ -18,10 +18,16 @@ pub mod tree;
 pub mod windows;
 
 pub use crate::{
-    host::{DEFAULT_FONT_SCALE, ewokos_environment, ewokos_environment_with_scale},
+    host::{
+        DEFAULT_FONT_SCALE, ewokos_environment, ewokos_environment_with_scale,
+        ewokos_environment_with_ui_scale,
+    },
     input::InputController,
     nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
-    paint::{PaintedFrame, paint_root, paint_tree},
+    paint::{
+        DEFAULT_CLEAR_ARGB, DrawCmd, FontRole, PaintedFrame, TRANSPARENT_CLEAR_ARGB, paint_root,
+        paint_tree,
+    },
     raster::{DecodedImage, ImageTable, SourceImageCache},
     text::{EwokTextEngine, EwokTextLayout},
     tree::{TreeSink, ViewNode, ViewTree},

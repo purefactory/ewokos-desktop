@@ -39,7 +39,8 @@ DISK_IMG    = $(DEPLOY_OUT)/root_aarch64-desk.img
 
 OBJS        = $(HOST_OUT)/desk_geometry.o $(HOST_OUT)/desk_protocol.o
 TESTS       = $(HOST_OUT)/test_geometry $(HOST_OUT)/test_protocol \
-              $(HOST_OUT)/test_theme $(HOST_OUT)/test_theme_tokens
+              $(HOST_OUT)/test_theme $(HOST_OUT)/test_theme_tokens \
+              $(HOST_OUT)/test_widget
 
 .PHONY: help all test check check-fonts platform-test \
         ewokos nsh-native deploy-rootfs deploy-image deploy-apps run verify clean distclean
@@ -85,11 +86,18 @@ $(HOST_OUT)/dui_theme.o: $(LIBDUI_DIR)/src/dui_theme.c $(LIBDUI_DIR)/include/dui
 $(HOST_OUT)/test_theme_tokens: tests/test_theme_tokens.c $(HOST_OUT)/dui_theme.o | $(HOST_OUT)
 	$(CC) $(CFLAGS) $(WARN) -Wno-sign-conversion $(DUI_INC) tests/test_theme_tokens.c $(HOST_OUT)/dui_theme.o -o $@
 
+$(HOST_OUT)/desk_widget.o: native/deskd/desk_widget.c native/deskd/desk_widget.h $(LIBDUI_DIR)/include/dui/dui_draw.h $(PROTO_DIR)/include/desk/theme.h | $(HOST_OUT)
+	$(CC) $(CFLAGS) $(WARN) -Wno-sign-conversion -Wno-implicit-int-float-conversion $(DUI_INC) -Inative/deskd -c $< -o $@
+
+$(HOST_OUT)/test_widget: tests/test_widget.c $(HOST_OUT)/desk_widget.o $(HOST_OUT)/dui_draw.o | $(HOST_OUT)
+	$(CC) $(CFLAGS) $(WARN) -Wno-sign-conversion -Wno-implicit-int-float-conversion $(DUI_INC) -Inative/deskd tests/test_widget.c $(HOST_OUT)/desk_widget.o $(HOST_OUT)/dui_draw.o -lm -o $@
+
 test: $(TESTS)
 	./$(HOST_OUT)/test_geometry
 	./$(HOST_OUT)/test_protocol
 	./$(HOST_OUT)/test_theme
 	./$(HOST_OUT)/test_theme_tokens
+	./$(HOST_OUT)/test_widget
 
 check: $(TESTS)
 	@echo "strict-warning build OK"
@@ -134,7 +142,7 @@ EWOK_CFLAGS  = -march=armv8-a -Wall -Wextra -fPIC \
 	-fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
 	-Wno-unused-parameter -Wno-incompatible-pointer-types \
 	-Wno-int-conversion -Wno-implicit-function-declaration \
-	-mno-outline-atomics -std=gnu11 -D__ewokos__=1 -DARCH_BOOST -O2 \
+	-mno-outline-atomics -std=gnu11 -D__ewokos__=1 -DARCH_BOOST -O3 \
 	$(EWOK_INC)
 EWOK_LDLIB      = -L$(EWOKOS_SDK)/lib
 EWOK_LIBC       = --start-group -lewoksys -lc -lgloss -lopenlibm --end-group
@@ -180,6 +188,9 @@ EWOK_LINK = $(EWOK_LD) -Ttext=100
 $(EWOK_OUT)/deskd: $(DESKD_OBJS) $(PROTO_OBJS) $(EWOK_OUT)/libdui.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
+$(EWOK_OUT)/fbdisplayd: $(call ewok_objs,native/fbdisplayd) | $(EWOK_OUT)
+	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
+
 $(EWOK_OUT)/deskhold: $(call ewok_objs,native/deskhold) | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_LIBC)
 
@@ -210,7 +221,7 @@ $(EWOK_OUT)/nsh: $(NSH_SRCS) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
 nsh-native: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
 	FORCE_NSH=1 EWOKOS_SDK=$(EWOKOS_SDK) EWOK_TC=$(EWOK_TC) ./scripts/build-nsh-native.sh
 
-EWOK_BINS = deskd xdeskd audiod nsh deskhold taskmgr desk-audio desk-video desk-3d
+EWOK_BINS = fbdisplayd deskd xdeskd audiod nsh deskhold taskmgr desk-audio desk-video desk-3d
 ewokos: $(addprefix $(EWOK_OUT)/,$(EWOK_BINS))
 
 # ---------------------------------------------------------------------------
@@ -233,14 +244,24 @@ $(BASE_ROOTFS)/.stamp: $(HOST_RF_IMG)
 
 deploy-rootfs: ewokos
 	rm -rf $(OVERLAY)
-	mkdir -p $(OVERLAY)/drivers $(OVERLAY)/bin $(OVERLAY)/etc/desk/themes \
+	mkdir -p $(OVERLAY)/drivers/virt $(OVERLAY)/bin $(OVERLAY)/etc/desk/themes \
 		$(OVERLAY)/usr/system/fonts $(OVERLAY)/usr/system/wallpapers \
 		$(OVERLAY)/apps
 	cp deploy/assets/fonts/SarasaMonoSC-Regular.ttf $(OVERLAY)/usr/system/fonts/
-	cp deploy/assets/wallpapers/*.jpg $(OVERLAY)/usr/system/wallpapers/
+	@for f in deploy/assets/wallpapers/*.jpg deploy/assets/wallpapers/*.jpeg deploy/assets/wallpapers/*.png; do \
+		[ -f "$$f" ] && cp "$$f" "$(OVERLAY)/usr/system/wallpapers/" || true; \
+	done
+	cp $(EWOK_OUT)/fbdisplayd $(OVERLAY)/drivers/virt/fbdisplayd
 	cp $(EWOK_OUT)/deskd $(EWOK_OUT)/xdeskd $(EWOK_OUT)/audiod $(OVERLAY)/drivers/
 	cp $(addprefix $(EWOK_OUT)/,nsh deskhold taskmgr desk-audio desk-video desk-3d) $(OVERLAY)/bin/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
+	@if [ -d "apps/shared" ]; then \
+		mkdir -p "$(OVERLAY)/apps/shared"; \
+		for f in apps/shared/*.tsx apps/shared/*.ts apps/shared/*.jsx apps/shared/*.js; do \
+			case "$$f" in *.test.*|*'*'*) continue ;; esac; \
+			if [ -f "$$f" ]; then cp "$$f" "$(OVERLAY)/apps/shared/"; fi; \
+		done; \
+	fi
 	@for app in $(NSH_APPS); do \
 		mkdir -p "$(OVERLAY)/apps/$$app"; \
 		for f in apps/$$app/*.tsx apps/$$app/*.ts apps/$$app/*.jsx apps/$$app/*.js apps/$$app/nsh.json; do \
@@ -253,7 +274,7 @@ deploy-rootfs: ewokos
 	cp deploy/desk.json deploy/display.json $(OVERLAY)/etc/
 	cp deploy/fonts.json deploy/shell.json deploy/theme.json $(OVERLAY)/etc/desk/
 	cp deploy/themes/*.json $(OVERLAY)/etc/desk/themes/
-	chmod 755 $(OVERLAY)/drivers/deskd $(OVERLAY)/drivers/xdeskd $(OVERLAY)/drivers/audiod $(addprefix $(OVERLAY)/bin/,nsh deskhold taskmgr desk-audio desk-video desk-3d)
+	chmod 755 $(OVERLAY)/drivers/virt/fbdisplayd $(OVERLAY)/drivers/deskd $(OVERLAY)/drivers/xdeskd $(OVERLAY)/drivers/audiod $(addprefix $(OVERLAY)/bin/,nsh deskhold taskmgr desk-audio desk-video desk-3d)
 	@echo "staged $(OVERLAY)"
 
 # Fast-path: when $(DISK_IMG) already exists and no binary/font/wallpaper/base-image
@@ -267,6 +288,8 @@ deploy-image: ewokos $(BASE_ROOTFS)/.stamp
 		for f in $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) \
 		         deploy/assets/fonts/SarasaMonoSC-Regular.ttf \
 		         deploy/assets/wallpapers/*.jpg \
+		         deploy/assets/wallpapers/*.jpeg \
+		         deploy/assets/wallpapers/*.png \
 		         $(BASE_ROOTFS)/.stamp; do \
 			if [ -e "$$f" ] && [ "$$f" -nt "$(BINS_STAMP)" ]; then \
 				need_full=1; break; \

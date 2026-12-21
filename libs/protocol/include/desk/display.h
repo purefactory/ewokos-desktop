@@ -36,6 +36,19 @@ typedef uint32_t desk_rotation_t;
 #define DESK_DISPLAY_FLAG_TOUCH     (1u << 1)  /* has touch input */
 #define DESK_DISPLAY_FLAG_VIRTUAL   (1u << 2)  /* headless/virtual output */
 
+/* Display power states (v1.2: DESK_REQ_SET_DISPLAY_POWER / DESK_EVT_DISPLAY_POWER) */
+enum {
+    DESK_POWER_ON  = 0u,
+    DESK_POWER_DIM = 1u,
+    DESK_POWER_OFF = 2u
+};
+
+/* System color scheme (v1.2: DESK_EVT_THEME_CHANGED) */
+enum {
+    DESK_COLOR_SCHEME_LIGHT = 0u,
+    DESK_COLOR_SCHEME_DARK  = 1u
+};
+
 /* Display change mask (v1.0: DESK_REQ_SET_DISPLAY_CONFIG / DESK_EVT_DISPLAY_CHANGED) */
 #define DESK_DISPLAY_CHG_MODE       (1u << 0)  /* width / height changed */
 #define DESK_DISPLAY_CHG_ROTATION   (1u << 1)  /* rotation changed */

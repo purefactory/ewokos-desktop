@@ -28,7 +28,8 @@ enum {
     DESK_WIN_TYPE_TOOLTIP      = 3, /* non-interactive hint surface */
     DESK_WIN_TYPE_PANEL        = 4, /* dock/panel/status bar: placed by WM, no focus needed */
     DESK_WIN_TYPE_DESKTOP      = 5, /* wallpaper/background layer, bottom-most */
-    DESK_WIN_TYPE_NOTIFICATION = 6  /* notification surface, top-most, no focus */
+    DESK_WIN_TYPE_NOTIFICATION = 6, /* notification surface, top-most, no focus */
+    DESK_WIN_TYPE_WIDGET       = 7  /* desktop widget layer: above wallpaper, strictly below normal app windows */
 };
 typedef uint32_t desk_win_type_t;
 
@@ -40,19 +41,20 @@ enum {
 };
 typedef uint32_t desk_win_state_t;
 
-/* Compositing layer derived from the window type: desktop 0 < normal/dialog 1
- * < panel 2 < popup/tooltip 3 < notification 4. The overall compositing order
- * is (layer, z), where z is the within-layer order. */
+/* Compositing layer derived from the window type: desktop 0 < widget 1
+ * < normal/dialog 2 < panel 3 < popup/tooltip 4 < notification 5.
+ * The overall compositing order is (layer, z), where z is the within-layer order. */
 static inline uint32_t desk_win_layer_of(uint32_t type) {
     switch (type) {
     case DESK_WIN_TYPE_DESKTOP: return 0;
+    case DESK_WIN_TYPE_WIDGET: return 1;
     case DESK_WIN_TYPE_NORMAL:
-    case DESK_WIN_TYPE_DIALOG: return 1;
-    case DESK_WIN_TYPE_PANEL: return 2;
+    case DESK_WIN_TYPE_DIALOG: return 2;
+    case DESK_WIN_TYPE_PANEL: return 3;
     case DESK_WIN_TYPE_POPUP:
-    case DESK_WIN_TYPE_TOOLTIP: return 3;
-    case DESK_WIN_TYPE_NOTIFICATION: return 4;
-    default: return 1;
+    case DESK_WIN_TYPE_TOOLTIP: return 4;
+    case DESK_WIN_TYPE_NOTIFICATION: return 5;
+    default: return 2;
     }
 }
 
@@ -74,13 +76,17 @@ static inline uint32_t desk_win_layer_of(uint32_t type) {
 #define DESK_WIN_FLAG_POSITION_FIXED  (1u << 9)  /* honoured x/y (popups/tooltips only) */
 #define DESK_WIN_FLAG_SKIP_TASKBAR    (1u << 10) /* WM should not list this window in task switcher */
 #define DESK_WIN_FLAG_TAKE_FOCUS      (1u << 11) /* request focus on map if no other window demands it */
+#define DESK_WIN_FLAG_NO_ANIM         (1u << 12) /* v1.2: disable implicit compositor transitions (OSD/menu) */
+#define DESK_WIN_FLAG_NO_WIDGET_BAR   (1u << 13) /* v1.2: widget draws its own chrome (e.g. X SpriteWin), suppress deskd mini-bar */
+#define DESK_WIN_FLAG_BODY_DRAG       (1u << 14) /* v1.2: allow compositor drag directly on non-interactive widget body pixels */
 
 /* Flags the client is allowed to request at all (WM may grant a subset). */
 #define DESK_WIN_FLAG_CLIENT_MASK ( \
     DESK_WIN_FLAG_DECORATED | DESK_WIN_FLAG_RESIZABLE | DESK_WIN_FLAG_MAXIMIZABLE | \
     DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_ALWAYS_ON_TOP | DESK_WIN_FLAG_NO_FOCUS | \
     DESK_WIN_FLAG_NO_INPUT | DESK_WIN_FLAG_HIDE_CURSOR | DESK_WIN_FLAG_TOUCH_NATIVE | \
-    DESK_WIN_FLAG_POSITION_FIXED | DESK_WIN_FLAG_SKIP_TASKBAR | DESK_WIN_FLAG_TAKE_FOCUS)
+    DESK_WIN_FLAG_POSITION_FIXED | DESK_WIN_FLAG_SKIP_TASKBAR | DESK_WIN_FLAG_TAKE_FOCUS | \
+    DESK_WIN_FLAG_NO_ANIM | DESK_WIN_FLAG_NO_WIDGET_BAR | DESK_WIN_FLAG_BODY_DRAG)
 
 /* Close-request reasons carried in DESK_EVT_WIN_CLOSE (payload value field). */
 #define DESK_WIN_CLOSE_USER     1u  /* user clicked the close button / shortcut */
@@ -96,6 +102,41 @@ static inline uint32_t desk_win_layer_of(uint32_t type) {
 
 /* Window parent relationship flags (v1.0: DESK_REQ_WIN_SET_PARENT). */
 #define DESK_PARENT_MODAL       (1u << 0)  /* blocks input to parent while mapped */
+
+/* Window backdrop effect styles (v1.2: DESK_REQ_WIN_SET_BACKDROP). */
+enum {
+    DESK_BACKDROP_NONE    = 0u,
+    DESK_BACKDROP_BLUR    = 1u,  /* Gaussian/box blur of composited content behind window */
+    DESK_BACKDROP_ACRYLIC = 2u   /* blur + translucent tint overlay */
+};
+
+/* Region update flags (v1.2: DESK_REQ_WIN_SET_REGIONS). */
+#define DESK_REGION_SET_OPAQUE  (1u << 0)  /* apply opaque[0..opaque_count) (0 clears) */
+#define DESK_REGION_SET_INPUT   (1u << 1)  /* apply input[0..input_count) (0 resets to full window) */
+
+/* Virtual input injection kinds (v1.2: DESK_REQ_INJECT_INPUT). */
+enum {
+    DESK_INJECT_PTR_MOTION = 1u, /* a=x, b=y, c=dx, d=dy */
+    DESK_INJECT_PTR_BUTTON = 2u, /* a=DESK_BTN_*, b=pressed(0/1), c=x, d=y */
+    DESK_INJECT_PTR_AXIS   = 3u, /* a=DESK_AXIS_*, b=value(1/120 units), c=0, d=0 */
+    DESK_INJECT_KEY        = 4u, /* a=DESK_KEY_*, b=pressed(0/1), c=DESK_MOD_*, d=utf8_byte_or_0 */
+    DESK_INJECT_TOUCH      = 5u  /* a=slot, b=state(0=up,1=down,2=move), c=x, d=y */
+};
+
+/* Capture flags (v1.2: DESK_REQ_CAPTURE_FRAME). */
+#define DESK_CAPTURE_INCLUDE_CURSOR (1u << 0)
+
+/* Window visual transform easing & flags (v1.2: DESK_REQ_WIN_SET_TRANSFORM).
+ * Visual transforms decouple presentation (animation, Expose, gesture drag,
+ * fade) from logical window geometry so apps never re-layout per frame. */
+#define DESK_FIXED_ONE              65536     /* 1.0 in signed 16.16 fixed point */
+#define DESK_TRANSFORM_EASE_MASK    0x00FFu
+enum {
+    DESK_TRANSFORM_EASE_NONE   = 0u, /* immediate snap */
+    DESK_TRANSFORM_EASE_OUT    = 1u, /* smooth cubic ease-out */
+    DESK_TRANSFORM_EASE_SPRING = 2u  /* spring overshoot-and-settle curve */
+};
+#define DESK_TRANSFORM_RESET        (1u << 8) /* target identity: tx=0,ty=0,scale=1.0,opacity=255 */
 
 typedef struct {
     int32_t  win_id;         /* server-assigned, unique per connection */

@@ -3,11 +3,16 @@
   "name": "Finder",
   "window": {
     "title": "Finder",
-    "width": 1210,
-    "height": 860
+    "width": 1360,
+    "height": 840
   },
   "capabilities": {
     "windows": true,
-    "host": ["ewok.fs.list", "ewok.fs.read", "ewok.sys.launch"]
+    "host": [
+      "ewok.fs.list",
+      "ewok.fs.read",
+      "ewok.sys.launch",
+      "ewok.window.setBackdrop"
+    ]
   }
 }

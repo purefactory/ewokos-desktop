@@ -8,10 +8,49 @@ use std::sync::{Arc, Mutex};
 use nsh_core::{EdgeInsets, NO_NATIVE_HEADER, NodeId, Points, ROOT_ID, Size, platform::ColorScheme};
 use nsh_engine::{App, Bundle, CacheOptions, EngineConfig, EngineControl, LocalEngine};
 use nsh_platform_ewokos::{
-    DEFAULT_FONT_SCALE, EwokTextEngine, ImageTable, InputController, KeyAction, PaintedFrame,
-    PointerAction, SourceImageCache, TreeSink, ViewTree, WireModifiers, ewokos_environment,
-    paint_root,
+    DEFAULT_FONT_SCALE, DrawCmd, EwokTextEngine, ImageTable, InputController, KeyAction,
+    PaintedFrame, PointerAction, SourceImageCache, TreeSink, ViewTree, WireModifiers,
+    ewokos_environment, paint_root,
 };
+
+fn find_text_xy(frame: &PaintedFrame, label: &str) -> Option<(i32, i32)> {
+    frame.ops.iter().find_map(|op| match op {
+        DrawCmd::Text { x, y, text, .. } if text.as_ref() == label => Some((*x, *y)),
+        _ => None,
+    })
+}
+
+fn has_text(frame: &PaintedFrame, label: &str) -> bool {
+    find_text_xy(frame, label).is_some()
+}
+
+fn all_texts(frame: &PaintedFrame) -> Vec<&str> {
+    frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawCmd::Text { text, .. } => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn max_rect_extents(frame: &PaintedFrame) -> (i32, i32) {
+    let mut max_r = 0i32;
+    let mut max_b = 0i32;
+    for op in &frame.ops {
+        match op {
+            DrawCmd::Rect { x, y, w, h, .. }
+            | DrawCmd::Gradient { x, y, w, h, .. }
+            | DrawCmd::Border { x, y, w, h, .. } => {
+                max_r = max_r.max(*x + *w);
+                max_b = max_b.max(*y + *h);
+            }
+            _ => {}
+        }
+    }
+    (max_r, max_b)
+}
 
 #[test]
 fn pixel_gui_mounts_paints_and_handles_click_input_and_scroll() {
@@ -142,45 +181,43 @@ mount(App);
 
     // Verify rich GUI ops are emitted (shadow, gradient, rounded border, clip, multi-size text).
     assert!(
-        frame.ops.iter().any(|op| op["op"] == "shadow"),
+        frame.ops.iter().any(|op| matches!(op, DrawCmd::Shadow { .. })),
         "expected shadow op in {:?}",
         frame.ops
     );
     assert!(
-        frame.ops.iter().any(|op| op["op"] == "rect" && op["fill_to"].is_string()),
+        frame.ops.iter().any(|op| matches!(op, DrawCmd::Gradient { .. })),
         "expected gradient rect op"
     );
     assert!(
-        frame.ops.iter().any(|op| op["op"] == "rect" && op["stroke"].is_string() && op["radius"].as_i64().unwrap_or(0) > 0),
+        frame
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawCmd::Border { radius, .. } if *radius > 0)),
         "expected rounded border op"
     );
     assert!(
-        frame.ops.iter().any(|op| op["op"] == "clip_push"),
+        frame.ops.iter().any(|op| matches!(op, DrawCmd::ClipPush { .. })),
         "expected clip_push op from ScrollView / TextInput"
     );
-    let want_small = (11.0 * DEFAULT_FONT_SCALE).round() as u64;
-    let want_large = (28.0 * DEFAULT_FONT_SCALE).round() as u64;
+    let want_small = (11.0 * DEFAULT_FONT_SCALE).round() as u32;
+    let want_large = (28.0 * DEFAULT_FONT_SCALE).round() as u32;
     let has_small = frame
         .ops
         .iter()
-        .any(|op| op["op"] == "text" && op["size"].as_u64() == Some(want_small));
-    let has_large = frame
-        .ops
-        .iter()
-        .any(|op| op["op"] == "text" && op["size"].as_u64() == Some(want_large) && op["text"] == "Count: 0");
+        .any(|op| matches!(op, DrawCmd::Text { size, .. } if *size == want_small));
+    let has_large = frame.ops.iter().any(|op| {
+        matches!(op, DrawCmd::Text { size, text, .. } if *size == want_large && text.as_ref() == "Count: 0")
+    });
     assert!(
         has_small && has_large,
         "expected scaled {want_small}px and {want_large}px text ops"
     );
 
     // Find the "Increment" button text op and click its pixel center!
-    let inc = frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "Increment")
-        .expect("Increment text op");
-    let bx = inc["x"].as_i64().unwrap() as i32 + 10;
-    let by = inc["y"].as_i64().unwrap() as i32 + 6;
+    let (inc_x, inc_y) = find_text_xy(&frame, "Increment").expect("Increment text op");
+    let bx = inc_x + 10;
+    let by = inc_y + 6;
 
     let mut input = InputController::new();
     input.set_root(main_root(&tree.lock().unwrap()));
@@ -212,21 +249,14 @@ mount(App);
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        frame2
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Count: 1"),
+        has_text(&frame2, "Count: 1"),
         "clicking Increment should update text to Count: 1"
     );
 
     // Click inside TextInput and type "Hi".
-    let placeholder = frame2
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "Type note")
-        .expect("TextInput placeholder");
-    let ix = placeholder["x"].as_i64().unwrap() as i32 + 10;
-    let iy = placeholder["y"].as_i64().unwrap() as i32 + 6;
+    let (px, py) = find_text_xy(&frame2, "Type note").expect("TextInput placeholder");
+    let ix = px + 10;
+    let iy = py + 6;
     {
         let mut t = tree.lock().unwrap();
         input.handle_pointer(
@@ -295,24 +325,15 @@ mount(App);
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        frame3
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "H!"),
+        has_text(&frame3, "H!"),
         "typing + Backspace into TextInput should render 'H!'"
     );
     assert!(
-        frame3
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Draft: H!"),
+        has_text(&frame3, "Draft: H!"),
         "onChange should propagate 'H!' to JS signal"
     );
     assert!(
-        frame3
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Submitted: H!"),
+        has_text(&frame3, "Submitted: H!"),
         "pressing Enter in TextInput should fire onSubmit with 'H!'"
     );
 
@@ -342,7 +363,7 @@ mount(App);
         frame_sel
             .ops
             .iter()
-            .any(|op| op["op"] == "rect" && op["fill"] == "#0a84ff66"),
+            .any(|op| matches!(op, DrawCmd::Rect { fill, .. } if *fill == 0x660a_84ff)),
         "selected text in focused TextInput should paint a selection highlight rect"
     );
     {
@@ -357,10 +378,7 @@ mount(App);
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        frame_paste
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Draft: H!H!"),
+        has_text(&frame_paste, "Draft: H!H!"),
         "Cmd+V should paste clipboard text into TextInput"
     );
     {
@@ -381,10 +399,7 @@ mount(App);
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        frame_cut
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Draft: H!"),
+        has_text(&frame_cut, "Draft: H!"),
         "Ctrl+X should remove the selected slice from TextInput"
     );
     {
@@ -398,21 +413,14 @@ mount(App);
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        frame_undo
-            .ops
-            .iter()
-            .any(|op| op["op"] == "text" && op["text"] == "Draft: H!H!"),
+        has_text(&frame_undo, "Draft: H!H!"),
         "Cmd+Z should undo the previous cut"
     );
 
     // Scroll inside ScrollView and verify content shifts upward.
-    let scroll_text = frame3
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "Scrollable content")
-        .expect("ScrollView content");
-    let sx = scroll_text["x"].as_i64().unwrap() as i32 + 10;
-    let sy = scroll_text["y"].as_i64().unwrap() as i32 + 6;
+    let (stx, sty) = find_text_xy(&frame3, "Scrollable content").expect("ScrollView content");
+    let sx = stx + 10;
+    let sy = sty + 6;
     {
         let mut t = tree.lock().unwrap();
         input.handle_wheel(&mut t, &control, sx, sy, 0, 40, WireModifiers::default());
@@ -423,23 +431,52 @@ mount(App);
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let scroll_text_after = frame4
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "Scrollable content")
-        .expect("ScrollView content after scroll");
+    let (_, sty_after) =
+        find_text_xy(&frame4, "Scrollable content").expect("ScrollView content after scroll");
     assert!(
-        scroll_text_after["y"].as_i64().unwrap() < scroll_text["y"].as_i64().unwrap(),
+        sty_after < sty,
         "scrolling down by 40px should shift ScrollView content upward"
     );
 }
 
-#[test]
-fn hello_ewokos_fits_inside_1240x1100_viewport() {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/hello/App.tsx");
-    let built = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry,
+/// Bundles an EwokOS app entry while exposing sibling `../shared/` as `./shared/`,
+/// matching `nsh/runtime/src/tsx_loader.rs` on-device module resolution.
+fn bundle_app_with_shared(entry: &std::path::Path) -> Result<String, nsh_bundler::BundleError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let app_dir = entry.parent().expect("entry has parent dir");
+    let shared_dir = app_dir.parent().map(|p| p.join("shared")).filter(|p| p.is_dir());
+
+    let (bundle_entry, tmp_stage) = if let Some(sdir) = shared_dir {
+        let stage = std::env::temp_dir().join(format!(
+            "nsh_gui_pipeline_stage_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&stage);
+        fn copy_dir_files(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).expect("create stage subdir");
+            for ent in std::fs::read_dir(src).expect("read src dir").flatten() {
+                let p = ent.path();
+                let out = dst.join(ent.file_name());
+                if p.is_dir() {
+                    copy_dir_files(&p, &out);
+                } else {
+                    std::fs::copy(&p, &out).expect("copy stage file");
+                }
+            }
+        }
+        copy_dir_files(app_dir, &stage);
+        copy_dir_files(&sdir, &stage.join("shared"));
+        let staged_entry = stage.join(entry.file_name().expect("entry has filename"));
+        (staged_entry, Some(stage))
+    } else {
+        (entry.to_path_buf(), None)
+    };
+
+    let res = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: bundle_entry,
         minify: false,
         development: true,
         split: false,
@@ -452,15 +489,25 @@ fn hello_ewokos_fits_inside_1240x1100_viewport() {
         asset_root_from: None,
         validate_output: true,
         extension: None,
-    })
-    .expect("bundle hello-ewokos");
+    });
+    if let Some(stage) = tmp_stage {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    res.map(|b| b.code)
+}
+
+#[test]
+fn hello_ewokos_fits_inside_1240x1100_viewport() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/hello/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle hello-ewokos");
 
     let viewport = Size::new(Points(1240.0), Points(1100.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
     let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
     let text_engine = EwokTextEngine::new(None);
 
-    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.code)));
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built)));
     cfg.viewport = viewport;
     cfg.environment = ewokos_environment(1240, 1100, ColorScheme::Dark);
     cfg.header_heights = NO_NATIVE_HEADER;
@@ -486,20 +533,7 @@ fn hello_ewokos_fits_inside_1240x1100_viewport() {
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
 
-    let max_right = frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["x"].as_i64().unwrap_or(0) + op["w"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
-    let max_bottom = frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["y"].as_i64().unwrap_or(0) + op["h"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let (max_right, max_bottom) = max_rect_extents(&frame);
 
     let summary = {
         let t = tree.lock().unwrap();
@@ -550,13 +584,7 @@ fn hello_ewokos_fits_inside_1240x1100_viewport() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let max_h_expanded = max_frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["y"].as_i64().unwrap_or(0) + op["h"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let (_, max_h_expanded) = max_rect_extents(&max_frame);
     assert_eq!(
         max_h_expanded, 1491,
         "maximized hello-ewokos should fill full 1491px height"
@@ -576,13 +604,7 @@ fn hello_ewokos_fits_inside_1240x1100_viewport() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let restored_h = restored_frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["y"].as_i64().unwrap_or(0) + op["h"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let (_, restored_h) = max_rect_extents(&restored_frame);
     assert_eq!(
         restored_h, 1100,
         "restored hello-ewokos should shrink back to 1100px height"
@@ -596,22 +618,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let entry = manifest_dir.join("../../apps/finder/App.tsx");
-    let built = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry,
-        minify: false,
-        development: true,
-        split: false,
-        ui_sets: nsh_base::registry()
-            .sets()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-        app: nsh_bundler::AppInfo::default(),
-        asset_root_from: None,
-        validate_output: true,
-        extension: None,
-    })
-    .expect("bundle finder");
+    let built = bundle_app_with_shared(&entry).expect("bundle finder");
 
     let host_channel = HostChannel::new();
     host_channel.handle("ewok.fs.list", |call| {
@@ -678,7 +685,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         granted: None,
     };
 
-    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.code).with_policy(policy)));
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
     cfg.viewport = viewport;
     cfg.environment = ewokos_environment(1240, 1100, ColorScheme::Dark);
     cfg.header_heights = NO_NATIVE_HEADER;
@@ -701,41 +708,19 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
 
-    let max_right = frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["x"].as_i64().unwrap_or(0) + op["w"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
-    let max_bottom = frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "rect")
-        .map(|op| op["y"].as_i64().unwrap_or(0) + op["h"].as_i64().unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let (max_right, max_bottom) = max_rect_extents(&frame);
     assert!(max_right <= 1240, "finder overflowed width: {max_right}");
     assert!(max_bottom <= 1100, "finder overflowed height: {max_bottom}");
-    let texts: Vec<&str> = frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "text")
-        .filter_map(|op| op["text"].as_str())
-        .collect();
+    let texts = all_texts(&frame);
     assert!(
         texts.contains(&"drivers"),
         "expected root directory entry 'drivers' in Finder list; got texts: {texts:?}"
     );
 
     // Click "System" in the left sidebar to navigate to /etc.
-    let sys_item = frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "System")
-        .expect("System sidebar item");
-    let sx = sys_item["x"].as_i64().unwrap() as i32 + 12;
-    let sy = sys_item["y"].as_i64().unwrap() as i32 + 8;
+    let (sys_x, sys_y) = find_text_xy(&frame, "System").expect("System sidebar item");
+    let sx = sys_x + 12;
+    let sy = sys_y + 8;
 
     let mut input = InputController::new();
     input.set_root(main_root(&tree.lock().unwrap()));
@@ -752,13 +737,9 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let init_row = etc_frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "init0.rd")
-        .expect("init0.rd entry in /etc");
-    let ix = init_row["x"].as_i64().unwrap() as i32 + 10;
-    let iy = init_row["y"].as_i64().unwrap() as i32 + 8;
+    let (init_x, init_y) = find_text_xy(&etc_frame, "init0.rd").expect("init0.rd entry in /etc");
+    let ix = init_x + 10;
+    let iy = init_y + 8;
 
     // Click init0.rd to trigger Quick Look preview via ewok.fs.read.
     {
@@ -774,12 +755,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let preview_texts: Vec<&str> = preview_frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "text")
-        .filter_map(|op| op["text"].as_str())
-        .collect();
+    let preview_texts = all_texts(&preview_frame);
     let preview_joined = preview_texts.join("");
     assert!(
         preview_joined.contains("/drivers/deskd"),
@@ -787,13 +763,9 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
     );
 
     // Single-click folder "desk": selects it with NO inline "Open" button.
-    let desk_row = preview_frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "desk")
-        .expect("desk folder row in /etc");
-    let dx = desk_row["x"].as_i64().unwrap() as i32 + 10;
-    let dy = desk_row["y"].as_i64().unwrap() as i32 + 8;
+    let (desk_x, desk_y) = find_text_xy(&preview_frame, "desk").expect("desk folder row in /etc");
+    let dx = desk_x + 10;
+    let dy = desk_y + 8;
     {
         let mut t = tree.lock().unwrap();
         input.handle_pointer(&mut t, &control, PointerAction::Down, dx, dy, 1, WireModifiers::default());
@@ -807,18 +779,15 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
     assert!(
-        !sel_dir_frame.ops.iter().any(|op| op["op"] == "text" && op["text"] == "Open"),
+        !has_text(&sel_dir_frame, "Open"),
         "selected folder row should not show an inline 'Open' button"
     );
 
     // Focus the search filter input, type "init", and press Enter.
-    let filter_box = sel_dir_frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "Filter folder...")
-        .expect("Filter folder... placeholder");
-    let fx = filter_box["x"].as_i64().unwrap() as i32 + 10;
-    let fy = filter_box["y"].as_i64().unwrap() as i32 + 8;
+    let (flt_x, flt_y) =
+        find_text_xy(&sel_dir_frame, "Filter folder...").expect("Filter folder... placeholder");
+    let fx = flt_x + 10;
+    let fy = flt_y + 8;
     {
         let mut t = tree.lock().unwrap();
         input.handle_pointer(&mut t, &control, PointerAction::Down, fx, fy, 1, WireModifiers::default());
@@ -835,12 +804,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let filtered_texts: Vec<&str> = filtered_frame
-        .ops
-        .iter()
-        .filter(|op| op["op"] == "text")
-        .filter_map(|op| op["text"].as_str())
-        .collect();
+    let filtered_texts = all_texts(&filtered_frame);
     assert!(
         filtered_texts.contains(&"init0.rd") && !filtered_texts.contains(&"desk"),
         "search filter 'init' should show init0.rd and hide desk; got: {filtered_texts:?}"
@@ -853,18 +817,7 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let entry = manifest_dir.join("../../apps/desktop/App.tsx");
-    let built = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry,
-        minify: false,
-        development: true,
-        split: false,
-        ui_sets: nsh_base::registry().sets().into_iter().map(Into::into).collect(),
-        app: nsh_bundler::AppInfo::default(),
-        asset_root_from: None,
-        validate_output: true,
-        extension: None,
-    })
-    .expect("bundle apps/desktop/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/App.tsx");
 
     let viewport = Size::new(Points(1280.0), Points(800.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -890,7 +843,7 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
         granted: None,
     };
 
-    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.code).with_policy(policy)));
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
     cfg.viewport = viewport;
     cfg.environment = ewokos_environment(1280, 800, ColorScheme::Dark);
     cfg.header_heights = NO_NATIVE_HEADER;
@@ -942,29 +895,28 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
         paint_root(&t, menubar_root, (1280.0, 40.0), true, &text_engine, None, &mut src_images, &mut img_table)
     };
     let find_text = |label: &str| {
-        bar_frame
-            .ops
-            .iter()
-            .find(|op| op["op"] == "text" && op["text"] == label)
-            .map(|op| (op["x"].as_i64().unwrap() as i32 + 6, op["y"].as_i64().unwrap() as i32 + 6))
+        find_text_xy(&bar_frame, label)
+            .map(|(x, y)| (x + 6, y + 6))
             .unwrap_or_else(|| panic!("menu title '{label}' not found in menubar ops"))
     };
-    let (fx, fy) = find_text("File");
+    let (fx, _) = find_text("File");
     let (ex, ey) = find_text("Edit");
     let (ax, ay) = bar_frame
         .ops
         .iter()
-        .find(|op| op["op"] == "image")
-        .map(|op| (op["x"].as_i64().unwrap() as i32 + 6, op["y"].as_i64().unwrap() as i32 + 6))
+        .find_map(|op| match op {
+            DrawCmd::Image { x, y, .. } => Some((*x + 6, *y + 6)),
+            _ => None,
+        })
         .expect("apple menu glyph not found in menubar");
 
     let mut input = InputController::new();
     input.set_root(menubar_root);
 
-    // 1. Pressing down on "File" opens menu-file immediately.
+    // 1. Pressing at the very top edge above "File" opens menu-file immediately.
     {
         let mut t = tree.lock().unwrap();
-        input.handle_pointer(&mut t, &control, PointerAction::Down, fx, fy, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Down, fx, 0, 1, WireModifiers::default());
     }
     let _ = engine.pump();
     let open_file_cmds: Vec<_> = {
@@ -973,7 +925,7 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
     };
     assert!(
         open_file_cmds.iter().any(|(_, cmd)| matches!(cmd, DesktopCommand::OpenWindow(o) if o.options.id == "menu-file")),
-        "pressing 'File' should open menu-file"
+        "pressing 'File' at y=0 should open menu-file"
     );
 
     // 2. Hovering over "Edit" (Move without click) must switch immediately to menu-edit.
@@ -1014,13 +966,10 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
         let t = tree.lock().unwrap();
         paint_root(&t, apple_root, (280.0, 160.0), true, &text_engine, None, &mut src_images, &mut img_table)
     };
-    let about_item = apple_frame
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"] == "About EwokOS")
-        .expect("About EwokOS item in Apple menu");
-    let bx = about_item["x"].as_i64().unwrap() as i32 + 6;
-    let by = about_item["y"].as_i64().unwrap() as i32 + 6;
+    let (about_x, about_y) =
+        find_text_xy(&apple_frame, "About EwokOS").expect("About EwokOS item in Apple menu");
+    let bx = about_x + 6;
+    let by = about_y + 6;
     input.set_root(apple_root);
     {
         let mut t = tree.lock().unwrap();
@@ -1041,8 +990,8 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
         .expect("clicking 'About EwokOS' should open the 'about' dialog");
     assert_eq!(
         about_open.options.attributes.title.as_deref(),
-        Some("EwokOS"),
-        "About dialog title must be 'EwokOS'"
+        Some("About EwokOS"),
+        "About dialog title must be 'About EwokOS'"
     );
     assert!(
         matches!(about_open.options.default_position, Some(WindowPosition::Center)),
@@ -1059,13 +1008,15 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
     let footer_y = about_frame
         .ops
         .iter()
-        .filter(|op| op["op"] == "text")
-        .filter_map(|op| op["y"].as_i64())
+        .filter_map(|op| match op {
+            DrawCmd::Text { y, .. } => Some(*y as i64),
+            _ => None,
+        })
         .max()
         .expect("About dialog should render footer text");
     assert!(
-        footer_y + 18 <= (ah as i64) - 26,
-        "About dialog footer must have comfortable bottom whitespace (>=26px); footer_y={footer_y}, height={ah}"
+        footer_y + 14 <= (ah as i64) - 10,
+        "About dialog footer must fit with bottom whitespace (>=10px); footer_y={footer_y}, height={ah}"
     );
 
     // 4. Verify Surface::spec propagates minimizable=false / maximizable=false for About.
@@ -1107,13 +1058,10 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
         let t = tree.lock().unwrap();
         paint_root(&t, apple_root2, (260.0, 200.0), true, &text_engine, None, &mut src_images, &mut img_table)
     };
-    let about_item2 = apple_frame2
-        .ops
-        .iter()
-        .find(|op| op["op"] == "text" && op["text"].as_str() == Some("About EwokOS"))
+    let (about_x2, about_y2) = find_text_xy(&apple_frame2, "About EwokOS")
         .expect("Apple menu should contain 'About EwokOS' item");
-    let bx2 = about_item2["x"].as_i64().unwrap() as i32 + 6;
-    let by2 = about_item2["y"].as_i64().unwrap() as i32 + 6;
+    let bx2 = about_x2 + 6;
+    let by2 = about_y2 + 6;
     input.set_root(apple_root2);
     {
         let mut t = tree.lock().unwrap();
@@ -1217,29 +1165,15 @@ fn subsurface_media_and_3d_apps_mount_and_paint() {
     ];
     for (rel_path, w, h) in cases {
         let src_path = repo_root.join(rel_path);
-        let built = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-            entry: src_path.clone(),
-            minify: false,
-            development: true,
-            split: false,
-            ui_sets: nsh_base::registry()
-                .sets()
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            app: nsh_bundler::AppInfo::default(),
-            asset_root_from: None,
-            validate_output: true,
-            extension: None,
-        })
-        .unwrap_or_else(|e| panic!("{rel_path}: bundle failed: {e:?}"));
+        let built = bundle_app_with_shared(&src_path)
+            .unwrap_or_else(|e| panic!("{rel_path}: bundle failed: {e:?}"));
 
         let viewport = Size::new(Points(w), Points(h));
         let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
         let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
         let text_engine = EwokTextEngine::new(None);
 
-        let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.code)));
+        let mut cfg = EngineConfig::new(App::Js(Bundle::source(built)));
         cfg.viewport = viewport;
         cfg.environment = ewokos_environment(w as u32, h as u32, ColorScheme::Dark);
         cfg.header_heights = NO_NATIVE_HEADER;

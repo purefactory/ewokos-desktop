@@ -53,6 +53,9 @@ int32_t desk_call(desk_conn_t* c, uint16_t type,
 int32_t desk_get_display(desk_conn_t* c, uint32_t index, desk_display_t* out);
 int32_t desk_set_display_config(desk_conn_t* c, uint32_t index,
         uint32_t change_mask, desk_rotation_t rotation, uint32_t scale);
+int32_t desk_set_display_mode(desk_conn_t* c, uint32_t index,
+        uint32_t width, uint32_t height);
+int32_t desk_set_display_power(desk_conn_t* c, uint32_t index, uint32_t power_state);
 
 /* ---- surfaces & v1.1 subsurfaces / GPU ------------------------------------ */
 int32_t desk_surface_create(desk_conn_t* c, uint32_t w, uint32_t h,
@@ -115,6 +118,25 @@ int32_t desk_win_set_parent(desk_conn_t* c, int32_t win_id,
         int32_t parent_win_id, uint32_t flags);
 int32_t desk_win_interactive_move(desk_conn_t* c, int32_t win_id);
 int32_t desk_win_interactive_resize(desk_conn_t* c, int32_t win_id, uint32_t edges);
+
+/* ---- v1.2 atomic configure, constraints, backdrop, regions, capture ------- */
+int32_t desk_win_ack_configure(desk_conn_t* c, int32_t win_id, uint32_t epoch);
+int32_t desk_win_set_size_hints(desk_conn_t* c, int32_t win_id,
+        int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h,
+        int32_t step_w, int32_t step_h);
+int32_t desk_win_set_backdrop(desk_conn_t* c, int32_t win_id,
+        uint32_t style, uint32_t radius, uint32_t tint_argb, uint32_t corner_radius);
+int32_t desk_win_set_regions(desk_conn_t* c, int32_t win_id, uint32_t flags,
+        const desk_rect_t* opaque, uint32_t opaque_count,
+        const desk_rect_t* input, uint32_t input_count);
+int32_t desk_win_set_transform(desk_conn_t* c, int32_t win_id, uint32_t flags,
+        int32_t tx, int32_t ty, int32_t scale_x, int32_t scale_y,
+        uint32_t opacity, uint32_t duration_ms);
+int32_t desk_inject_input(desk_conn_t* c, uint32_t kind, uint32_t flags,
+        int32_t a, int32_t b, int32_t c_arg, int32_t d_arg);
+int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
+        uint32_t display_index, uint32_t flags, uint32_t max_w, uint32_t max_h,
+        desk_rep_capture_frame_t* out);
 
 /* ---- seat / global grabs -------------------------------------------------- */
 int32_t desk_pointer_grab(desk_conn_t* c, int32_t win_id, bool enable);
