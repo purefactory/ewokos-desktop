@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use nsh_core::{
     ContextMenuEvent, EventKind, EventPayload, KeyEvent, MouseButton, MouseEvent, NodeId, Point,
-    PointerEvents, PointerType, Points, PressEvent, ROOT_ID, ViewKind, WheelDelta, WheelEvent,
+    PointerEvents, PointerType, Points, PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    ViewKind, WheelDelta, WheelEvent,
     element::SharedString,
     platform::InputModality,
     tailwind::state as tw_state,
@@ -17,13 +18,50 @@ use crate::{
     tree::{ViewNode, ViewTree},
 };
 
-/// Interaction controller that translates raw NSP pointer/wheel/key messages
+/// Discrete touch contact transitions delivered by `deskd` v1.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchAction {
+    /// Finger touched the screen.
+    Down,
+    /// Finger moved while in contact.
+    Move,
+    /// Finger lifted cleanly.
+    Up,
+    /// System gesture grab cancelled the contact.
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTouch {
+    id: u32,
+    target: NodeId,
+    path: Vec<NodeId>,
+    start: Point<Points>,
+    pos: Point<Points>,
+    pressure: f32,
+    scroll_node: Option<NodeId>,
+    scrolling: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PointerScrollDrag {
+    root: NodeId,
+    scroll_node: NodeId,
+    horizontal: bool,
+    start: Point<Points>,
+    last: Point<Points>,
+    active: bool,
+}
+
+/// Interaction controller that translates raw NSP pointer/wheel/key/touch messages
 /// into pixel-accurate NSH engine events and state updates.
 pub struct InputController {
     /// Nodes currently in the hovered ancestor chain.
     hovered: Vec<NodeId>,
     /// Node currently pressed by the primary pointer button (and its press origin).
     pressed: Option<(NodeId, Point<Points>)>,
+    /// Active pointer drag-to-scroll tracking for `<Scroll>` containers.
+    pointer_scroll: Option<PointerScrollDrag>,
     /// Last pointer position in surface pixels.
     last_pos: Point<Points>,
     /// Last click timestamp + position + click count (for double-click detection).
@@ -43,6 +81,8 @@ pub struct InputController {
     /// (pressable control, `<Input>`, or explicit mouse handler). Used by
     /// desktop widgets to initiate blank-area window dragging automatically.
     last_down_interactive: bool,
+    /// Currently active multi-touch contacts (in surface coordinates).
+    touches: Vec<ActiveTouch>,
 }
 
 impl Default for InputController {
@@ -57,6 +97,7 @@ impl InputController {
         Self {
             hovered: Vec::new(),
             pressed: None,
+            pointer_scroll: None,
             last_pos: Point::default(),
             last_click: None,
             last_input_click: None,
@@ -65,6 +106,7 @@ impl InputController {
             clipboard: String::new(),
             pending_clipboard: None,
             last_down_interactive: false,
+            touches: Vec::new(),
         }
     }
 
@@ -86,6 +128,15 @@ impl InputController {
     /// Routes the next events to the surface whose tree starts at `root`.
     pub fn set_root(&mut self, root: NodeId) {
         self.root = root;
+    }
+
+    /// Cancels any active pointer press or drag-scroll (e.g. when the compositor
+    /// takes over an interactive window move/resize and consumes the mouse-up).
+    pub fn cancel_press(&mut self, tree: &mut ViewTree, control: &EngineControl) {
+        self.pointer_scroll = None;
+        if let Some((pressed_id, _)) = self.pressed.take() {
+            set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
+        }
     }
 
     /// Handles a pointer event (`down`, `up`, `move`) in content pixels.
@@ -110,6 +161,73 @@ impl InputController {
 
         match action {
             PointerAction::Move => {
+                // Pointer drag-to-scroll on `<Scroll>` containers (supports both
+                // horizontal tab/chip bars and vertical panes via mouse/trackpad drag).
+                if let Some(mut ps) = self.pointer_scroll
+                    && ps.root == self.root
+                {
+                    let dx = page.x.0 - ps.last.x.0;
+                    let dy = page.y.0 - ps.last.y.0;
+                    let total_dx = page.x.0 - ps.start.x.0;
+                    let total_dy = page.y.0 - ps.start.y.0;
+                    let mut delta_to_apply: Option<(f32, f32)> = None;
+
+                    if !ps.active {
+                        let crossed = if ps.horizontal {
+                            total_dx.abs() >= 6.0 && total_dx.abs() >= total_dy.abs() * 0.75
+                        } else {
+                            total_dy.abs() >= 6.0 && total_dy.abs() >= total_dx.abs() * 0.75
+                        };
+                        let cross_axis = if ps.horizontal {
+                            total_dy.abs() >= 10.0 && total_dy.abs() > total_dx.abs() * 1.15
+                        } else {
+                            total_dx.abs() >= 10.0 && total_dx.abs() > total_dy.abs() * 1.15
+                        };
+                        if crossed {
+                            ps.active = true;
+                            if let Some((pid, _)) = self.pressed.take() {
+                                set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
+                            }
+                            delta_to_apply = Some((-total_dx, -total_dy));
+                        } else if cross_axis {
+                            // Cross-axis gesture committed (e.g. vertical swipe-up inside a
+                            // horizontal card deck): relinquish scroll tracking so diagonal
+                            // motion cannot hijack mid-gesture.
+                            self.pointer_scroll = None;
+                        }
+                    } else {
+                        delta_to_apply = Some((-dx, -dy));
+                    }
+
+                    if self.pointer_scroll.is_some() {
+                        ps.last = page;
+                        self.pointer_scroll = Some(ps);
+                    }
+
+                    if let Some((sdx, sdy)) = delta_to_apply {
+                        if let Some(snode) = tree.nodes.get_mut(&ps.scroll_node) {
+                            let max_x = (snode.scroll.content_size.width.0
+                                - snode.frame.size.width.0)
+                                .max(0.0);
+                            let max_y = (snode.scroll.content_size.height.0
+                                - snode.frame.size.height.0)
+                                .max(0.0);
+                            if ps.horizontal {
+                                snode.scroll.offset.x =
+                                    Points((snode.scroll.offset.x.0 + sdx).clamp(0.0, max_x));
+                            } else {
+                                snode.scroll.offset.y =
+                                    Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
+                            }
+                            let offset = snode.scroll.offset;
+                            let applied = snode.scroll.applied;
+                            tree.mark_root_dirty(self.root);
+                            control.scroll(ps.scroll_node, offset, applied);
+                        }
+                        return;
+                    }
+                }
+
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
                 if let Some(target) = hit {
@@ -135,6 +253,7 @@ impl InputController {
             }
             PointerAction::Down => {
                 self.last_down_interactive = false;
+                self.pointer_scroll = None;
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
@@ -197,6 +316,43 @@ impl InputController {
                     self.last_input_click = None;
                 }
 
+                // Track nearest scrollable `<Scroll>` ancestor for pointer drag-to-scroll
+                // unless an inner `<Input>` or explicit `MouseMove` handler owns dragging.
+                if let Some(target) = hit {
+                    for nid in tree.ancestors(target) {
+                        let Some(node) = tree.nodes.get(&nid) else {
+                            continue;
+                        };
+                        if node.kind == ViewKind::Input
+                            || node.events.contains(EventKind::MouseMove)
+                        {
+                            break;
+                        }
+                        if node.kind == ViewKind::Scroll {
+                            let max_x = (node.scroll.content_size.width.0
+                                - node.frame.size.width.0)
+                                .max(0.0);
+                            let max_y = (node.scroll.content_size.height.0
+                                - node.frame.size.height.0)
+                                .max(0.0);
+                            if (node.scroll.horizontal && max_x > 0.5)
+                                || (!node.scroll.horizontal && max_y > 0.5)
+                            {
+                                self.last_down_interactive = true;
+                                self.pointer_scroll = Some(PointerScrollDrag {
+                                    root: self.root,
+                                    scroll_node: nid,
+                                    horizontal: node.scroll.horizontal,
+                                    start: page,
+                                    last: page,
+                                    active: false,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 // Find nearest pressable ancestor.
                 if let Some(target) = hit
                     && let Some(press_target) = find_press_target(tree, target)
@@ -222,6 +378,17 @@ impl InputController {
                 }
             }
             PointerAction::Up => {
+                let was_scrolling = self
+                    .pointer_scroll
+                    .take()
+                    .map(|ps| ps.active)
+                    .unwrap_or(false);
+                if was_scrolling {
+                    if let Some((pressed_id, _)) = self.pressed.take() {
+                        set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
+                    }
+                    return;
+                }
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 if let Some((pressed_id, _)) = self.pressed.take() {
                     set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
@@ -337,6 +504,282 @@ impl InputController {
                     return;
                 }
             }
+        }
+    }
+
+    /// Handles a native multi-touch contact (`Down`, `Move`, `Up`, `Cancel`) in
+    /// surface coordinates. Dispatches NSH `Touch` responder events, drives
+    /// direct finger-drag scrolling on `<Scroll>` containers, and synthesizes
+    /// press/tap events for pressable controls when the finger doesn't scroll
+    /// or get cancelled by a system gesture grab.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_touch(
+        &mut self,
+        tree: &mut ViewTree,
+        control: &EngineControl,
+        action: TouchAction,
+        touch_id: u32,
+        x: i32,
+        y: i32,
+        pressure: f32,
+    ) {
+        let page = Point {
+            x: Points(x as f32),
+            y: Points(y as f32),
+        };
+        let norm_pressure = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let timestamp = self.epoch.elapsed().as_secs_f64() * 1000.0;
+        let mods = WireModifiers(0).to_nsh();
+
+        match action {
+            TouchAction::Down => {
+                control.set_input_modality(InputModality::Pointer);
+                let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
+                let target = hit.unwrap_or(self.root);
+                let mut path = Vec::new();
+                let mut scroll_node = None;
+                for nid in tree.ancestors(target) {
+                    if let Some(node) = tree.nodes.get(&nid) {
+                        if node.events.contains(EventKind::Touch) {
+                            path.push(nid);
+                        }
+                        if scroll_node.is_none() && node.kind == ViewKind::Scroll {
+                            let max_x = (node.scroll.content_size.width.0 - node.frame.size.width.0)
+                                .max(0.0);
+                            let max_y = (node.scroll.content_size.height.0
+                                - node.frame.size.height.0)
+                                .max(0.0);
+                            if (node.scroll.horizontal && max_x > 0.5)
+                                || (!node.scroll.horizontal && max_y > 0.5)
+                            {
+                                scroll_node = Some(nid);
+                            }
+                        }
+                    }
+                }
+                self.touches.retain(|t| t.id != touch_id);
+                let is_primary = self.touches.is_empty();
+                self.touches.push(ActiveTouch {
+                    id: touch_id,
+                    target,
+                    path,
+                    start: page,
+                    pos: page,
+                    pressure: if norm_pressure > 0.0 {
+                        norm_pressure
+                    } else {
+                        0.5
+                    },
+                    scroll_node,
+                    scrolling: false,
+                });
+
+                self.dispatch_touch_event(tree, control, TouchPhase::Start, touch_id, timestamp, mods);
+
+                if is_primary {
+                    let new_focus = hit.and_then(|t| find_focus_target(tree, t));
+                    self.set_focus(tree, control, new_focus);
+                    if let Some(t) = hit
+                        && let Some(press_target) = find_press_target(tree, t)
+                    {
+                        self.pressed = Some((press_target, page));
+                        set_node_state_bit(tree, control, press_target, tw_state::PRESSED, true);
+                        if let Some(node) = tree.nodes.get(&press_target)
+                            && node.events.contains(EventKind::PressDown)
+                        {
+                            let local = to_local(tree, press_target, page);
+                            control.dispatch_event(
+                                press_target,
+                                EventKind::PressDown,
+                                EventPayload::Press(PressEvent {
+                                    position: local,
+                                    page_position: page,
+                                    modifiers: mods,
+                                    clicks: 1,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            TouchAction::Move => {
+                let mut scroll_update: Option<(NodeId, f32, f32)> = None;
+                let mut cancel_press = false;
+                if let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id) {
+                    let dx = page.x.0 - t.pos.x.0;
+                    let dy = page.y.0 - t.pos.y.0;
+                    let total_dx = page.x.0 - t.start.x.0;
+                    let total_dy = page.y.0 - t.start.y.0;
+                    t.pos = page;
+                    t.pressure = if norm_pressure > 0.0 {
+                        norm_pressure
+                    } else {
+                        0.5
+                    };
+                    if !t.scrolling && (total_dx.abs() >= 10.0 || total_dy.abs() >= 10.0) {
+                        if let Some(sn) = t.scroll_node {
+                            let horiz = tree
+                                .nodes
+                                .get(&sn)
+                                .map(|n| n.scroll.horizontal)
+                                .unwrap_or(false);
+                            let matches_axis = if horiz {
+                                total_dx.abs() >= 10.0 && total_dx.abs() >= total_dy.abs() * 0.75
+                            } else {
+                                total_dy.abs() >= 10.0 && total_dy.abs() >= total_dx.abs() * 0.75
+                            };
+                            if matches_axis {
+                                t.scrolling = true;
+                            } else {
+                                // Cross-axis swipe (e.g. vertical swipe-up inside a horizontal
+                                // card deck): relinquish scroll ownership for this touch.
+                                t.scroll_node = None;
+                            }
+                        }
+                        cancel_press = true;
+                    }
+                    if t.scrolling
+                        && let Some(sn) = t.scroll_node
+                    {
+                        scroll_update = Some((sn, -dx, -dy));
+                    }
+                }
+                if cancel_press
+                    && let Some((pressed_id, _)) = self.pressed.take()
+                {
+                    set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
+                }
+                if let Some((sn, sdx, sdy)) = scroll_update
+                    && let Some(snode) = tree.nodes.get_mut(&sn)
+                {
+                    let max_x =
+                        (snode.scroll.content_size.width.0 - snode.frame.size.width.0).max(0.0);
+                    let max_y =
+                        (snode.scroll.content_size.height.0 - snode.frame.size.height.0).max(0.0);
+                    if snode.scroll.horizontal {
+                        snode.scroll.offset.x =
+                            Points((snode.scroll.offset.x.0 + sdx).clamp(0.0, max_x));
+                    } else {
+                        snode.scroll.offset.y =
+                            Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
+                    }
+                    let offset = snode.scroll.offset;
+                    let applied = snode.scroll.applied;
+                    tree.mark_root_dirty(self.root);
+                    control.scroll(sn, offset, applied);
+                }
+                self.dispatch_touch_event(tree, control, TouchPhase::Move, touch_id, timestamp, mods);
+            }
+            TouchAction::Up | TouchAction::Cancel => {
+                let cancelled = action == TouchAction::Cancel;
+                let was_scrolling = self
+                    .touches
+                    .iter()
+                    .find(|t| t.id == touch_id)
+                    .map(|t| t.scrolling)
+                    .unwrap_or(false);
+                if let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id) {
+                    t.pos = page;
+                    t.pressure = 0.0;
+                }
+                self.dispatch_touch_event(
+                    tree,
+                    control,
+                    if cancelled {
+                        TouchPhase::Cancel
+                    } else {
+                        TouchPhase::End
+                    },
+                    touch_id,
+                    timestamp,
+                    mods,
+                );
+                self.touches.retain(|t| t.id != touch_id);
+
+                if let Some((pressed_id, _)) = self.pressed.take() {
+                    set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
+                    if !cancelled && !was_scrolling {
+                        let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
+                        let local = to_local(tree, pressed_id, page);
+                        let clicks = self.register_click(page);
+                        let press_ev = PressEvent {
+                            position: local,
+                            page_position: page,
+                            modifiers: mods,
+                            clicks,
+                        };
+                        if let Some(node) = tree.nodes.get(&pressed_id) {
+                            if node.events.contains(EventKind::PressUp) {
+                                control.dispatch_event(
+                                    pressed_id,
+                                    EventKind::PressUp,
+                                    EventPayload::Press(press_ev),
+                                );
+                            }
+                            let still_inside = hit
+                                .map(|h| tree.ancestors(h).contains(&pressed_id))
+                                .unwrap_or(false);
+                            if still_inside && node.events.contains(EventKind::Press) {
+                                control.dispatch_event(
+                                    pressed_id,
+                                    EventKind::Press,
+                                    EventPayload::Press(press_ev),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_touch_event(
+        &self,
+        tree: &ViewTree,
+        control: &EngineControl,
+        phase: TouchPhase,
+        changed_id: u32,
+        timestamp: f64,
+        modifiers: nsh_core::keymap::Modifiers,
+    ) {
+        let mut points = Vec::with_capacity(self.touches.len());
+        let mut dispatch_target: Option<NodeId> = None;
+        for t in &self.touches {
+            if t.id == changed_id {
+                dispatch_target = t.path.first().copied();
+            }
+            points.push(TouchPoint {
+                id: t.id,
+                target: t.target,
+                path: t.path.clone(),
+                page: t.pos,
+                location: to_local(tree, t.target, t.pos),
+                changed: t.id == changed_id,
+                pointer_type: PointerType::Touch,
+                pressure: t.pressure,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
+            });
+        }
+        if let Some(nid) = dispatch_target {
+            control.dispatch_event(
+                nid,
+                EventKind::Touch,
+                EventPayload::Touch(Box::new(TouchEvent {
+                    phase,
+                    timestamp,
+                    points,
+                    activated: None,
+                    modifiers,
+                })),
+            );
         }
     }
 

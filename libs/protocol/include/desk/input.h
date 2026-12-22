@@ -185,6 +185,27 @@ extern "C" {
 #define DESK_GESTURE_EDGE_SWIPE_TOP    10u
 #define DESK_GESTURE_EDGE_SWIPE_BOTTOM 11u
 
+/* v1.3 gesture lifecycle phases (packed into desk_evt_gesture_t.reserved bits 16..19;
+ * bits 0..15 carry grab_id so phase==DISCRETE is wire-identical to v1.0). */
+enum {
+    DESK_GESTURE_PHASE_DISCRETE = 0u, /* single-shot (v1.0 compat or tap/double-tap) */
+    DESK_GESTURE_PHASE_BEGIN    = 1u, /* continuous gesture recognized & started */
+    DESK_GESTURE_PHASE_UPDATE   = 2u, /* incremental progress update during drag/swipe/pinch */
+    DESK_GESTURE_PHASE_END      = 3u, /* gesture committed on release */
+    DESK_GESTURE_PHASE_CANCEL   = 4u  /* gesture aborted / superseded */
+};
+
+#define DESK_GESTURE_META(phase, grab_id) \
+    ((((uint32_t)(phase) & 0x0Fu) << 16) | ((uint32_t)(grab_id) & 0xFFFFu))
+
+static inline uint32_t desk_gesture_meta_phase(uint32_t meta) {
+    return (meta >> 16) & 0x0Fu;
+}
+
+static inline uint32_t desk_gesture_meta_grab_id(uint32_t meta) {
+    return meta & 0xFFFFu;
+}
+
 /* ---- drag and drop actions (bitmask) -------------------------------------- */
 #define DESK_DND_ACTION_COPY    (1u << 0)
 #define DESK_DND_ACTION_MOVE    (1u << 1)

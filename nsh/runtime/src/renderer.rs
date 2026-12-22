@@ -89,26 +89,45 @@ pub fn render_frame(
         dui::set_clip(cx, cy, cw, ch);
     }
 
-    let mut clip_stack: Vec<[i32; 4]> = Vec::with_capacity(MAX_CLIP_STACK);
+    let mut clip_stack: Vec<([i32; 4], Option<[i32; 5]>)> = Vec::with_capacity(MAX_CLIP_STACK);
 
     for op in &frame.ops {
-        let active_clip = clip_stack.last().copied().or(base_clip);
+        let active_clip = clip_stack.last().map(|c| c.0).or(base_clip);
+        let active_rclip = clip_stack.last().and_then(|c| c.1);
         match op {
-            DrawCmd::ClipPush { x, y, w, h } => {
+            DrawCmd::ClipPush { x, y, w, h, radius } => {
                 let rect = [*x, *y, *w, *h];
                 let eff = match active_clip {
                     Some(prev) => intersect_clip(prev, rect),
                     None => rect,
                 };
+                let eff_rr = if *radius > 0 {
+                    Some([*x, *y, *w, *h, *radius])
+                } else {
+                    active_rclip
+                };
                 if clip_stack.len() < MAX_CLIP_STACK {
-                    clip_stack.push(eff);
+                    clip_stack.push((eff, eff_rr));
                 }
                 dui::set_clip(eff[0], eff[1], eff[2], eff[3]);
+                if let Some([rx, ry, rw, rh, rr]) = eff_rr {
+                    dui::set_clip_rrect(rx, ry, rw, rh, rr);
+                } else {
+                    dui::clear_clip_rrect();
+                }
             }
             DrawCmd::ClipPop => {
                 clip_stack.pop();
-                if let Some(prev) = clip_stack.last().copied().or(base_clip) {
+                if let Some((prev, prev_rr)) = clip_stack.last().copied() {
                     dui::set_clip(prev[0], prev[1], prev[2], prev[3]);
+                    if let Some([rx, ry, rw, rh, rr]) = prev_rr {
+                        dui::set_clip_rrect(rx, ry, rw, rh, rr);
+                    } else {
+                        dui::clear_clip_rrect();
+                    }
+                } else if let Some(base) = base_clip {
+                    dui::set_clip(base[0], base[1], base[2], base[3]);
+                    dui::clear_clip_rrect();
                 } else {
                     dui::clear_clip();
                 }

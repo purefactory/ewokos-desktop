@@ -22,11 +22,12 @@ extern "C" {
  * v1.0 is major 1, minor 0 -> 0x00010000.
  */
 #define DESK_VERSION_MAJOR      1
-#define DESK_VERSION_MINOR      2
+#define DESK_VERSION_MINOR      3
 #define DESK_VERSION            (((uint32_t)(DESK_VERSION_MAJOR) << 16) | (uint32_t)(DESK_VERSION_MINOR))
 #define DESK_VERSION_V1_0       0x00010000u
 #define DESK_VERSION_V1_1       0x00010001u
 #define DESK_VERSION_V1_2       0x00010002u
+#define DESK_VERSION_V1_3       0x00010003u
 #define DESK_VERSION_MAJOR_OF(v) (((uint32_t)(v) >> 16) & 0xFFFFu)
 #define DESK_VERSION_MINOR_OF(v) ((uint32_t)(v) & 0xFFFFu)
 
@@ -81,6 +82,14 @@ extern "C" {
 #define DESK_CAP2_SCREEN_CAPTURE    (1u << 6)  /* CAPTURE_FRAME display/window SHM capture */
 #define DESK_CAP2_THEME_EVENTS      (1u << 7)  /* DESK_EVT_THEME_CHANGED appearance broadcast */
 #define DESK_CAP2_WIN_TRANSFORM     (1u << 8)  /* WIN_SET_TRANSFORM visual opacity/translate/scale + easing */
+/* v1.3 capabilities: protocol-native theme RPC, shell WM policy, phased
+ * gestures, safe-area/IME insets, window lifecycle & strict permission checks */
+#define DESK_CAP2_THEME_RPC         (1u << 9)  /* SET_THEME / GET_THEME RPC (no /tmp polling) */
+#define DESK_CAP2_WM_POLICY         (1u << 10) /* SET_WM_POLICY shell placement/chrome/minimize policy */
+#define DESK_CAP2_GESTURE_PHASES    (1u << 11) /* BEGIN/UPDATE/END/CANCEL gesture phases + touch cancel */
+#define DESK_CAP2_INSETS            (1u << 12) /* SET_INSETS + DESK_EVT_INSETS_CHANGED (safe area & IME) */
+#define DESK_CAP2_APP_LIFECYCLE     (1u << 13) /* DESK_EVT_WIN_LIFECYCLE active/inactive/background/suspended */
+#define DESK_CAP2_STRICT_PERMS      (1u << 14) /* strict SHELL/CAPTURE/INPUT_INJECT & PANEL creation checks */
 
 #define DESK_CAP2_ALL_V12 ( \
     DESK_CAP2_DISPLAY_POWER | DESK_CAP2_ATOMIC_CONFIGURE | \
@@ -88,6 +97,11 @@ extern "C" {
     DESK_CAP2_WIN_REGIONS | DESK_CAP2_INPUT_INJECT | \
     DESK_CAP2_SCREEN_CAPTURE | DESK_CAP2_THEME_EVENTS | \
     DESK_CAP2_WIN_TRANSFORM)
+
+#define DESK_CAP2_ALL_V13 ( \
+    DESK_CAP2_ALL_V12 | DESK_CAP2_THEME_RPC | DESK_CAP2_WM_POLICY | \
+    DESK_CAP2_GESTURE_PHASES | DESK_CAP2_INSETS | \
+    DESK_CAP2_APP_LIFECYCLE | DESK_CAP2_STRICT_PERMS)
 
 #define DESK_CAP_ALL_V01 ( \
     DESK_CAP_DISPLAY_SHAPE | DESK_CAP_ROUND_DISPLAY | DESK_CAP_ROUNDED_RECT | \
@@ -119,6 +133,7 @@ extern "C" {
 #define DESK_REGION_MAX          4      /* rects per opaque/input region (v1.2) */
 #define DESK_MAX_TITLE           128    /* bytes incl. NUL in requests, NUL-terminated UTF-8 */
 #define DESK_MAX_APP_ID          64
+#define DESK_MAX_THEME_NAME      64     /* v1.3: theme identifier bytes incl. NUL */
 #define DESK_MAX_MENU_DEPTH      4
 #define DESK_MAX_MENU_ITEMS      64
 #define DESK_MAX_CLIPBOARD       4096   /* bytes of clipboard data */

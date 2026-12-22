@@ -30,9 +30,10 @@ use nsh_platform_ewokos::{
     ewokos_environment_with_scale, paint_tree,
 };
 
-use crate::app_host::{MultiAppRuntime, try_delegate_to_daemon};
+use crate::app_host::{MultiAppRuntime, RuntimeMode, try_delegate_to_daemon};
 use crate::desk_ffi::{DeskConn, klog_line, sleep_ms, surf_flag, win_flag, win_type};
 use crate::renderer::render_frame;
+use crate::tsx_loader::load_session_shell;
 
 const SELF_TEST_BUNDLE: &str = r##"
 import { mount, signal } from "nsh";
@@ -72,7 +73,7 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
         }
     }
 
-    let mut daemon_mode = false;
+    let mut mode = RuntimeMode::Standalone;
     let mut standalone = false;
     let mut self_test = false;
     let mut app_id_override: Option<String> = None;
@@ -82,7 +83,15 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
     while i < args.len() {
         match args[i].as_str() {
             "--daemon" | "-d" => {
-                daemon_mode = true;
+                mode = RuntimeMode::CombinedDaemon;
+                i += 1;
+            }
+            "--shell" => {
+                mode = RuntimeMode::Shell;
+                i += 1;
+            }
+            "--app-daemon" => {
+                mode = RuntimeMode::AppDaemon;
                 i += 1;
             }
             "--standalone" | "-s" => {
@@ -114,27 +123,33 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
     }
 
     if targets.is_empty() {
-        if daemon_mode {
-            // Daemon launched with no explicit apps defaults to `/apps/desktop` if present.
-            if std::path::Path::new("/apps/desktop").exists() {
-                targets.push("/apps/desktop".to_string());
+        match mode {
+            RuntimeMode::CombinedDaemon | RuntimeMode::Shell => {
+                let shell_path = load_session_shell();
+                if std::path::Path::new(&shell_path).exists() {
+                    targets.push(shell_path);
+                }
             }
-        } else {
-            print_usage();
-            return 1;
+            RuntimeMode::AppDaemon => {
+                // Starts idle and serves apps queued via /tmp/nsh.queue.
+            }
+            RuntimeMode::Standalone => {
+                print_usage();
+                return 1;
+            }
         }
     }
 
-    // If not `--daemon` and not `--standalone`, delegate to the resident daemon
+    // If not resident and not `--standalone`, delegate to the resident app daemon
     // when one is already running so we never duplicate a multi-MB runtime process!
-    if !daemon_mode && !standalone && targets.len() == 1 {
+    if !mode.is_resident() && !standalone && targets.len() == 1 {
         if try_delegate_to_daemon(&targets[0], app_id_override.as_deref()) {
             klog_line(&format!("nsh: delegated '{}' to resident daemon", targets[0]));
             return 0;
         }
     }
 
-    let mut runtime = match MultiAppRuntime::new(daemon_mode) {
+    let mut runtime = match MultiAppRuntime::new(mode) {
         Ok(rt) => rt,
         Err(err) => {
             klog_line(&format!("nsh: startup failed: {err}"));
@@ -150,7 +165,7 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
         };
         if let Err(err) = runtime.launch_app(target, id) {
             klog_line(&format!("nsh: failed to launch '{target}': {err}"));
-            if !daemon_mode {
+            if !mode.is_resident() {
                 return 1;
             }
         }
@@ -161,7 +176,7 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
 }
 
 fn print_usage() {
-    klog_line("usage: /bin/nsh [--daemon] [--standalone] [--app-id <id>] <app-dir|file> [...]");
+    klog_line("usage: /bin/nsh [--daemon|--shell|--app-daemon|--standalone] [--app-id <id>] <app-dir|file> [...]");
     klog_line("       /bin/nsh --self-test");
 }
 

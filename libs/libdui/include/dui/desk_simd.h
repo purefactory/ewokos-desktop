@@ -387,4 +387,143 @@ static inline void desk_simd_blend_const_opaque(uint32_t* dst,
     desk_simd_blend_const(dst, argb, count);
 }
 
+#if DESK_HAS_NEON
+/* Scales an 8x16 luminance vector by a constant 8-bit channel tint using exact
+ * div255, collapsing 0 -> vzero and 255 -> y with zero multiplies. */
+static inline uint8x16_t desk_neon_scale_ch16(uint8x16_t y, uint8_t ch, uint8x16_t vzero) {
+    if (ch == 0u) return vzero;
+    if (ch == 255u) return y;
+    uint8x8_t vc = vdup_n_u8(ch);
+    uint8x8_t lo = desk_neon_div255_u16(vmull_u8(vget_low_u8(y), vc));
+    uint8x8_t hi = desk_neon_div255_u16(vmull_u8(vget_high_u8(y), vc));
+    return vcombine_u8(lo, hi);
+}
+
+/* Linearly interpolates shadow `s` -> tint `t` by 8-bit intensity `y` via exact
+ * div255 across 16 pixels. */
+static inline uint8x16_t desk_neon_lerp_ch16(uint8x16_t y, uint8x16_t inv_y,
+                                             uint8_t s, uint8_t t) {
+    if (s == t) return vdupq_n_u8(s);
+    uint8x8_t vs = vdup_n_u8(s);
+    uint8x8_t vt = vdup_n_u8(t);
+    uint8x8_t lo = desk_neon_div255_u16(
+            vmlal_u8(vmull_u8(vget_low_u8(inv_y), vs), vget_low_u8(y), vt));
+    uint8x8_t hi = desk_neon_div255_u16(
+            vmlal_u8(vmull_u8(vget_high_u8(inv_y), vs), vget_high_u8(y), vt));
+    return vcombine_u8(lo, hi);
+}
+#endif
+
+/* In-place display output monochrome color filter (16 px/iter ARM64 NEON with
+ * bit-exact scalar fallback). Maps any composited RGB pixel (UI, icons, video,
+ * 3D, wallpaper, cursor) onto an arbitrary single-wavelength or phosphor tint
+ * `(tr, tg, tb)` using hybrid intensity `y = (luma709 + max(R,G,B) + 1) >> 1`.
+ * Preserves exact neutral gray ramps while keeping saturated R/G/B icons vivid. */
+static inline void desk_simd_color_filter_mono_row(uint32_t* dst,
+                                                   size_t count,
+                                                   uint8_t tr,
+                                                   uint8_t tg,
+                                                   uint8_t tb) {
+    size_t i = 0;
+#if DESK_HAS_NEON
+    if (count >= 16u) {
+        uint8x8_t w_r = vdup_n_u8(54u);
+        uint8x8_t w_g = vdup_n_u8(183u);
+        uint8x8_t w_b = vdup_n_u8(19u);
+        uint8x16_t vzero = vdupq_n_u8(0u);
+        uint8x16_t vff   = vdupq_n_u8(255u);
+        for (; i + 16u <= count; i += 16u) {
+            uint8x16x4_t px = vld4q_u8((const uint8_t*)(dst + i));
+            uint8x16_t vmax = vmaxq_u8(vmaxq_u8(px.val[2], px.val[1]), px.val[0]);
+            uint16x8_t lo = vmull_u8(vget_low_u8(px.val[2]), w_r);
+            lo = vmlal_u8(lo, vget_low_u8(px.val[1]), w_g);
+            lo = vmlal_u8(lo, vget_low_u8(px.val[0]), w_b);
+            uint16x8_t hi = vmull_u8(vget_high_u8(px.val[2]), w_r);
+            hi = vmlal_u8(hi, vget_high_u8(px.val[1]), w_g);
+            hi = vmlal_u8(hi, vget_high_u8(px.val[0]), w_b);
+            uint8x16_t luma = vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+            uint8x16_t y = vrhaddq_u8(luma, vmax);
+            uint8x16x4_t out;
+            out.val[0] = desk_neon_scale_ch16(y, tb, vzero);
+            out.val[1] = desk_neon_scale_ch16(y, tg, vzero);
+            out.val[2] = desk_neon_scale_ch16(y, tr, vzero);
+            out.val[3] = vff;
+            vst4q_u8((uint8_t*)(dst + i), out);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t p = dst[i];
+        uint32_t r = (p >> 16) & 0xFFu;
+        uint32_t g = (p >> 8)  & 0xFFu;
+        uint32_t b =  p        & 0xFFu;
+        uint32_t luma = (54u * r + 183u * g + 19u * b + 128u) >> 8;
+        uint32_t vmax = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+        uint32_t y = (luma + vmax + 1u) >> 1;
+        uint32_t or_ = (tr == 0u) ? 0u : ((tr == 255u) ? y : desk_div255_u32(y * tr));
+        uint32_t og_ = (tg == 0u) ? 0u : ((tg == 255u) ? y : desk_div255_u32(y * tg));
+        uint32_t ob_ = (tb == 0u) ? 0u : ((tb == 255u) ? y : desk_div255_u32(y * tb));
+        dst[i] = 0xFF000000u | (or_ << 16) | (og_ << 8) | ob_;
+    }
+}
+
+/* In-place display output duotone filter: maps intensity `y` from shadow color
+ * `(sr, sg, sb)` at black to tint color `(tr, tg, tb)` at white. Automatically
+ * delegates to the faster monochrome kernel when shadow is pure black. */
+static inline void desk_simd_color_filter_duotone_row(uint32_t* dst,
+                                                      size_t count,
+                                                      uint8_t sr,
+                                                      uint8_t sg,
+                                                      uint8_t sb,
+                                                      uint8_t tr,
+                                                      uint8_t tg,
+                                                      uint8_t tb) {
+    if (sr == 0u && sg == 0u && sb == 0u) {
+        desk_simd_color_filter_mono_row(dst, count, tr, tg, tb);
+        return;
+    }
+    size_t i = 0;
+#if DESK_HAS_NEON
+    if (count >= 16u) {
+        uint8x8_t w_r = vdup_n_u8(54u);
+        uint8x8_t w_g = vdup_n_u8(183u);
+        uint8x8_t w_b = vdup_n_u8(19u);
+        uint8x16_t vff = vdupq_n_u8(255u);
+        for (; i + 16u <= count; i += 16u) {
+            uint8x16x4_t px = vld4q_u8((const uint8_t*)(dst + i));
+            uint8x16_t vmax = vmaxq_u8(vmaxq_u8(px.val[2], px.val[1]), px.val[0]);
+            uint16x8_t lo = vmull_u8(vget_low_u8(px.val[2]), w_r);
+            lo = vmlal_u8(lo, vget_low_u8(px.val[1]), w_g);
+            lo = vmlal_u8(lo, vget_low_u8(px.val[0]), w_b);
+            uint16x8_t hi = vmull_u8(vget_high_u8(px.val[2]), w_r);
+            hi = vmlal_u8(hi, vget_high_u8(px.val[1]), w_g);
+            hi = vmlal_u8(hi, vget_high_u8(px.val[0]), w_b);
+            uint8x16_t luma = vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+            uint8x16_t y = vrhaddq_u8(luma, vmax);
+            uint8x16_t inv_y = vsubq_u8(vff, y);
+            uint8x16x4_t out;
+            out.val[0] = desk_neon_lerp_ch16(y, inv_y, sb, tb);
+            out.val[1] = desk_neon_lerp_ch16(y, inv_y, sg, tg);
+            out.val[2] = desk_neon_lerp_ch16(y, inv_y, sr, tr);
+            out.val[3] = vff;
+            vst4q_u8((uint8_t*)(dst + i), out);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t p = dst[i];
+        uint32_t r = (p >> 16) & 0xFFu;
+        uint32_t g = (p >> 8)  & 0xFFu;
+        uint32_t b =  p        & 0xFFu;
+        uint32_t luma = (54u * r + 183u * g + 19u * b + 128u) >> 8;
+        uint32_t vmax = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+        uint32_t y = (luma + vmax + 1u) >> 1;
+        uint32_t inv = 255u - y;
+        uint32_t or_ = desk_div255_u32(inv * sr + y * tr);
+        uint32_t og_ = desk_div255_u32(inv * sg + y * tg);
+        uint32_t ob_ = desk_div255_u32(inv * sb + y * tb);
+        dst[i] = 0xFF000000u | (or_ << 16) | (og_ << 8) | ob_;
+    }
+}
+
 #endif /* DESK_SIMD_H */

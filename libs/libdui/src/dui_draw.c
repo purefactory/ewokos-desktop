@@ -67,20 +67,36 @@ static inline uint32_t blend_px(uint32_t dst, uint32_t src) {
     return (out_a << 24) | (r << 16) | (g << 8) | b;
 }
 
-static inline void put_px(gfx_t* g, int32_t x, int32_t y, uint32_t color, uint32_t cov256) {
-    if (cov256 == 0u || x < 0 || y < 0 || x >= g->w || y >= g->h) return;
-    uint32_t* p = &g->px[(uint32_t)y * (uint32_t)g->stride_px + (uint32_t)x];
-    *p = blend_px(*p, scale_alpha(color, cov256));
-}
+/* Optional active clip rect and rounded-rect clip for dui_draw_* primitives. */
+static bool g_clip_active;
+static int32_t g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
+static bool g_rclip_active;
+static int32_t g_rclip_x, g_rclip_y, g_rclip_w, g_rclip_h, g_rclip_r;
 
 static inline int32_t sdf_cov256(float d) {
     float c = f_clamp(0.5f - d, 0.0f, 1.0f);
     return (int32_t)(c * 256.0f + 0.5f);
 }
 
-/* Optional active clip rect for dui_draw_* primitives. */
-static bool g_clip_active;
-static int32_t g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
+static inline uint32_t rclip_cov256(int32_t x, int32_t y) {
+    return (uint32_t)sdf_cov256(rrect_sdf(
+            (float)x + 0.5f, (float)y + 0.5f,
+            (float)g_rclip_x, (float)g_rclip_y,
+            (float)g_rclip_w, (float)g_rclip_h,
+            (float)g_rclip_r));
+}
+
+static inline void put_px(gfx_t* g, int32_t x, int32_t y, uint32_t color, uint32_t cov256) {
+    if (cov256 == 0u || x < 0 || y < 0 || x >= g->w || y >= g->h) return;
+    if (g_rclip_active) {
+        uint32_t rc = rclip_cov256(x, y);
+        if (rc == 0u) return;
+        cov256 = (cov256 * rc + 128u) >> 8;
+        if (cov256 == 0u) return;
+    }
+    uint32_t* p = &g->px[(uint32_t)y * (uint32_t)g->stride_px + (uint32_t)x];
+    *p = blend_px(*p, scale_alpha(color, cov256));
+}
 
 void dui_draw_set_clip(int32_t x, int32_t y, int32_t w, int32_t h) {
     g_clip_active = true;
@@ -92,6 +108,24 @@ void dui_draw_set_clip(int32_t x, int32_t y, int32_t w, int32_t h) {
 
 void dui_draw_clear_clip(void) {
     g_clip_active = false;
+    g_rclip_active = false;
+}
+
+void dui_draw_set_clip_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r) {
+    if (w > 0 && h > 0 && r > 0) {
+        g_rclip_active = true;
+        g_rclip_x = x;
+        g_rclip_y = y;
+        g_rclip_w = w;
+        g_rclip_h = h;
+        g_rclip_r = r;
+    } else {
+        g_rclip_active = false;
+    }
+}
+
+void dui_draw_clear_clip_rrect(void) {
+    g_rclip_active = false;
 }
 
 /* Clip rect helper: intersection with surface bounds and active clip rect. */
@@ -156,11 +190,27 @@ static void inner_span_in(int32_t py, int32_t x, int32_t y, int32_t w, int32_t h
     if (*s1 < *s0) *s1 = *s0;
 }
 
-/* Fills [x0, x1) of row py with color at full coverage (ARM64 NEON accelerated). */
+/* Fills [x0, x1) of row py with color at full coverage (ARM64 NEON accelerated),
+ * respecting any active rounded-rect clip with anti-aliased corner coverage. */
 static void span_fill(gfx_t* g, int32_t py, int32_t x0, int32_t x1, uint32_t color) {
     if (x0 >= x1) return;
-    uint32_t* p = &g->px[(uint32_t)py * (uint32_t)g->stride_px + (uint32_t)x0];
-    desk_simd_blend_const(p, color, (size_t)(x1 - x0));
+    if (!g_rclip_active) {
+        uint32_t* p = &g->px[(uint32_t)py * (uint32_t)g->stride_px + (uint32_t)x0];
+        desk_simd_blend_const(p, color, (size_t)(x1 - x0));
+        return;
+    }
+    int32_t s0, s1;
+    inner_span_in(py, g_rclip_x, g_rclip_y, g_rclip_w, g_rclip_h, g_rclip_r, 1, x0, x1, &s0, &s1);
+    for (int32_t px = x0; px < s0; px++) {
+        put_px(g, px, py, color, 256u);
+    }
+    if (s1 > s0) {
+        uint32_t* p = &g->px[(uint32_t)py * (uint32_t)g->stride_px + (uint32_t)s0];
+        desk_simd_blend_const(p, color, (size_t)(s1 - s0));
+    }
+    for (int32_t px = s1; px < x1; px++) {
+        put_px(g, px, py, color, 256u);
+    }
 }
 
 void dui_draw_rrect_fill(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
@@ -580,7 +630,10 @@ void dui_draw_gradient(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
             uint32_t col = cols != NULL ? cols[px - x0]
                     : lerp_argb_fp16(r0, g0, b0, a0, dr, dg, db, da,
                             (int32_t)(((int64_t)(px - x) << 16) / denom));
-            drow[px] = blend_px(drow[px], col);
+            if (g_rclip_active)
+                put_px(g, px, py, col, 256u);
+            else
+                drow[px] = blend_px(drow[px], col);
         }
         for (int32_t px = s1; px < x1; px++) {
             int32_t c = sdf_cov256(rrect_sdf((float)px + 0.5f, (float)py + 0.5f,

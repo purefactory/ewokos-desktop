@@ -44,18 +44,18 @@ export const theme = {
   dock: {
     icon: 48,
     gap: 8,
-    padX: 10,
-    padY: 7,
-    /** The running dot's row under the icons. */
-    dotRow: 6,
+    padX: 12,
+    padY: 11,
+    /** Vertical offset for the absolute-positioned running dot under icons. */
+    dotRow: 0,
     dot: 4,
-    radius: 16,
+    radius: 18,
     marginBottom: 16,
     /** Gap between Dock top edge and hover tooltip window. */
     tooltipGap: 6,
-    background: "#2A2A2EB8",
-    border: "#FFFFFF33",
-    separator: "#FFFFFF40",
+    background: "rgba(255,255,255,0.14)",
+    border: "rgba(255,255,255,0.22)",
+    separator: "rgba(255,255,255,0.26)",
     dotColor: "#FFFFFFD9",
   },
   desktop: {
@@ -81,6 +81,8 @@ export function themeDisplayName(id: string): string {
       return "Emerald Noir";
     case "prism-glass":
       return "Prism Glass";
+    case "ar-green":
+      return "AR Pixel HUD";
     default:
       return "EwokOS Dark";
   }
@@ -89,6 +91,7 @@ export function themeDisplayName(id: string): string {
 export interface MenuBarPalette {
   isLight: boolean;
   isGlass: boolean;
+  isPixel: boolean;
   bg: string;
   border: string;
   text: string;
@@ -101,6 +104,21 @@ export interface MenuBarPalette {
 
 export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
   const tok = resolveTokens(p);
+  if (tok["--is-pixel"]) {
+    return {
+      isLight: false,
+      isGlass: false,
+      isPixel: true,
+      bg: "#020A04CC",
+      border: "#00000000",
+      text: "#4DFF78",
+      titleOpen: "#00FF4130",
+      titleHover: "#00FF411A",
+      backdropStyle: "none",
+      backdropRadius: 0,
+      backdropTint: "0x00000000",
+    };
+  }
   const accent = tok["--color-accent"];
   const isLightWallpaper = wallpaperById(p.wallpaperPreset)?.isLight === true;
   const forceDarkInk = p.menuBarStyle === "light";
@@ -114,6 +132,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
     return {
       isLight: true,
       isGlass: false,
+      isPixel: false,
       bg: "transparent",
       border: "transparent",
       text: "#1D1D1F",
@@ -127,6 +146,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
   return {
     isLight: false,
     isGlass: false,
+    isPixel: false,
     bg: "transparent",
     border: "transparent",
     text: "#F8FAFC",
@@ -141,6 +161,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
 export interface DockPalette {
   isLight: boolean;
   isGlass: boolean;
+  isPixel: boolean;
   bg: string;
   border: string;
   separator: string;
@@ -164,6 +185,32 @@ export interface DockPalette {
 
 export function resolveDockTheme(p: ShellPrefs): DockPalette {
   const tok = resolveTokens(p);
+  if (tok["--is-pixel"]) {
+    return {
+      isLight: false,
+      isGlass: false,
+      isPixel: true,
+      bg: "#031208D9",
+      border: "#00FF4155",
+      separator: "#00FF4138",
+      dotColor: "#00FF41",
+      iconHover: "#00FF4122",
+      tooltipBg: "#041409F2",
+      tooltipBorder: "#00FF4166",
+      tooltipText: "#4DFF78",
+      miniBg: "#041409E8",
+      miniBgHover: "#082612F5",
+      miniTitleBg: "#061D0D",
+      miniBorder: "#00FF4148",
+      miniBorderHover: "#00FF4199",
+      miniDivider: "#00FF4133",
+      miniLine1: "#00FF414D",
+      miniLine2: "#00FF4126",
+      backdropStyle: "none",
+      backdropRadius: 0,
+      backdropTint: "0x00000000",
+    };
+  }
   const forceLight = p.dockStyle === "light";
   const forceDark = p.dockStyle === "dark";
   const isLight = forceLight || (!forceDark && tok["--is-light"]);
@@ -173,8 +220,9 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     return {
       isLight: true,
       isGlass: false,
-      bg: "#F2F4F8E4",
-      border: "#00000022",
+      isPixel: false,
+      bg: "rgba(255,255,255,0.38)",
+      border: "rgba(255,255,255,0.55)",
       separator: "#00000024",
       dotColor: "#1D1D1FCC",
       iconHover: "#00000012",
@@ -195,12 +243,12 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     };
   }
   if (isGlass) {
-    const gt = glassTintById(p.glassTint);
     return {
       isLight: false,
       isGlass: true,
-      bg: gt.shellBg,
-      border: "#FFFFFF3A",
+      isPixel: false,
+      bg: "rgba(255,255,255,0.14)",
+      border: "rgba(255,255,255,0.26)",
       separator: "#FFFFFF38",
       dotColor: "#F8FAFC",
       iconHover: "#FFFFFF24",
@@ -224,8 +272,9 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     return {
       isLight: false,
       isGlass: false,
-      bg: "#101E36D8",
-      border: "#38BDF830",
+      isPixel: false,
+      bg: "rgba(56,189,248,0.14)",
+      border: "rgba(56,189,248,0.28)",
       separator: "#38BDF836",
       dotColor: "#E0F2FE",
       iconHover: "#FFFFFF1E",
@@ -249,8 +298,9 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     return {
       isLight: false,
       isGlass: false,
-      bg: "#0E201BD8",
-      border: "#34D39930",
+      isPixel: false,
+      bg: "rgba(52,211,153,0.14)",
+      border: "rgba(52,211,153,0.28)",
       separator: "#34D39936",
       dotColor: "#D1FAE5",
       iconHover: "#FFFFFF1E",
@@ -273,9 +323,10 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
   return {
     isLight: false,
     isGlass: false,
-    bg: "#26282EC8",
-    border: "#FFFFFF30",
-    separator: "#FFFFFF3C",
+    isPixel: false,
+    bg: "rgba(255,255,255,0.14)",
+    border: "rgba(255,255,255,0.22)",
+    separator: "rgba(255,255,255,0.26)",
     dotColor: "#FFFFFFD9",
     iconHover: "#FFFFFF1C",
     tooltipBg: "#181A20EB",
@@ -298,6 +349,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
 export interface MenuPalette {
   isLight: boolean;
   isGlass: boolean;
+  isPixel: boolean;
   bg: string;
   border: string;
   separator: string;
@@ -314,11 +366,31 @@ export interface MenuPalette {
 
 export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
   const tok = resolveTokens(p);
+  if (tok["--is-pixel"]) {
+    return {
+      isLight: false,
+      isGlass: false,
+      isPixel: true,
+      bg: "#041409F5",
+      border: "#00FF4166",
+      separator: "#00FF4133",
+      text: "#4DFF78",
+      shortcut: "#1FD44E",
+      disabled: "#0D6625",
+      hoverBg: "#00FF41",
+      hoverText: "#020A04",
+      hoverShortcut: "#020A04CC",
+      backdropStyle: "none",
+      backdropRadius: 0,
+      backdropTint: "0x00000000",
+    };
+  }
   const accent = tok["--color-accent"];
   if (tok["--is-light"]) {
     return {
       isLight: true,
       isGlass: false,
+      isPixel: false,
       bg: "#F8F9FBF5",
       border: "#00000024",
       separator: "#00000018",
@@ -338,6 +410,7 @@ export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
     return {
       isLight: false,
       isGlass: true,
+      isPixel: false,
       bg: gt.shellBg,
       border: "#FFFFFF34",
       separator: "#FFFFFF24",
@@ -356,6 +429,7 @@ export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
     return {
       isLight: false,
       isGlass: false,
+      isPixel: false,
       bg: "#13213BF5",
       border: "#38BDF834",
       separator: "#38BDF824",
@@ -374,6 +448,7 @@ export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
     return {
       isLight: false,
       isGlass: false,
+      isPixel: false,
       bg: "#122520F5",
       border: "#34D39934",
       separator: "#34D39924",
@@ -391,6 +466,7 @@ export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
   return {
     isLight: false,
     isGlass: false,
+    isPixel: false,
     bg: "#25252AF5",
     border: "#FFFFFF2C",
     separator: "#FFFFFF22",

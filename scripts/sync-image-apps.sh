@@ -91,7 +91,7 @@ emit_write() {
 emit_write "deploy/init0.rd" "/etc/init0.rd"
 emit_write "deploy/desk.json" "/etc/desk.json"
 emit_write "deploy/display.json" "/etc/display.json"
-for cfg in fonts.json shell.json theme.json; do
+for cfg in fonts.json shell.json theme.json session.json apps.json; do
     emit_write "deploy/$cfg" "/etc/desk/$cfg"
 done
 for th in deploy/themes/*.json; do

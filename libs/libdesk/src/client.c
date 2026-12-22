@@ -110,7 +110,7 @@ desk_conn_t* desk_connect_ex(const char* dev_path, uint32_t conn_flags) {
     memset(&hreq, 0, sizeof(hreq));
     hreq.client_version = DESK_VERSION;
     hreq.client_caps = DESK_CAP_ALL_V11;
-    hreq.client_caps_hi = DESK_CAP2_ALL_V12;
+    hreq.client_caps_hi = DESK_CAP2_ALL_V13;
     hreq.conn_flags = conn_flags;
     uint32_t rlen = 0;
     int32_t st = desk_call(c, DESK_REQ_HELLO, &hreq, sizeof(hreq),
@@ -1004,6 +1004,59 @@ int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
     if (st == DESK_OK && rlen < sizeof(*out))
         return -100;
     return st;
+}
+
+int32_t desk_set_theme(desk_conn_t* c, uint32_t flags, const char* theme_name,
+        uint32_t color_scheme, uint32_t accent_argb) {
+    desk_req_set_theme_t req;
+    memset(&req, 0, sizeof(req));
+    req.flags = flags;
+    req.color_scheme = color_scheme;
+    req.accent_argb = accent_argb;
+    if (theme_name != NULL && theme_name[0] != '\0') {
+        strncpy(req.theme_name, theme_name, sizeof(req.theme_name) - 1u);
+    }
+    return desk_call(c, DESK_REQ_SET_THEME, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_get_theme(desk_conn_t* c, desk_rep_get_theme_t* out) {
+    if (out == NULL)
+        return DESK_ERR_INVAL;
+    desk_req_get_theme_t req;
+    memset(&req, 0, sizeof(req));
+    uint32_t rlen = 0;
+    int32_t st = desk_call(c, DESK_REQ_GET_THEME, &req, sizeof(req),
+            out, sizeof(*out), &rlen);
+    if (st == DESK_OK && rlen < sizeof(*out))
+        return -100;
+    return st;
+}
+
+int32_t desk_set_insets(desk_conn_t* c, uint32_t display_index, uint32_t flags,
+        int32_t safe_top, int32_t safe_bottom, int32_t safe_left, int32_t safe_right,
+        int32_t keyboard_height, uint32_t keyboard_anim_ms) {
+    desk_req_set_insets_t req;
+    memset(&req, 0, sizeof(req));
+    req.display_index = display_index;
+    req.flags = flags;
+    req.safe_top = safe_top;
+    req.safe_bottom = safe_bottom;
+    req.safe_left = safe_left;
+    req.safe_right = safe_right;
+    req.keyboard_height = keyboard_height;
+    req.keyboard_anim_ms = keyboard_anim_ms;
+    return desk_call(c, DESK_REQ_SET_INSETS, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_set_wm_policy(desk_conn_t* c, uint32_t mode, uint32_t flags,
+        const desk_rect_t* min_target) {
+    desk_req_set_wm_policy_t req;
+    memset(&req, 0, sizeof(req));
+    req.mode = mode;
+    req.flags = flags;
+    if (min_target != NULL)
+        req.min_target = *min_target;
+    return desk_call(c, DESK_REQ_SET_WM_POLICY, &req, sizeof(req), NULL, 0, NULL);
 }
 
 bool desk_peek_event(desk_conn_t* c, desk_event_t* ev) {

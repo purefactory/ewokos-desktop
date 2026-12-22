@@ -9,9 +9,10 @@
 //   5. Embedded independent 120fps double-buffered 3D swapchain (SUBSURFACE)
 //   6. Borderless CSD interactive move/resize & live cursor lab
 
-import { host, mount, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createResponsive } from "./shared/responsive";
 import { createThemeStore, GLASS_TINTS, WIN_METRICS } from "./shared/theme";
 
 interface WmWin {
@@ -83,7 +84,8 @@ function isXApp(w: WmWin): boolean {
 let onEscapeExpose: (() => void) | null = null;
 
 function App() {
-  const winSize = signal({ w: 840, h: 530 });
+  const showControls = signal(true);
+  let controlsUserToggled = false;
   const dispSize = signal({ w: 1376, h: 1032 });
   const selfWinId = signal(0);
   const caps = signal<GpuCaps>({});
@@ -104,6 +106,19 @@ function App() {
   const sub3dStatus = signal<Scene3dStatus>({});
   const sceneIdx = signal(0);
 
+  const vp = createResponsive({
+    defaultWidth: 840,
+    defaultHeight: 530,
+    onChange: (w) => {
+      if (!controlsUserToggled) {
+        showControls.set(w >= 760);
+      }
+      void applyRegions();
+      void syncCapturePreview();
+      if (stageMode() === "sub3d") void attach3d();
+    },
+  });
+
   const themeStore = createThemeStore({
     syncBackdrop: false,
     onChange: (tok, pref) => {
@@ -123,12 +138,24 @@ function App() {
   let exposeIds: number[] = [];
 
   function stageRect() {
-    const s = winSize();
-    const x = SIDE_W + STAGE_PAD;
+    const w = vp.width();
+    const h = vp.height();
+    const compact = w < 760;
+    const left = !compact && showControls() ? SIDE_W : 0;
+    const visible = !(compact && showControls());
+    const x = left + STAGE_PAD;
     const y = TOP_H + STAGE_PAD;
-    const w = Math.max(160, s.w - SIDE_W - STAGE_PAD * 2);
-    const h = Math.max(120, s.h - TOP_H - DECK_H - STAGE_PAD * 2);
-    return { x, y, w, h };
+    const rw = Math.max(120, w - left - STAGE_PAD * 2);
+    const rh = Math.max(120, h - TOP_H - DECK_H - STAGE_PAD * 2);
+    return { x, y, w: rw, h: rh, visible };
+  }
+
+  function toggleControls() {
+    controlsUserToggled = true;
+    showControls.set(!showControls());
+    void applyRegions();
+    void syncCapturePreview();
+    if (stageMode() === "sub3d") void attach3d();
   }
 
   async function applyBackdrop() {
@@ -153,17 +180,16 @@ function App() {
   }
 
   async function applyRegions() {
-    const s = winSize();
-    if (stageMode() === "portal") {
-      // Only top toolbar, left rail, and bottom deck accept pointer events;
+    const sw = vp.width();
+    const sh = vp.height();
+    const sideW = sw >= 760 && showControls() ? SIDE_W : 0;
+    if (stageMode() === "portal" && !(sw < 760 && showControls())) {
+      // Only top toolbar, left rail (when visible), and bottom deck accept pointer events;
       // the center stage becomes a TRUE click-through portal to windows underneath!
-      await host.call("ewok.window.setRegions", {
-        input: [
-          { x: 0, y: 0, w: s.w, h: TOP_H },
-          { x: 0, y: TOP_H, w: SIDE_W, h: Math.max(1, s.h - TOP_H) },
-          { x: SIDE_W, y: Math.max(TOP_H, s.h - DECK_H), w: Math.max(1, s.w - SIDE_W), h: DECK_H },
-        ],
-      }).catch(() => {});
+      const rects = [{ x: 0, y: 0, w: sw, h: TOP_H }];
+      if (sideW > 0) rects.push({ x: 0, y: TOP_H, w: sideW, h: Math.max(1, sh - TOP_H) });
+      rects.push({ x: sideW, y: Math.max(TOP_H, sh - DECK_H), w: Math.max(1, sw - sideW), h: DECK_H });
+      await host.call("ewok.window.setRegions", { input: rects }).catch(() => {});
     } else {
       // Empty input list resets to full window hit-testing
       await host.call("ewok.window.setRegions", { input: [] }).catch(() => {});
@@ -171,11 +197,11 @@ function App() {
   }
 
   async function syncCapturePreview() {
-    if (stageMode() !== "mirror") {
+    const r = stageRect();
+    if (stageMode() !== "mirror" || !r.visible) {
       await host.call("ewok.window.setCapturePreview", { enabled: false }).catch(() => {});
       return;
     }
-    const r = stageRect();
     await host.call("ewok.window.setCapturePreview", {
       enabled: true,
       targetWinId: mirrorTarget(),
@@ -200,10 +226,11 @@ function App() {
   async function attach3d() {
     const r = stageRect();
     const existing = sub3dId();
+    const vis = r.visible ? 1 : 0;
     if (existing) {
       await host.call("ewok.subsurface.cmd", {
         id: existing,
-        cmd: `rect ${r.x + 2} ${r.y + 2} ${Math.max(64, r.w - 4)} ${Math.max(64, r.h - 4)}`,
+        cmd: `rect ${r.x + 2} ${r.y + 2} ${Math.max(64, r.w - 4)} ${Math.max(64, r.h - 4)} ${vis}`,
       }).catch(() => {});
       return;
     }
@@ -396,8 +423,8 @@ function App() {
       const g = (await host.call("ewok.gpu.info", {}).catch(() => null)) as GpuCaps | null;
       if (g) caps.set(g);
       await host.call("ewok.window.setSizeHints", {
-        minW: 680,
-        minH: 460,
+        minW: 360,
+        minH: 260,
         maxW: 1600,
         maxH: 1100,
         stepW: 2,
@@ -449,29 +476,20 @@ function App() {
   return (
     <View
       onKeyDown={handleKeyDown}
-      onLayout={(e: { bounds: { size: { width: number; height: number } } }) => {
-        const w = Math.round(e.bounds.size.width);
-        const h = Math.round(e.bounds.size.height);
-        if (w > 200 && h > 200) {
-          const prev = winSize();
-          if (prev.w !== w || prev.h !== h) {
-            winSize.set({ w, h });
-            void applyRegions();
-            void syncCapturePreview();
-            if (stageMode() === "sub3d") void attach3d();
-          }
-        }
-      }}
+      onLayout={vp.onLayout}
       style={{ flex: 1, width: "100%", height: "100%" }}
     >
       {() => {
         const t = tk();
         const light = t["--is-light"];
+        const compact = vp.width() < 760;
+        const hideBadges = vp.width() < 920;
         const mode = stageMode();
         const bd = backdropStyle();
         const glass = bd !== "none";
         const accent = t["--color-accent"];
         const accentSoft = t["--color-accent-soft"];
+        const onAccent = t["--text-on-accent"];
         const textPrimary = glass ? "#F8FAFC" : t["--text-primary"];
         const textSecondary = glass ? "#CBD5E1" : t["--text-secondary"];
         const textMuted = glass ? "#94A3B8" : t["--text-muted"];
@@ -505,26 +523,27 @@ function App() {
         overflow: "hidden",
       }}
     >
-      {/* ---- Unified In-App Toolbar (sits directly under deskd's native window titlebar) ---- */}
+      {/* ---- Unified In-App Toolbar (adapts across PC, iPad, and iPhone Air) ---- */}
       <View
         style={{
           height: TOP_H,
-          paddingHorizontal: WIN_METRICS["--win-pad-x"],
+          paddingHorizontal: compact ? 10 : WIN_METRICS["--win-pad-x"],
           backgroundColor: bgTitlebar,
           borderBottomWidth: 1,
           borderColor: borderHairline,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 6,
         }}
       >
-        {/* Left: Stage Mode Tabs + Desk v1.2 HW Badges */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <View style={{ flexDirection: "row", gap: 6 }}>
+        {/* Left: Stage Mode Tabs + Optional Desk HW Badges */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 8 }}>
+          <View style={{ flexDirection: "row", gap: compact ? 4 : 6 }}>
             {(
               [
-                { id: "mirror", label: "Live Mirror" },
-                { id: "sub3d", label: "3D Subsurface" },
+                { id: "mirror", label: compact ? "Mirror" : "Live Mirror" },
+                { id: "sub3d", label: compact ? "3D" : "3D Subsurface" },
                 { id: "portal", label: "Portal" },
               ] as { id: StageMode; label: string }[]
             ).map((tab) => {
@@ -535,8 +554,8 @@ function App() {
                   onPress={() => void switchStageMode(tab.id)}
                   hoverStyle={{ backgroundColor: bgControlHover }}
                   style={{
-                    height: 36,
-                    paddingHorizontal: 11,
+                    height: 34,
+                    paddingHorizontal: compact ? 9 : 11,
                     borderRadius: 7,
                     backgroundColor: active ? badgeAccentBg : bgControl,
                     borderWidth: 1,
@@ -547,7 +566,7 @@ function App() {
                 >
                   <Text
                     style={{
-                      fontSize: 13,
+                      fontSize: compact ? 12 : 13,
                       fontWeight: active ? "700" : "500",
                       color: active ? badgeAccentText : textSecondary,
                     }}
@@ -559,91 +578,116 @@ function App() {
             })}
           </View>
 
-          {() => {
-            const c = caps();
-            return (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginLeft: 4 }}>
-                <View
-                  style={{
-                    paddingHorizontal: 8,
-                    height: 28,
-                    borderRadius: 11,
-                    backgroundColor: badgeAccentBg,
-                    borderWidth: 1,
-                    borderColor: badgeAccentBorder,
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: "600", color: badgeAccentText }}>
-                    {`DESK v${c.deskVersion ?? "1.2"}`}
-                  </Text>
-                </View>
-                <View
-                  style={{
-                    paddingHorizontal: 8,
-                    height: 28,
-                    borderRadius: 11,
-                    backgroundColor: c.g2dAvailable ? successBg : bgControl,
-                    borderWidth: 1,
-                    borderColor: c.g2dAvailable ? successText : borderControl,
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
+          {!hideBadges ? (
+            () => {
+              const c = caps();
+              return (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginLeft: 4 }}>
+                  <View
                     style={{
-                      fontSize: 12,
-                      fontWeight: "600",
-                      color: c.g2dAvailable ? successText : textSecondary,
+                      paddingHorizontal: 8,
+                      height: 28,
+                      borderRadius: 11,
+                      backgroundColor: badgeAccentBg,
+                      borderWidth: 1,
+                      borderColor: badgeAccentBorder,
+                      justifyContent: "center",
                     }}
                   >
-                    {c.g2dAvailable ? "G2D HW" : "CPU"}
-                  </Text>
-                </View>
-              </View>
-            );
-          }}
-        </View>
-
-        {/* Right: Contextual 3D Scene Controls + Mission Control / Portal Cutout */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {() => {
-            if (mode === "sub3d") {
-              const st = sub3dStatus();
-              return (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginRight: 4 }}>
-                  {SCENES_3D.map((sc) => (
-                    <Button
-                      key={String(sc.id)}
-                      onPress={() => {
-                        sceneIdx.set(sc.id);
-                        const sid = sub3dId();
-                        if (sid) {
-                          void host.call("ewok.subsurface.cmd", { id: sid, cmd: `scene ${sc.id}` }).catch(() => {});
-                        }
-                      }}
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: badgeAccentText }}>
+                      {`DESK v${c.deskVersion ?? "1.3"}`}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      height: 28,
+                      borderRadius: 11,
+                      backgroundColor: c.g2dAvailable ? successBg : bgControl,
+                      borderWidth: 1,
+                      borderColor: c.g2dAvailable ? successText : borderControl,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
                       style={{
-                        height: 30,
-                        paddingHorizontal: 8,
-                        borderRadius: 6,
-                        backgroundColor: sceneIdx() === sc.id ? purpleBg : bgControl,
-                        borderWidth: 1,
-                        borderColor: sceneIdx() === sc.id ? purpleBorder : borderControl,
-                        justifyContent: "center",
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: c.g2dAvailable ? successText : textSecondary,
                       }}
                     >
-                      <Text style={{ fontSize: 12, color: sceneIdx() === sc.id ? purpleText : textPrimary }}>
-                        {sc.label}
-                      </Text>
-                    </Button>
-                  ))}
-                  <Text style={{ fontSize: 12, color: successText, marginLeft: 4 }}>
-                    {`${st.fps ?? 0} fps`}
-                  </Text>
+                      {c.g2dAvailable ? "G2D HW" : "CPU"}
+                    </Text>
+                  </View>
                 </View>
               );
             }
-            return null;
-          }}
+          ) : null}
+        </View>
+
+        {/* Right: Contextual 3D Scene Controls + Controls Toggle + Mission Control / Portal */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 8 }}>
+          {!compact ? (
+            () => {
+              if (mode === "sub3d") {
+                const st = sub3dStatus();
+                return (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginRight: 4 }}>
+                    {SCENES_3D.map((sc) => (
+                      <Button
+                        key={String(sc.id)}
+                        onPress={() => {
+                          sceneIdx.set(sc.id);
+                          const sid = sub3dId();
+                          if (sid) {
+                            void host.call("ewok.subsurface.cmd", { id: sid, cmd: `scene ${sc.id}` }).catch(() => {});
+                          }
+                        }}
+                        style={{
+                          height: 30,
+                          paddingHorizontal: 8,
+                          borderRadius: 6,
+                          backgroundColor: sceneIdx() === sc.id ? purpleBg : bgControl,
+                          borderWidth: 1,
+                          borderColor: sceneIdx() === sc.id ? purpleBorder : borderControl,
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, color: sceneIdx() === sc.id ? purpleText : textPrimary }}>
+                          {sc.label}
+                        </Text>
+                      </Button>
+                    ))}
+                    <Text style={{ fontSize: 12, color: successText, marginLeft: 4 }}>
+                      {`${st.fps ?? 0} fps`}
+                    </Text>
+                  </View>
+                );
+              }
+              return null;
+            }
+          ) : null}
+
+          {compact ? (
+            <Button
+              onPress={toggleControls}
+              hoverStyle={{ backgroundColor: showControls() ? accent : bgControlHover }}
+              style={{
+                height: 34,
+                paddingHorizontal: 10,
+                borderRadius: 7,
+                backgroundColor: showControls() ? accent : bgControl,
+                borderWidth: 1,
+                borderColor: showControls() ? accent : borderControl,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: showControls() ? onAccent : textPrimary }}>
+                {showControls() ? "Stage" : "Controls"}
+              </Text>
+            </Button>
+          ) : null}
 
           {() => {
             const on = exposeActive();
@@ -652,8 +696,8 @@ function App() {
                 onPress={() => void toggleMissionControl()}
                 hoverStyle={{ backgroundColor: on ? accent : bgControlHover }}
                 style={{
-                  height: 36,
-                  paddingHorizontal: 13,
+                  height: 34,
+                  paddingHorizontal: compact ? 9 : 13,
                   borderRadius: 8,
                   backgroundColor: on ? accent : bgControl,
                   borderWidth: 1,
@@ -662,52 +706,60 @@ function App() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ fontSize: 14, fontWeight: "600", color: on ? "#FFFFFF" : textPrimary }}>
-                  {on ? "Exit Mission Control (Esc)" : "Mission Control"}
+                <Text style={{ fontSize: compact ? 12 : 14, fontWeight: "600", color: on ? onAccent : textPrimary }}>
+                  {on ? (compact ? "Exit" : "Exit Mission Control (Esc)") : (compact ? "Expose" : "Mission Control")}
                 </Text>
               </Button>
             );
           }}
 
-          {() => {
-            const portal = mode === "portal";
-            return (
-              <Button
-                onPress={() => void switchStageMode(portal ? "mirror" : "portal")}
-                hoverStyle={{ backgroundColor: portal ? "#0891B2" : bgControlHover }}
-                style={{
-                  height: 36,
-                  paddingHorizontal: 12,
-                  borderRadius: 8,
-                  backgroundColor: portal ? "#06B6D4" : bgControl,
-                  borderWidth: 1,
-                  borderColor: portal ? "#67E8F9" : borderControl,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontSize: 14, fontWeight: "600", color: portal ? "#FFFFFF" : textPrimary }}>
-                  {portal ? "Close Portal" : "Portal Cutout"}
-                </Text>
-              </Button>
-            );
-          }}
+          {!compact ? (
+            () => {
+              const portal = mode === "portal";
+              return (
+                <Button
+                  onPress={() => void switchStageMode(portal ? "mirror" : "portal")}
+                  hoverStyle={{ backgroundColor: portal ? accent : bgControlHover }}
+                  style={{
+                    height: 36,
+                    paddingHorizontal: 12,
+                    borderRadius: 8,
+                    backgroundColor: portal ? accent : bgControl,
+                    borderWidth: 1,
+                    borderColor: portal ? accent : borderControl,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: portal ? onAccent : textPrimary }}>
+                    {portal ? "Close Portal" : "Portal Cutout"}
+                  </Text>
+                </Button>
+              );
+            }
+          ) : null}
         </View>
       </View>
 
-      {/* ---- Main Body: Left Controls + Right Spatial Stage ---- */}
+      {/* ---- Main Body: Adaptive Left Controls + Spatial Stage ---- */}
       <View style={{ flex: 1, flexDirection: "row" }}>
-        {/* Left Control Rail */}
-        <View
+        {/* Left Control Rail (full-width scrollable sheet on compact phone when toggled) */}
+        {showControls() ? (
+        <Scroll
+          scrollbar={false}
           style={{
-            width: SIDE_W,
+            width: compact ? undefined : SIDE_W,
+            flex: compact ? 1 : undefined,
             height: "100%",
-            padding: WIN_METRICS["--win-pad-y"],
             backgroundColor: bgSidebar,
-            borderRightWidth: 1,
+            borderRightWidth: compact ? 0 : 1,
             borderColor: borderHairline,
+          }}
+          contentStyle={{
+            padding: WIN_METRICS["--win-pad-y"],
             flexDirection: "column",
             justifyContent: "space-between",
+            gap: 14,
           }}
         >
           <View style={{ flexDirection: "column", gap: 14 }}>
@@ -944,10 +996,12 @@ function App() {
               Backdrop · Spring · Regions · Capture · Subsurface · G2D
             </Text>
           </View>
-        </View>
+        </Scroll>
+        ) : null}
 
-        {/* Right Spatial Stage + Bottom Live Window Deck */}
-        <View style={{ flex: 1, height: "100%", flexDirection: "column" }}>
+        {/* Right Spatial Stage + Bottom Live Window Deck (hidden while compact Controls sheet is open) */}
+        {!(compact && showControls()) ? (
+        <View style={{ flex: 1, minWidth: 0, height: "100%", flexDirection: "column" }}>
           {/* Center Viewport: Live Mirror / 3D Subsurface / Transparent Click-Through Portal */}
           <View
             style={{
@@ -1121,11 +1175,14 @@ function App() {
             </View>
 
             {/* Live Status Indicator */}
-            <View style={{ flex: 1, minWidth: 0, alignItems: "flex-end", justifyContent: "center", paddingLeft: 8 }}>
-              <Text numberOfLines={2} style={{ fontSize: 11, color: textMuted, textAlign: "right" }}>{statusBanner()}</Text>
-            </View>
+            {!compact ? (
+              <View style={{ flex: 1, minWidth: 0, alignItems: "flex-end", justifyContent: "center", paddingLeft: 8 }}>
+                <Text numberOfLines={2} style={{ fontSize: 11, color: textMuted, textAlign: "right" }}>{statusBanner()}</Text>
+              </View>
+            ) : null}
           </View>
         </View>
+        ) : null}
       </View>
     </View>
         );

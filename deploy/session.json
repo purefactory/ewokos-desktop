@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "shell": "/apps/desktop-mobile",
+  "mode": "mobile",
+  "formFactor": "mobile",
+  "isolateShell": true
+}

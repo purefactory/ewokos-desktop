@@ -4,6 +4,7 @@
 import { host, Image, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createResponsive } from "./shared/responsive";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const INSPECTOR_ICON = `data:image/svg+xml,${encodeURIComponent(
@@ -30,6 +31,8 @@ interface StudioUi {
   secondary: string;
   muted: string;
   accent: string;
+  accentSoft: string;
+  onAccent: string;
   icon: string;
 }
 
@@ -49,6 +52,8 @@ function studioUiFromTokens(t: ThemeTokens): StudioUi {
     secondary: t["--text-secondary"],
     muted: t["--text-muted"],
     accent: t["--color-accent"],
+    accentSoft: t["--color-accent-soft"],
+    onAccent: t["--text-on-accent"],
     icon: t["--color-icon"],
   };
 }
@@ -92,16 +97,18 @@ const LIGHTS = [
 ] as const;
 
 const INSPECTOR_W = 216;
+const COMPACT_INSPECTOR_H = 196;
 const TOP_H = 44;
 const BOTTOM_H = 46;
-const STAGE_PAD = 10;
+const STAGE_PAD = 0;
 
 function App() {
   const status = signal<Scene3dStatus>({});
   const subId = signal<string | null>(null);
   const showInspector = signal(true);
-  const winSize = signal({ w: 820, h: 520 });
   const lastRectKey = signal("");
+  let inspectorUserToggled = false;
+  let initialStatusSynced = false;
 
   const sendCmd = async (cmd: string) => {
     const id = subId();
@@ -112,30 +119,41 @@ function App() {
   };
 
   const computeStageRect = (w: number, h: number, inspector: boolean) => {
-    const right = inspector ? INSPECTOR_W : 0;
-    const x = Math.round(STAGE_PAD + 1);
-    const y = Math.round(TOP_H + STAGE_PAD + 1);
-    const rw = Math.max(160, Math.round(w - right - STAGE_PAD * 2 - 2));
-    const rh = Math.max(120, Math.round(h - TOP_H - BOTTOM_H - STAGE_PAD * 2 - 2));
+    const compact = w < 720;
+    const right = !compact && inspector ? INSPECTOR_W : 0;
+    const bottomDrawer = compact && inspector ? COMPACT_INSPECTOR_H : 0;
+    const x = STAGE_PAD;
+    const y = TOP_H + STAGE_PAD;
+    const rw = Math.max(120, Math.round(w - right - STAGE_PAD * 2));
+    const rh = Math.max(100, Math.round(h - TOP_H - BOTTOM_H - bottomDrawer - STAGE_PAD * 2));
     return { x, y, w: rw, h: rh };
   };
 
-  const syncSubsurfaceRect = () => {
+  const syncSubsurfaceRect = (force = false) => {
     const id = subId();
     if (!id) return;
-    const sz = winSize();
-    const r = computeStageRect(sz.w, sz.h, showInspector());
+    const r = computeStageRect(vp.width(), vp.height(), showInspector());
     const key = `${r.x},${r.y},${r.w},${r.h}`;
-    if (key === lastRectKey()) return;
+    if (!force && key === lastRectKey()) return;
     lastRectKey.set(key);
     void sendCmd(`rect ${r.x} ${r.y} ${r.w} ${r.h} 1`);
   };
 
+  const vp = createResponsive({
+    defaultWidth: 820,
+    defaultHeight: 520,
+    onChange: (w) => {
+      if (!inspectorUserToggled) {
+        showInspector.set(w >= 720);
+      }
+      syncSubsurfaceRect();
+    },
+  });
+
   const attach3D = async () => {
     for (let attempt = 0; attempt < 25; attempt++) {
       try {
-        const sz = winSize();
-        const r = computeStageRect(sz.w, sz.h, showInspector());
+        const r = computeStageRect(vp.width(), vp.height(), showInspector());
         const att = (await host.call("ewok.subsurface.attach", {
           kind: "scene3d",
           x: r.x,
@@ -174,8 +192,9 @@ function App() {
   };
 
   const toggleInspector = () => {
+    inspectorUserToggled = true;
     showInspector.set(!showInspector());
-    syncSubsurfaceRect();
+    syncSubsurfaceRect(true);
   };
 
   createThemeStore({
@@ -186,7 +205,7 @@ function App() {
   setTimeout(() => {
     void (async () => {
       await attach3D();
-      syncSubsurfaceRect();
+      syncSubsurfaceRect(true);
     })();
     setInterval(() => {
       const id = subId();
@@ -195,6 +214,10 @@ function App() {
         try {
           const st = (await host.call("ewok.subsurface.status", { id })) as Scene3dStatus;
           if (st?.ok) {
+            if (!initialStatusSynced) {
+              initialStatusSynced = true;
+              syncSubsurfaceRect(true);
+            }
             const prev = status();
             if (
               prev.fps !== st.fps ||
@@ -203,8 +226,8 @@ function App() {
               prev.autoRotate !== st.autoRotate ||
               prev.zoom !== st.zoom ||
               prev.scene !== st.scene ||
-              prev.tris !== st.tris ||
-              prev.backend !== st.backend
+              prev.triangles !== st.triangles ||
+              prev.g2d !== st.g2d
             ) {
               status.set(st);
             }
@@ -216,27 +239,17 @@ function App() {
 
   return (
     <View
-      onLayout={(e: { bounds: { size: { width: number; height: number } } }) => {
-        const w = Math.round(e.bounds.size.width);
-        const h = Math.round(e.bounds.size.height);
-        if (w > 100 && h > 100) {
-          const prev = winSize();
-          if (prev.w !== w || prev.h !== h) {
-            winSize.set({ w, h });
-            syncSubsurfaceRect();
-          }
-        }
-      }}
+      onLayout={vp.onLayout}
       style={{
         flex: 1,
         width: "100%",
         height: "100%",
         backgroundColor: ui().bg,
-        flexDirection: "row",
+        flexDirection: vp.width() < 720 ? "column" : "row",
       }}
     >
-      {/* Left Responsive 3D Workspace */}
-      <View style={{ flex: 1, height: "100%", flexDirection: "column" }}>
+      {/* Left / Main Responsive 3D Workspace */}
+      <View style={{ flex: 1, minWidth: 0, height: "100%", flexDirection: "column" }}>
         {/* Minimal Header Bar (44px) */}
         <View
           style={{
@@ -307,24 +320,18 @@ function App() {
           </View>
         </View>
 
-        {/* Full-Bleed Responsive 3D Subsurface Frame */}
-        <View style={{ flex: 1, padding: STAGE_PAD }}>
-          <View
-            style={{
-              flex: 1,
-              borderRadius: 12,
-              backgroundColor: ui().stage,
-              borderWidth: 1,
-              borderColor: ui().hairline,
-            }}
-          />
-        </View>
+        {/* Full-Bleed Edge-to-Edge 3D Subsurface Stage */}
+        <View style={{ flex: 1, backgroundColor: ui().stage }} />
 
-        {/* Compact Apple Camera Toolbar (50px) */}
+        {/* Compact Apple Camera Toolbar (46px) */}
+        {() => {
+          const narrow = vp.width() < 520;
+          const btnW = narrow ? 30 : 36;
+          return (
         <View
           style={{
             height: BOTTOM_H,
-            paddingHorizontal: 16,
+            paddingHorizontal: narrow ? 10 : 16,
             backgroundColor: ui().bar,
             borderTopWidth: 1,
             borderColor: ui().hairline,
@@ -333,7 +340,7 @@ function App() {
             justifyContent: "space-between",
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: narrow ? 4 : 6 }}>
             {[
               { label: "←", dyaw: -28, dpitch: 0 },
               { label: "→", dyaw: 28, dpitch: 0 },
@@ -345,7 +352,7 @@ function App() {
                 onPress={() => void orbit(b.dyaw, b.dpitch)}
                 hoverStyle={{ backgroundColor: ui().controlHover }}
                 style={{
-                  width: 36,
+                  width: btnW,
                   height: 34,
                   borderRadius: 6,
                   backgroundColor: ui().control,
@@ -353,17 +360,17 @@ function App() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ fontSize: 15, color: ui().text }}>{b.label}</Text>
+                <Text style={{ fontSize: narrow ? 13 : 15, color: ui().text }}>{b.label}</Text>
               </Button>
             ))}
 
-            <View style={{ width: 1, height: 16, backgroundColor: ui().hairline, marginHorizontal: 4 }} />
+            <View style={{ width: 1, height: 16, backgroundColor: ui().hairline, marginHorizontal: narrow ? 2 : 4 }} />
 
             <Button
               onPress={() => void adjustZoom(45)}
               hoverStyle={{ backgroundColor: ui().controlHover }}
               style={{
-                width: 36,
+                width: btnW,
                 height: 34,
                 borderRadius: 6,
                 backgroundColor: ui().control,
@@ -371,13 +378,13 @@ function App() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ fontSize: 16, color: ui().text }}>−</Text>
+              <Text style={{ fontSize: narrow ? 14 : 16, color: ui().text }}>−</Text>
             </Button>
             <Button
               onPress={() => void adjustZoom(-45)}
               hoverStyle={{ backgroundColor: ui().controlHover }}
               style={{
-                width: 36,
+                width: btnW,
                 height: 34,
                 borderRadius: 6,
                 backgroundColor: ui().control,
@@ -385,27 +392,27 @@ function App() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ fontSize: 16, color: ui().text }}>+</Text>
+              <Text style={{ fontSize: narrow ? 14 : 16, color: ui().text }}>+</Text>
             </Button>
           </View>
 
           {() => {
             const spinning = status().autoRotate !== false;
             return (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: narrow ? 4 : 8 }}>
                 <Button
                   onPress={() => void toggleSpin()}
-                  hoverStyle={{ backgroundColor: spinning ? "#1e90ff" : ui().controlHover }}
+                  hoverStyle={{ backgroundColor: spinning ? ui().accent : ui().controlHover }}
                   style={{
                     height: 34,
-                    paddingHorizontal: 12,
+                    paddingHorizontal: narrow ? 9 : 12,
                     borderRadius: 6,
                     backgroundColor: spinning ? ui().accent : ui().control,
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 14, fontWeight: "500", color: "#ffffff" }}>
+                  <Text style={{ fontSize: narrow ? 12 : 14, fontWeight: "600", color: spinning ? ui().onAccent : ui().text }}>
                     {spinning ? "Spin" : "Paused"}
                   </Text>
                 </Button>
@@ -415,24 +422,155 @@ function App() {
                   hoverStyle={{ backgroundColor: ui().controlHover }}
                   style={{
                     height: 34,
-                    paddingHorizontal: 10,
+                    paddingHorizontal: narrow ? 8 : 10,
                     borderRadius: 6,
                     backgroundColor: "transparent",
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 14, color: ui().secondary }}>Reset</Text>
+                  <Text style={{ fontSize: narrow ? 12 : 14, color: ui().secondary }}>Reset</Text>
                 </Button>
               </View>
             );
           }}
         </View>
+          );
+        }}
       </View>
 
-      {/* Collapsible Minimal Right Inspector */}
-      {() =>
-        showInspector() ? (
+      {/* Collapsible Adaptive Inspector (Right rail on iPad/PC, Bottom drawer on compact phone) */}
+      {() => {
+        if (!showInspector()) return null;
+        const compact = vp.width() < 720;
+        const st = status();
+        const curScene = st.scene ?? 0;
+        const curShade = st.shade ?? 0;
+        const curLight = st.light ?? 0;
+
+        if (compact) {
+          return (
+            <View
+              style={{
+                width: "100%",
+                height: COMPACT_INSPECTOR_H,
+                backgroundColor: ui().inspector,
+                borderTopWidth: 1,
+                borderColor: ui().hairline,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <View style={{ flexDirection: "column", gap: 4 }}>
+                <Text style={{ fontSize: 11, fontWeight: "600", color: ui().muted }}>SCENE</Text>
+                <View style={{ flexDirection: "row", gap: 4 }}>
+                  {SCENES.map((sc) => {
+                    const active = curScene === sc.id;
+                    return (
+                      <Button
+                        key={sc.id}
+                        onPress={() => void sendCmd(`scene ${sc.id}`)}
+                        style={{
+                          flex: 1,
+                          height: 32,
+                          borderRadius: 7,
+                          backgroundColor: active ? ui().accentSoft : ui().surface,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                            color: active ? ui().accent : ui().text,
+                          }}
+                        >
+                          {sc.label.split(" ")[0]}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={{ flexDirection: "column", gap: 4 }}>
+                <Text style={{ fontSize: 11, fontWeight: "600", color: ui().muted }}>SHADING</Text>
+                <View style={{ flexDirection: "row", gap: 4 }}>
+                  {SHADES.map((sh) => {
+                    const active = curShade === sh.id;
+                    return (
+                      <Button
+                        key={sh.id}
+                        onPress={() => void sendCmd(`shade ${sh.id}`)}
+                        style={{
+                          flex: 1,
+                          height: 30,
+                          borderRadius: 7,
+                          backgroundColor: active ? ui().control : ui().surface,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                            color: active ? ui().text : ui().secondary,
+                          }}
+                        >
+                          {sh.label}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <View style={{ flex: 1, flexDirection: "row", backgroundColor: ui().surface, borderRadius: 8, padding: 2, gap: 2 }}>
+                  {LIGHTS.map((lt) => {
+                    const active = curLight === lt.id;
+                    return (
+                      <Button
+                        key={lt.id}
+                        onPress={() => void sendCmd(`light ${lt.id}`)}
+                        style={{
+                          flex: 1,
+                          height: 28,
+                          borderRadius: 6,
+                          backgroundColor: active ? ui().control : "transparent",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                            color: active ? ui().text : ui().secondary,
+                          }}
+                        >
+                          {lt.label}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+                <Text style={{ fontSize: 11, color: ui().muted }}>
+                  {`${st.g2d ? "G2D" : "CPU"} · ${st.triangles ?? 0} tris`}
+                </Text>
+              </View>
+            </View>
+          );
+        }
+
+        return (
           <View
             style={{
               width: INSPECTOR_W,
@@ -445,14 +583,7 @@ function App() {
               justifyContent: "space-between",
             }}
           >
-            {() => {
-              const st = status();
-              const curScene = st.scene ?? 0;
-              const curShade = st.shade ?? 0;
-              const curLight = st.light ?? 0;
-
-              return (
-                <View style={{ flexDirection: "column", gap: 18 }}>
+            <View style={{ flexDirection: "column", gap: 18 }}>
                   {/* Scene Picker */}
                   <View style={{ flexDirection: "column", gap: 4 }}>
                     <Text style={{ fontSize: 13, fontWeight: "600", color: ui().muted, paddingHorizontal: 8, marginBottom: 4 }}>
@@ -464,12 +595,12 @@ function App() {
                         <Button
                           key={sc.id}
                           onPress={() => void sendCmd(`scene ${sc.id}`)}
-                          hoverStyle={{ backgroundColor: active ? "#0a84ff33" : "#ffffff0d" }}
+                          hoverStyle={{ backgroundColor: active ? ui().accentSoft : ui().hoverSubtle }}
                           style={{
                             height: 40,
                             paddingHorizontal: 10,
                             borderRadius: 7,
-                            backgroundColor: active ? "#0a84ff26" : "transparent",
+                            backgroundColor: active ? ui().accentSoft : "transparent",
                             alignItems: "flex-start",
                             justifyContent: "center",
                           }}
@@ -478,7 +609,7 @@ function App() {
                             style={{
                               fontSize: 15,
                               fontWeight: active ? "600" : "400",
-                              color: active ? "#5eb0ff" : ui().text,
+                              color: active ? ui().accent : ui().text,
                             }}
                           >
                             {sc.label}
@@ -577,21 +708,14 @@ function App() {
                     </View>
                   </View>
                 </View>
-              );
-            }}
 
             {/* Quiet Single-Line Hardware Footer */}
-            {() => {
-              const st = status();
-              return (
-                <Text style={{ fontSize: 13, color: ui().muted, paddingHorizontal: 6 }}>
-                  {`Desk v1.1 · ${st.g2d ? "G2D" : "CPU"} · ${st.triangles ?? 0} tris`}
-                </Text>
-              );
-            }}
+            <Text style={{ fontSize: 13, color: ui().muted, paddingHorizontal: 6 }}>
+              {`Desk v1.3 · ${st.g2d ? "G2D" : "CPU"} · ${st.triangles ?? 0} tris`}
+            </Text>
           </View>
-        ) : null
-      }
+        );
+      }}
     </View>
   );
 }

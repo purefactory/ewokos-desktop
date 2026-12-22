@@ -10,7 +10,7 @@ use nsh_platform_ewokos::windows::{Role, Surface};
 use serde_json::Value;
 
 use crate::desk_ffi::{
-    DeskConn, EwokSurfaceInfo, EwokWinConf, surf_flag, win_flag, win_state, win_type,
+    DeskConn, EwokSurfaceInfo, EwokWinConf, lifecycle, surf_flag, win_flag, win_state, win_type,
 };
 use crate::renderer::render_frame;
 
@@ -89,6 +89,8 @@ pub struct DeskSurfaceSlot {
     pub grabbed: bool,
     /// Whether a committed frame is waiting for `DESK_EVT_FRAME_DONE`.
     pub in_flight: bool,
+    /// Latest Desk Protocol v1.3 window lifecycle (`ACTIVE`/`INACTIVE`/`BACKGROUND`/`SUSPENDED`).
+    pub lifecycle: u32,
     /// Whether new pixels should be rendered & committed when ready.
     pub dirty: bool,
     /// Active back-buffer index (`0` or `1`) mirroring `libdesk`'s `draw_idx`.
@@ -135,7 +137,12 @@ fn extract_bg(val: Option<&Value>) -> Option<(String, String)> {
 
 impl DeskSurfaceSlot {
     /// Creates a new `deskd` shm surface and window for `surface`.
-    pub fn create(desk: &DeskConn, surface: &Surface, app_id: &str) -> Option<Self> {
+    pub fn create(
+        desk: &DeskConn,
+        surface: &Surface,
+        app_id: &str,
+        ui_scale: f32,
+    ) -> Option<Self> {
         let w = surface.size.0.max(1);
         let h = surface.size.1.max(1);
         let role = surface.role();
@@ -167,6 +174,7 @@ impl DeskSurfaceSlot {
             shown: false,
             grabbed: false,
             in_flight: false,
+            lifecycle: lifecycle::ACTIVE,
             dirty: true,
             draw_idx: 0,
             buf_full_dirty: [true, true],
@@ -179,6 +187,46 @@ impl DeskSurfaceSlot {
             last_title: title.to_string(),
             last_flags: wflags,
         };
+
+        // If deskd clamped an oversized window to fit the active work area
+        // (e.g. iPhone Air portrait/landscape), resize our SHM surface immediately
+        // so the first painted frame matches the clamped window bounds 1:1.
+        let cw = slot.conf.w.max(1) as u32;
+        let ch = slot.conf.h.max(1) as u32;
+        if cw != slot.surf.width || ch != slot.surf.height {
+            slot.resize_surface(desk, cw, ch);
+        }
+
+        if matches!(role, Role::Normal | Role::Dialog) {
+            let s = ui_scale.clamp(0.5, 3.0);
+            let min_w = surface
+                .attributes
+                .min_size
+                .flatten()
+                .map(|sz| (sz.width.0 * s).round().max(1.0) as i32)
+                .unwrap_or(0);
+            let min_h = surface
+                .attributes
+                .min_size
+                .flatten()
+                .map(|sz| (sz.height.0 * s).round().max(1.0) as i32)
+                .unwrap_or(0);
+            let max_w = surface
+                .attributes
+                .max_size
+                .flatten()
+                .map(|sz| (sz.width.0 * s).round().max(1.0) as i32)
+                .unwrap_or(0);
+            let max_h = surface
+                .attributes
+                .max_size
+                .flatten()
+                .map(|sz| (sz.height.0 * s).round().max(1.0) as i32)
+                .unwrap_or(0);
+            if min_w > 0 || min_h > 0 || max_w > 0 || max_h > 0 {
+                desk.set_size_hints(slot.conf.win_id, min_w, min_h, max_w, max_h, 0, 0);
+            }
+        }
 
         if let Some((path, fit)) = extract_bg(surface.background.as_ref()) {
             slot.set_background(&path, &fit);
@@ -362,9 +410,15 @@ impl DeskSurfaceSlot {
         self.mark_full_dirty();
     }
 
-    /// Renders and commits the latest frame if dirty and not blocked on `FRAME_DONE`.
+    /// Renders and commits the latest frame if dirty and not blocked on `FRAME_DONE`,
+    /// minimized, or fully occluded (`lifecycle >= BACKGROUND`).
     pub fn flush(&mut self, desk: &DeskConn, images: &ImageTable) {
-        if !self.dirty || !self.shown || self.in_flight {
+        if !self.dirty
+            || !self.shown
+            || self.in_flight
+            || self.conf.state == win_state::MINIMIZED
+            || self.lifecycle >= lifecycle::BACKGROUND
+        {
             return;
         }
         let Some(ref frame) = self.last_frame else {

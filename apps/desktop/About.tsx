@@ -2,8 +2,8 @@
 
 import { cleanup, effect, Image, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { GLYPHS, GLYPHS_DARK } from "./icons";
-import { SHELL_APP_ID } from "./MenuBar";
+import { GLYPHS, GLYPHS_DARK, GLYPHS_GREEN } from "./icons";
+import { isShellAppId } from "./MenuBar";
 import { display, prefs, setWindowBackdrop, tokens, windows } from "./system";
 import { themeDisplayName } from "./theme";
 
@@ -78,7 +78,7 @@ export function About(props: { open: boolean; onOpenChange: (open: boolean) => v
   };
 
   const windowStats = () => {
-    const apps = windows().filter((w) => w.app !== SHELL_APP_ID).length;
+    const apps = windows().filter((w) => !isShellAppId(w.app)).length;
     return apps === 0 ? "Desktop Shell active" : `${apps} running app${apps === 1 ? "" : "s"}`;
   };
 
@@ -123,7 +123,10 @@ export function About(props: { open: boolean; onOpenChange: (open: boolean) => v
               borderColor: tok()["--border-control"],
             }}
           >
-            <Image src={tok()["--is-light"] ? GLYPHS_DARK.ewok : GLYPHS.ewok} style={{ width: 34, height: 34 }} />
+            <Image
+              src={tok()["--is-pixel"] ? GLYPHS_GREEN.ewok : tok()["--is-light"] ? GLYPHS_DARK.ewok : GLYPHS.ewok}
+              style={{ width: 34, height: 34 }}
+            />
           </View>
           <Text style={{ fontSize: 19, fontWeight: "bold", color: tok()["--text-primary"], marginTop: 4 }}>
             EwokOS

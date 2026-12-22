@@ -6,17 +6,20 @@
 import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import type { DockItem } from "./config";
-import { GLYPHS, GLYPHS_DARK } from "./icons";
+import { GLYPHS, GLYPHS_DARK, GLYPHS_GREEN } from "./icons";
 import { type MenuItem, type MenuSpec, menuSize, MenuWindow } from "./Menu";
 import { display, type Rect, prefs, setWindowBackdrop, type WinInfo, windows, wm } from "./system";
 import { resolveMenuBarTheme, theme } from "./theme";
 
 const b = theme.menuBar;
 export const SHELL_APP_ID = "desktop";
+export function isShellAppId(id: string): boolean {
+  return id === SHELL_APP_ID || id === "com.ewokos.desktop" || id === "com.ewokos.desktop-mobile";
+}
 
 /** The focused window of another app (the shell's own are never listed focused). */
 export function frontWindow(list: WinInfo[]): WinInfo | null {
-  for (let i = list.length - 1; i >= 0; i--) if (list[i].focused && list[i].app !== SHELL_APP_ID) return list[i];
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].focused && !isShellAppId(list[i].app)) return list[i];
   return null;
 }
 
@@ -155,7 +158,7 @@ export function MenuBar(props: {
       id: "window",
       label: "Window",
       items: () => {
-        const others = windows().filter((w) => w.app !== SHELL_APP_ID);
+        const others = windows().filter((w) => !isShellAppId(w.app));
         const list: MenuItem[] = others.map((w) => {
           const name = w.title || w.app;
           return {
@@ -266,7 +269,10 @@ export function MenuBar(props: {
         }}
       >
         {spec.id === "system" ? (
-          <Image src={barColors().isLight ? GLYPHS_DARK.ewok : GLYPHS.ewok} style={{ width: b.glyph, height: b.glyph }} />
+          <Image
+            src={barColors().isPixel ? GLYPHS_GREEN.ewok : barColors().isLight ? GLYPHS_DARK.ewok : GLYPHS.ewok}
+            style={{ width: b.glyph, height: b.glyph }}
+          />
         ) : (
           <Text style={{ fontSize: b.fontSize, fontWeight: spec.bold ? "bold" : "normal", color: barColors().text }}>
             {spec.id === "app" ? appName() : spec.label}
@@ -304,10 +310,22 @@ export function MenuBar(props: {
           <Each of={menus}>{(spec) => title(spec())}</Each>
           <View style={{ flex: 1 }} />
           <View style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingRight: b.titlePadX }}>
-            <Image src={barColors().isLight ? GLYPHS_DARK.battery : GLYPHS.battery} style={{ width: b.glyph + 6, height: b.glyph + 6 }} />
-            <Image src={barColors().isLight ? GLYPHS_DARK.wifi : GLYPHS.wifi} style={{ width: b.glyph, height: b.glyph }} />
-            <Image src={barColors().isLight ? GLYPHS_DARK.search : GLYPHS.search} style={{ width: b.glyph, height: b.glyph }} />
-            <Image src={barColors().isLight ? GLYPHS_DARK.controls : GLYPHS.controls} style={{ width: b.glyph, height: b.glyph }} />
+            <Image
+              src={barColors().isPixel ? GLYPHS_GREEN.battery : barColors().isLight ? GLYPHS_DARK.battery : GLYPHS.battery}
+              style={{ width: b.glyph + 6, height: b.glyph + 6 }}
+            />
+            <Image
+              src={barColors().isPixel ? GLYPHS_GREEN.wifi : barColors().isLight ? GLYPHS_DARK.wifi : GLYPHS.wifi}
+              style={{ width: b.glyph, height: b.glyph }}
+            />
+            <Image
+              src={barColors().isPixel ? GLYPHS_GREEN.search : barColors().isLight ? GLYPHS_DARK.search : GLYPHS.search}
+              style={{ width: b.glyph, height: b.glyph }}
+            />
+            <Image
+              src={barColors().isPixel ? GLYPHS_GREEN.controls : barColors().isLight ? GLYPHS_DARK.controls : GLYPHS.controls}
+              style={{ width: b.glyph, height: b.glyph }}
+            />
             <Text style={{ fontSize: b.fontSize, color: barColors().text }}>{clock()}</Text>
           </View>
         </View>

@@ -10,6 +10,7 @@
 
 #include "dui/theme.h"
 #include "dui/font.h"
+#include "dui/desk_simd.h"
 #include "desk/theme.h"
 
 static int g_passed, g_failed;
@@ -245,6 +246,84 @@ int main(void) {
     CHECK(at.backdrop_radius == 24u);
     CHECK(at.backdrop_tint == 0x5423123Au);
     CHECK(at.bg_window == 0x241E1032u);
+
+    /* 14. Display output color filter tokens (ar-green + future red/blue/duotone) */
+    setenv("DUI_THEME_DIR", "deploy", 1);
+    CHECK(dui_theme_load("ar-green") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.display_color_mode == 1u);
+    CHECK(at.display_color_tint == 0xFF00FF00u);
+    CHECK(at.display_color_shadow == 0xFF000000u);
+
+    setenv("DUI_THEME_DIR", g_dir, 1);
+    write_file("themes/ar-red.json",
+        "{\"name\":\"ar-red\",\"tokens\":{"
+        "\"--color-scheme\":\"dark\",\"--color-accent\":\"#FF0000\","
+        "\"--display-color-mode\":\"mono\",\"--display-color-tint\":\"#FF0000\"}}");
+    write_file("themes/ar-blue.json",
+        "{\"name\":\"ar-blue\",\"tokens\":{"
+        "\"--color-scheme\":\"dark\",\"--color-accent\":\"#0066FF\","
+        "\"--display-color-mode\":\"duotone\",\"--display-color-tint\":\"#0088FF\","
+        "\"--display-color-shadow\":\"#000818\"}}");
+    CHECK(dui_theme_load("ar-red") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.display_color_mode == 1u);
+    CHECK(at.display_color_tint == 0xFFFF0000u);
+    CHECK(at.color_accent == 0xFFFF0000u); /* mono display locks accent against settings.json */
+
+    CHECK(dui_theme_load("ar-blue") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.display_color_mode == 2u);
+    CHECK(at.display_color_tint == 0xFF0088FFu);
+    CHECK(at.display_color_shadow == 0xFF000818u);
+
+    /* Custom AR HUD tint override via settings.json `arTint` (default stays theme token) */
+    write_file("settings.json", "{\"accent\":\"#0A84FF\",\"arTint\":\"#FFB000\"}");
+    CHECK(dui_theme_load("ar-red") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.display_color_mode == 1u);
+    CHECK(at.display_color_tint == 0xFFFFB000u);
+    CHECK(at.color_accent == 0xFFFF0000u); /* full-color accent still ignored in AR mono */
+    write_file("settings.json", "{\"accent\":\"#0A84FF\",\"arTint\":\"not-a-color\"}");
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.display_color_tint == 0xFFFF0000u); /* invalid arTint falls back to theme default */
+
+    /* 15. SIMD display color filter pixel kernel (NEON 16-px + scalar tail) */
+    uint32_t px_green[21];
+    uint32_t px_red[21];
+    uint32_t px_blue[21];
+    uint32_t px_duo[21];
+    uint32_t src_pat[21] = {
+        0xFF000000u, 0xFFFFFFFFu, 0xFF808080u, 0xFFFF0000u, 0xFF00FF00u,
+        0xFF0000FFu, 0xFF2F7CF6u, 0xFFFF375Fu, 0xFF7C6CFFu, 0xFFC88A64u,
+        0xFF101010u, 0xFF404040u, 0xFFC0C0C0u, 0xFF00FF41u, 0xFF4DFF78u,
+        0xFF061A0Cu, 0xFFFFB000u, 0xFF00E5FFu, 0xFF336699u, 0xFFAA5500u,
+        0xFF123456u
+    };
+    memcpy(px_green, src_pat, sizeof(src_pat));
+    memcpy(px_red,   src_pat, sizeof(src_pat));
+    memcpy(px_blue,  src_pat, sizeof(src_pat));
+    memcpy(px_duo,   src_pat, sizeof(src_pat));
+    desk_simd_color_filter_mono_row(px_green, 21u, 0x00u, 0xFFu, 0x00u);
+    desk_simd_color_filter_mono_row(px_red,   21u, 0xFFu, 0x00u, 0x00u);
+    desk_simd_color_filter_mono_row(px_blue,  21u, 0x00u, 0x00u, 0xFFu);
+    desk_simd_color_filter_duotone_row(px_duo, 21u, 0x00u, 0x10u, 0x08u, 0x00u, 0xFFu, 0x41u);
+    CHECK(px_green[0] == 0xFF000000u);
+    CHECK(px_green[1] == 0xFF00FF00u);
+    CHECK(px_green[2] == 0xFF008000u); /* exact neutral gray ramp preserved */
+    CHECK(px_red[0]   == 0xFF000000u);
+    CHECK(px_red[1]   == 0xFFFF0000u);
+    CHECK(px_red[2]   == 0xFF800000u);
+    CHECK(px_blue[0]  == 0xFF000000u);
+    CHECK(px_blue[1]  == 0xFF0000FFu);
+    CHECK(px_blue[2]  == 0xFF000080u);
+    CHECK(px_duo[0]   == 0xFF001008u);
+    CHECK(px_duo[1]   == 0xFF00FF41u);
+    for (int k = 0; k < 21; k++) {
+        CHECK(((px_green[k] >> 16) & 0xFFu) == 0u && (px_green[k] & 0xFFu) == 0u);
+        CHECK(((px_red[k]   >> 8)  & 0xFFu) == 0u && (px_red[k]   & 0xFFu) == 0u);
+        CHECK(((px_blue[k]  >> 16) & 0xFFu) == 0u && ((px_blue[k] >> 8) & 0xFFu) == 0u);
+    }
 
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", g_dir);

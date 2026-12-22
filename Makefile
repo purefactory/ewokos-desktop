@@ -40,9 +40,9 @@ DISK_IMG    = $(DEPLOY_OUT)/root_aarch64-desk.img
 OBJS        = $(HOST_OUT)/desk_geometry.o $(HOST_OUT)/desk_protocol.o
 TESTS       = $(HOST_OUT)/test_geometry $(HOST_OUT)/test_protocol \
               $(HOST_OUT)/test_theme $(HOST_OUT)/test_theme_tokens \
-              $(HOST_OUT)/test_widget
+              $(HOST_OUT)/test_widget $(HOST_OUT)/test_deskd_core
 
-.PHONY: help all test check check-fonts platform-test \
+.PHONY: help all test check check-fonts check-qemu platform-test \
         ewokos nsh-native deploy-rootfs deploy-image deploy-apps run verify clean distclean
 
 help:
@@ -92,18 +92,45 @@ $(HOST_OUT)/desk_widget.o: native/deskd/desk_widget.c native/deskd/desk_widget.h
 $(HOST_OUT)/test_widget: tests/test_widget.c $(HOST_OUT)/desk_widget.o $(HOST_OUT)/dui_draw.o | $(HOST_OUT)
 	$(CC) $(CFLAGS) $(WARN) -Wno-sign-conversion -Wno-implicit-int-float-conversion $(DUI_INC) -Inative/deskd tests/test_widget.c $(HOST_OUT)/desk_widget.o $(HOST_OUT)/dui_draw.o -lm -o $@
 
+$(HOST_OUT)/desk_ring.o: native/deskd/desk_ring.c native/deskd/desk_ring.h $(PROTO_DIR)/include/desk/*.h | $(HOST_OUT)
+	$(CC) $(CFLAGS) $(WARN) $(PROTO_INC) -Inative/deskd -c $< -o $@
+
+$(HOST_OUT)/desk_policy.o: native/deskd/desk_policy.c native/deskd/desk_policy.h $(PROTO_DIR)/include/desk/*.h | $(HOST_OUT)
+	$(CC) $(CFLAGS) $(WARN) $(PROTO_INC) -Inative/deskd -c $< -o $@
+
+$(HOST_OUT)/test_deskd_core: tests/test_deskd_core.c $(HOST_OUT)/desk_ring.o $(HOST_OUT)/desk_policy.o $(OBJS) | $(HOST_OUT)
+	$(CC) $(CFLAGS) $(WARN) $(PROTO_INC) -Inative/deskd tests/test_deskd_core.c $(HOST_OUT)/desk_ring.o $(HOST_OUT)/desk_policy.o $(OBJS) -o $@
+
 test: $(TESTS)
 	./$(HOST_OUT)/test_geometry
 	./$(HOST_OUT)/test_protocol
 	./$(HOST_OUT)/test_theme
 	./$(HOST_OUT)/test_theme_tokens
 	./$(HOST_OUT)/test_widget
+	./$(HOST_OUT)/test_deskd_core
 
 check: $(TESTS)
 	@echo "strict-warning build OK"
 
 check-fonts:
 	python3 scripts/check-fonts.py
+
+check-qemu:
+	bash -n scripts/run-qemu.sh
+	@grep -q '^COCOA="cocoa,show-cursor=on,zoom-to-fit=on"' scripts/run-qemu.sh || { \
+		echo "ERROR: scripts/run-qemu.sh must keep zoom-to-fit=on in COCOA to prevent macOS fullscreen double-menubar bug"; \
+		exit 1; \
+	}
+	@grep -q 'DYLD_INSERT_LIBRARIES' scripts/run-qemu.sh || { \
+		echo "ERROR: scripts/run-qemu.sh must load libqemu_cocoa_fix.dylib on macOS"; \
+		exit 1; \
+	}
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		mkdir -p $(HOST_OUT); \
+		clang -shared -fobjc-arc -Wall -Wextra -Werror -framework Cocoa \
+			scripts/qemu_cocoa_fix.m -o $(HOST_OUT)/libqemu_cocoa_fix.dylib; \
+	fi
+	@echo "qemu-cocoa: OK (zoom-to-fit=on + libqemu_cocoa_fix.dylib)"
 
 clean:
 	rm -rf $(BUILD)
@@ -272,7 +299,7 @@ deploy-rootfs: ewokos
 	done
 	cp deploy/init0.rd $(OVERLAY)/etc/init0.rd
 	cp deploy/desk.json deploy/display.json $(OVERLAY)/etc/
-	cp deploy/fonts.json deploy/shell.json deploy/theme.json $(OVERLAY)/etc/desk/
+	cp deploy/fonts.json deploy/shell.json deploy/theme.json deploy/session.json deploy/apps.json $(OVERLAY)/etc/desk/
 	cp deploy/themes/*.json $(OVERLAY)/etc/desk/themes/
 	chmod 755 $(OVERLAY)/drivers/virt/fbdisplayd $(OVERLAY)/drivers/deskd $(OVERLAY)/drivers/xdeskd $(OVERLAY)/drivers/audiod $(addprefix $(OVERLAY)/bin/,nsh deskhold taskmgr desk-audio desk-video desk-3d)
 	@echo "staged $(OVERLAY)"
@@ -330,5 +357,5 @@ deploy-apps:
 run:
 	scripts/run-qemu.sh
 
-verify: test check-fonts platform-test ewokos
+verify: test check-fonts check-qemu platform-test ewokos
 	@echo "all checks passed"

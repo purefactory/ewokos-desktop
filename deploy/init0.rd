@@ -38,12 +38,15 @@
 # so unmodified legacy EwokOS X apps (xtheme, calculator, xterm, ...) run natively.
 @/bin/ipcserv /drivers/xdeskd /dev/x
 
-# Unified pure-EwokOS native NSH runtime (/bin/nsh):
-# Runs /apps/desktop directly on-device (compiling .tsx via embedded oxc +
-# QuickJS + Taffy + libdui) and hosts additional NSH apps (/apps/finder,
-# /apps/hello, ...) in-process inside this single resident daemon to save RAM.
-# Zero external Mac host required.
-@/bin/bgrun /bin/nsh --daemon --app-id desktop /apps/desktop
+# Separated pure-EwokOS native NSH architecture (Stage 5 process isolation):
+# 1) Unprivileged App Daemon (/bin/nsh --app-daemon): connects with WANT_TOUCH
+#    only (no SHELL / CAPTURE / INPUT_INJECT privileges) and hosts user apps
+#    launched from the shell or /tmp/nsh.queue.
+# 2) Privileged Session Shell (/bin/nsh --shell): reads /etc/desk/session.json
+#    (default: /apps/desktop; mobile peer: /apps/desktop-mobile) and connects
+#    with DESK_CONN_FLAG_SHELL to own desktop chrome, WM policy, and insets.
+@/bin/bgrun /bin/nsh --app-daemon
+@/bin/bgrun /bin/nsh --shell
 
 # take over the boot: init blocks here forever on /bin/deskhold so /etc/init.rd
 # (legacy X / startx stack) never runs. NOT a long sleep: EwokOS libc

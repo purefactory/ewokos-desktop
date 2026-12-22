@@ -1,6 +1,17 @@
 {
-  "name": "Weather",
+  "manifestVersion": 1,
   "id": "com.ewokos.weather",
+  "shortId": "weather",
+  "name": "Weather",
+  "role": "app",
+  "icon": "weather",
+  "category": "utilities",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 70,
+  "pinned": false,
+  "accent": "#38bdf8",
   "window": {
     "title": "Weather",
     "width": 340,

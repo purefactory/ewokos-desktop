@@ -199,6 +199,9 @@ static const tok_def_t k_defaults[] = {
     { "--backdrop-style",             TK_STR,   "none",      false },
     { "--backdrop-radius",            TK_PX,    "0px",       false },
     { "--backdrop-tint",              TK_COLOR, "#00000000", false },
+    { "--display-color-mode",         TK_STR,   "none",      false },
+    { "--display-color-tint",         TK_COLOR, "#FFFFFF",   false },
+    { "--display-color-shadow",       TK_COLOR, "#000000",   false },
 };
 
 #define NDEFAULTS ((int)(sizeof(k_defaults) / sizeof(k_defaults[0])))
@@ -779,6 +782,13 @@ void dui_theme_resolve_app_current(dui_app_theme_t* out) {
     out->backdrop_radius = (brad > 0) ? (uint32_t)brad : 0u;
     out->backdrop_tint = dui_theme_color("--backdrop-tint");
 
+    const char* dcmode = dui_theme_str("--display-color-mode", "none");
+    if (strcmp(dcmode, "mono") == 0)         out->display_color_mode = 1u;
+    else if (strcmp(dcmode, "duotone") == 0) out->display_color_mode = 2u;
+    else                                     out->display_color_mode = 0u;
+    out->display_color_tint   = dui_theme_color("--display-color-tint");
+    out->display_color_shadow = dui_theme_color("--display-color-shadow");
+
     /* Overlay user preferences from live /tmp/desk-settings.json (when no
      * DUI_THEME_DIR test override is set), falling back to <theme_dir>/settings.json. */
     int slen = 0;
@@ -794,9 +804,17 @@ void dui_theme_resolve_app_current(dui_app_theme_t* out) {
     if (stxt != NULL) {
         char accent_s[32];
         uint32_t accent_c;
-        if (json_extract_str(stxt, "accent", accent_s, sizeof(accent_s)) &&
+        /* Keep monochrome/duotone AR HUD themes locked against full-color
+         * accent overrides, while allowing a dedicated custom `arTint` color
+         * (defaulting to the theme's built-in green phosphor #00FF00). */
+        bool is_ar_mono = (out->display_color_mode != 0u);
+        if (!is_ar_mono && json_extract_str(stxt, "accent", accent_s, sizeof(accent_s)) &&
                 parse_color(accent_s, &accent_c)) {
             out->color_accent = 0xFF000000u | (accent_c & 0x00FFFFFFu);
+        }
+        if (is_ar_mono && json_extract_str(stxt, "arTint", accent_s, sizeof(accent_s)) &&
+                parse_color(accent_s, &accent_c)) {
+            out->display_color_tint = 0xFF000000u | (accent_c & 0x00FFFFFFu);
         }
         if (out->is_glass) {
             char gstyle[24], gtint[24];

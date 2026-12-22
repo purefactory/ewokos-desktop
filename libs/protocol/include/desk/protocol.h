@@ -75,6 +75,9 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_SET_DISPLAY_CONFIG 0x0004 /* v1.0 (Shell): runtime rotation/scale */
 #define DESK_REQ_SET_DISPLAY_MODE   0x0005 /* v1.1: runtime resolution switch */
 #define DESK_REQ_SET_DISPLAY_POWER  0x0006 /* v1.2 (Shell/powerd): ON / DIM / OFF */
+#define DESK_REQ_SET_THEME          0x0007 /* v1.3 (Shell/privileged): set theme / appearance RPC */
+#define DESK_REQ_GET_THEME          0x0008 /* v1.3: query active theme / appearance */
+#define DESK_REQ_SET_INSETS         0x0009 /* v1.3 (Shell/IME): update safe-area & keyboard insets */
 
 /* surfaces (0x01xx) */
 #define DESK_REQ_SURFACE_CREATE     0x0100
@@ -118,6 +121,8 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_WIN_SET_BACKDROP       0x0217
 #define DESK_REQ_WIN_SET_REGIONS        0x0218
 #define DESK_REQ_WIN_SET_TRANSFORM      0x0219
+/* v1.3 Shell WM policy & minimize animation target */
+#define DESK_REQ_SET_WM_POLICY          0x021A
 
 /* seat / pointer / global grabs (0x03xx) */
 #define DESK_REQ_POINTER_GRAB       0x0300
@@ -158,6 +163,8 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_EVT_DISPLAY_CHANGED     0x8008 /* v1.0: display mode/rotation/scale/shape changed */
 #define DESK_EVT_DISPLAY_POWER       0x8009 /* v1.2: display power ON/DIM/OFF changed */
 #define DESK_EVT_THEME_CHANGED       0x800A /* v1.2: system theme / color scheme changed */
+#define DESK_EVT_INSETS_CHANGED      0x800B /* v1.3: safe-area / software keyboard insets changed */
+#define DESK_EVT_WIN_LIFECYCLE       0x800C /* v1.3: window active/inactive/background/suspended */
 
 #define DESK_EVT_POINTER_ENTER       0x8010
 #define DESK_EVT_POINTER_LEAVE       0x8011
@@ -260,6 +267,48 @@ typedef struct {
     uint32_t reserved;
 } desk_req_set_display_power_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_set_display_power_t) == 16, desk_req_set_display_power_size);
+
+/* 0x0007 SET_THEME (v1.3, Shell/privileged): update system theme, accent or
+ * color scheme over Desk Protocol (replaces /tmp file polling). Broadcasts
+ * DESK_EVT_THEME_CHANGED to all connections. */
+typedef struct {
+    uint32_t flags;           /* DESK_THEME_FLAG_* */
+    uint32_t color_scheme;    /* DESK_COLOR_SCHEME_LIGHT / DARK */
+    uint32_t accent_argb;     /* 0xAARRGGBB */
+    uint32_t reserved;
+    char     theme_name[DESK_MAX_THEME_NAME]; /* NUL-terminated UTF-8 */
+} desk_req_set_theme_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_set_theme_t) == 80, desk_req_set_theme_size);
+
+/* 0x0008 GET_THEME (v1.3): query current active theme metadata. */
+typedef struct {
+    uint32_t reserved[2];
+} desk_req_get_theme_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_get_theme_t) == 8, desk_req_get_theme_size);
+
+typedef struct {
+    uint32_t generation;      /* monotonically increasing theme generation */
+    uint32_t color_scheme;    /* DESK_COLOR_SCHEME_LIGHT / DARK */
+    uint32_t accent_argb;     /* 0xAARRGGBB */
+    uint32_t reserved;
+    char     theme_name[DESK_MAX_THEME_NAME]; /* NUL-terminated UTF-8 */
+} desk_rep_get_theme_t;
+DESK_STATIC_ASSERT(sizeof(desk_rep_get_theme_t) == 80, desk_rep_get_theme_size);
+
+/* 0x0009 SET_INSETS (v1.3, Shell/IME): publish dynamic safe-area insets
+ * (status bar / gesture bar / notch) and software keyboard height. Broadcasts
+ * DESK_EVT_INSETS_CHANGED to all clients. */
+typedef struct {
+    uint32_t display_index;
+    uint32_t flags;           /* DESK_INSETS_FLAG_* */
+    int32_t  safe_top;        /* physical px */
+    int32_t  safe_bottom;     /* physical px */
+    int32_t  safe_left;       /* physical px */
+    int32_t  safe_right;      /* physical px */
+    int32_t  keyboard_height; /* physical px covered at bottom (0 = hidden) */
+    uint32_t keyboard_anim_ms;
+} desk_req_set_insets_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_set_insets_t) == 32, desk_req_set_insets_size);
 
 /* 0x0100 SURFACE_CREATE: request payload. Reply payload:
  * desk_rep_surface_create_t. shm_id is a transport-managed shared memory
@@ -683,6 +732,17 @@ typedef struct {
     uint32_t duration_ms; /* 0 = immediate; capped by server (e.g. 2000ms) */
 } desk_req_win_set_transform_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_win_set_transform_t) == 32, desk_req_win_set_transform_size);
+
+/* 0x021A SET_WM_POLICY (v1.3, Shell only): configure shell-driven WM policy
+ * (Desktop vs Mobile vs Kiosk), chrome stripping, implicit menubar suppression,
+ * and optional minimize animation target rect. No reply payload. */
+typedef struct {
+    uint32_t    mode;         /* DESK_WM_POLICY_* */
+    uint32_t    flags;        /* DESK_WM_POLICY_FLAG_* */
+    desk_rect_t min_target;   /* valid when DESK_WM_POLICY_FLAG_HAS_MIN_TARGET */
+    uint32_t    reserved[2];
+} desk_req_set_wm_policy_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_set_wm_policy_t) == 32, desk_req_set_wm_policy_size);
 
 /* 0x0300 POINTER_GRAB: persistent grab (popup menus etc.). While held, all
  * pointer events route to win_id regardless of pointer position. No reply
@@ -1144,6 +1204,30 @@ typedef struct {
 } desk_evt_theme_changed_t;
 DESK_STATIC_ASSERT(sizeof(desk_evt_theme_changed_t) == 16, desk_evt_theme_changed_size);
 
+/* DESK_EVT_INSETS_CHANGED (v1.3): broadcast when safe-area or software keyboard
+ * insets change. 24 + 32 = 56 <= 128. */
+typedef struct {
+    uint32_t display_index;
+    uint32_t flags;           /* DESK_INSETS_FLAG_* */
+    int32_t  safe_top;
+    int32_t  safe_bottom;
+    int32_t  safe_left;
+    int32_t  safe_right;
+    int32_t  keyboard_height;
+    uint32_t keyboard_anim_ms;
+} desk_evt_insets_changed_t;
+DESK_STATIC_ASSERT(sizeof(desk_evt_insets_changed_t) == 32, desk_evt_insets_changed_size);
+
+/* DESK_EVT_WIN_LIFECYCLE (v1.3): delivered to a window owner when its lifecycle
+ * state transitions (active / inactive / background / suspended). 24 + 16 = 40 <= 128. */
+typedef struct {
+    int32_t  win_id;
+    uint32_t state;           /* DESK_LIFECYCLE_* */
+    uint32_t reason;          /* DESK_LIFECYCLE_REASON_* */
+    uint32_t reserved;
+} desk_evt_win_lifecycle_t;
+DESK_STATIC_ASSERT(sizeof(desk_evt_win_lifecycle_t) == 16, desk_evt_win_lifecycle_size);
+
 /* ---- event record ---------------------------------------------------------
  * One fixed-stride record in the client event ring (transport.h). The union
  * holds the payload of the event type in hdr.type; unused bytes are zero.
@@ -1156,6 +1240,8 @@ typedef union {
     desk_evt_display_changed_t   display_changed;
     desk_evt_display_power_t     display_power;
     desk_evt_theme_changed_t     theme_changed;
+    desk_evt_insets_changed_t    insets_changed;
+    desk_evt_win_lifecycle_t     win_lifecycle;
     desk_evt_frame_done_t        frame_done;
     desk_evt_pointer_enter_t     pointer_enter;
     desk_evt_pointer_motion_t    pointer_motion;

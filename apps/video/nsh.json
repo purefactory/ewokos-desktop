@@ -1,12 +1,23 @@
 {
+  "manifestVersion": 1,
   "id": "com.ewokos.video",
-  "name": "Video Player",
+  "shortId": "video",
+  "name": "Video",
+  "role": "app",
+  "icon": "video",
+  "category": "media",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 30,
+  "pinned": true,
+  "accent": "#8b5cf6",
   "window": {
     "title": "Video — EwokOS Video",
     "width": 1180,
     "height": 780,
-    "minWidth": 640,
-    "minHeight": 420
+    "minWidth": 360,
+    "minHeight": 260
   },
   "capabilities": {
     "windows": true,

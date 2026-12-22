@@ -122,6 +122,13 @@ export async function loadConfig(): Promise<ShellConfig> {
   }
 }
 
+function shortAppId(id: string): string {
+  const dot = id.lastIndexOf(".");
+  return (dot >= 0 ? id.slice(dot + 1) : id).toLowerCase();
+}
+
 export function matches(item: DockItem, win: { app: string; title: string }): boolean {
-  return win.app === item.appId && (item.title === undefined || win.title === item.title);
+  const appMatch =
+    win.app === item.appId || shortAppId(win.app) === shortAppId(item.appId);
+  return appMatch && (item.title === undefined || win.title === item.title);
 }

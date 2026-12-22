@@ -1,12 +1,23 @@
 {
+  "manifestVersion": 1,
+  "id": "com.ewokos.hello",
+  "shortId": "hello",
   "name": "Hello EwokOS",
-  "id": "com.example.helloewokos",
+  "role": "app",
+  "icon": "hello",
+  "category": "utilities",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 80,
+  "pinned": false,
+  "accent": "#10b981",
   "window": {
     "title": "Hello EwokOS",
     "width": 1200,
     "height": 860,
-    "minWidth": 640,
-    "minHeight": 420
+    "minWidth": 360,
+    "minHeight": 260
   },
   "capabilities": {
     "windows": true,

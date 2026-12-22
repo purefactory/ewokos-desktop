@@ -3,7 +3,7 @@
 
 import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { GLYPHS, GLYPHS_DARK } from "./icons";
+import { GLYPHS, GLYPHS_DARK, GLYPHS_GREEN } from "./icons";
 import { prefs, setWindowBackdrop } from "./system";
 import { type MenuPalette, resolveMenuTheme, theme } from "./theme";
 
@@ -119,7 +119,14 @@ function MenuRow(props: {
   const item = () => props.item;
   const hovered = signal(false);
   const active = () => hovered() && !item().disabled;
-  const checkGlyph = () => (props.palette().isLight && !active() ? GLYPHS_DARK.check : GLYPHS.check);
+  const checkGlyph = () =>
+    props.palette().isPixel
+      ? active()
+        ? GLYPHS_DARK.check
+        : GLYPHS_GREEN.check
+      : props.palette().isLight && !active()
+        ? GLYPHS_DARK.check
+        : GLYPHS.check;
   return (
     <View
       onPress={props.onPress}

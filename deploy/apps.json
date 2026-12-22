@@ -1,0 +1,18 @@
+[
+  {
+    "id": "com.ewokos.taskmgr",
+    "shortId": "taskmgr",
+    "name": "Activity",
+    "role": "app",
+    "path": "/bin/taskmgr",
+    "icon": "taskmgr",
+    "category": "system",
+    "formFactors": ["desktop", "tablet", "mobile"],
+    "orientation": "any",
+    "launchMode": "singleInstance",
+    "dockOrder": 45,
+    "pinned": false,
+    "accent": "#22c55e",
+    "native": true
+  }
+]

@@ -15,9 +15,28 @@ import { Desktop, DESKTOP_WINDOW } from "./Desktop";
 import { Dock, windowOf } from "./Dock";
 import { MenuBar } from "./MenuBar";
 import { wallpaperIdForPath, wallpaperImageFor } from "./shared/wallpapers";
-import { connect, display, mergePrefs, prefs, readText, type Rect, launch, setBackground, windows, wm } from "./system";
+import {
+  connect,
+  display,
+  launch,
+  mergePrefs,
+  prefs,
+  readText,
+  type Rect,
+  setBackground,
+  setDisplayInsets,
+  windows,
+  wm,
+} from "./system";
 
 connect();
+void setDisplayInsets({ top: 0, bottom: 0, left: 0, right: 0 });
+void wm.setPolicy({
+  mode: "desktop",
+  stripDecorations: false,
+  noImplicitMenubar: false,
+  autoMaximize: false,
+});
 
 const config = signal<ShellConfig | null>(null);
 const about = signal(false);

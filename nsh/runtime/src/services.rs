@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use nsh_platform_ewokos::services::ServiceRequest;
 use serde_json::{Value, json};
 
-use crate::desk_ffi::{DeskConn, EwokDisplayInfo, SubCtlShm, spawn_detached, vfs_list, win_state};
+use crate::desk_ffi::{
+    DeskConn, EwokDisplayInfo, SubCtlShm, gesture, spawn_detached, vfs_list, win_state, wm_policy,
+};
+use crate::tsx_loader::{discover_apps_registry, load_session_shell};
 
 static NEXT_SUB_SEQ: AtomicU32 = AtomicU32::new(1);
 
@@ -71,6 +74,11 @@ pub enum RuntimeAction {
     },
     /// Re-query `deskd` display geometry and push updated `ewok.connected` to all apps.
     RefreshDisplay,
+    /// Hot-swap the active session shell (`/apps/desktop` <-> `/apps/desktop-mobile`).
+    SwitchShell {
+        /// Canonical shell directory path.
+        shell: String,
+    },
 }
 
 /// Sends one command line to a Subsurface worker (preferring lock-free SHM).
@@ -127,6 +135,17 @@ pub fn dispatch_service(
             reply: Ok(svc_fs_write(args)),
             action: None,
         },
+        "apps.list" => {
+            let role = args.get("role").and_then(Value::as_str);
+            let ff = args.get("formFactor").and_then(Value::as_str);
+            ServiceOutcome {
+                reply: Ok(json!({
+                    "ok": true,
+                    "apps": discover_apps_registry(role, ff),
+                })),
+                action: None,
+            }
+        }
         "settings.broadcast" => {
             // Merge incoming partial patches into /tmp/desk-settings.json so
             // switching themes never clobbers wallpaper or other unrelated prefs.
@@ -141,14 +160,34 @@ pub fn dispatch_service(
                 }
             }
             if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged)) {
-                let _ = std::fs::remove_file("/tmp/desk-settings.json");
                 let _ = std::fs::write("/tmp/desk-settings.json", settings_json);
             }
-            if let Some(theme_name) = args.get("theme").and_then(Value::as_str)
-                && !theme_name.is_empty()
+            // Push theme/accent/scheme directly to deskd via Desk Protocol v1.3 RPC.
+            let theme_name = args
+                .get("theme")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(nm) = theme_name {
+                let _ = std::fs::write("/tmp/desk-theme.txt", nm);
+            }
+            let mut tflags = 0u32;
+            let mut scheme = 0u32;
+            let mut accent = 0u32;
+            if theme_name.is_some() {
+                tflags |= 1 << 0; // DESK_THEME_FLAG_NAME
+            }
+            if let Some(cs) = args.get("colorScheme").and_then(Value::as_str) {
+                tflags |= 1 << 1; // DESK_THEME_FLAG_COLOR_SCHEME
+                scheme = if cs == "dark" { 1 } else { 0 };
+            }
+            if let Some(hex) = args.get("accent").and_then(Value::as_str)
+                && let Some(argb) = parse_hex_argb(hex)
             {
-                let _ = std::fs::remove_file("/tmp/desk-theme.txt");
-                let _ = std::fs::write("/tmp/desk-theme.txt", theme_name);
+                tflags |= 1 << 2; // DESK_THEME_FLAG_ACCENT
+                accent = argb;
+            }
+            if tflags != 0 {
+                let _ = desk.set_theme(tflags, scheme, accent, theme_name);
             }
             ServiceOutcome {
                 reply: Ok(json!({ "ok": true })),
@@ -156,6 +195,52 @@ pub fn dispatch_service(
                     name: "ewok.settings.changed".to_string(),
                     payload: args.clone(),
                 }),
+            }
+        }
+        "theme.get" => {
+            if let Some((generation, scheme, accent, name)) = desk.get_theme() {
+                ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": true,
+                        "generation": generation,
+                        "colorScheme": if scheme == 1 { "dark" } else { "light" },
+                        "accentArgb": accent,
+                        "theme": name,
+                    })),
+                    action: None,
+                }
+            } else {
+                ServiceOutcome {
+                    reply: Ok(json!({ "ok": false })),
+                    action: None,
+                }
+            }
+        }
+        "theme.set" => {
+            let theme_name = args
+                .get("theme")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mut tflags = 0u32;
+            let mut scheme = 0u32;
+            let mut accent = 0u32;
+            if theme_name.is_some() {
+                tflags |= 1 << 0;
+            }
+            if let Some(cs) = args.get("colorScheme").and_then(Value::as_str) {
+                tflags |= 1 << 1;
+                scheme = if cs == "dark" { 1 } else { 0 };
+            }
+            if let Some(hex) = args.get("accent").and_then(Value::as_str)
+                && let Some(argb) = parse_hex_argb(hex)
+            {
+                tflags |= 1 << 2;
+                accent = argb;
+            }
+            let rc = desk.set_theme(tflags, scheme, accent, theme_name);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
             }
         }
         "display.info" => ServiceOutcome {
@@ -257,6 +342,156 @@ pub fn dispatch_service(
             reply: svc_wm_win_op(args, |id| desk.request_close(id)),
             action: None,
         },
+        "wm.setGeometry" => {
+            let Some(id) = args.get("id").and_then(Value::as_i64) else {
+                return ServiceOutcome {
+                    reply: Err("wm.setGeometry: missing window id".into()),
+                    action: None,
+                };
+            };
+            let s = display_scale(display);
+            let x = (args.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let y = (args.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let w = (args.get("width").or_else(|| args.get("w")).and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let h = (args.get("height").or_else(|| args.get("h")).and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let rc = desk.set_geometry(id as i32, x, y, w, h);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "wm.setPolicy" => {
+            let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("desktop") {
+                "mobile" => wm_policy::MOBILE,
+                "kiosk" => wm_policy::KIOSK,
+                _ => wm_policy::DESKTOP,
+            };
+            let mut flags = 0u32;
+            if args.get("stripDecorations").and_then(Value::as_bool).unwrap_or(mode != wm_policy::DESKTOP) {
+                flags |= wm_policy::FLAG_STRIP_DECORATIONS;
+            }
+            if args.get("noImplicitMenubar").and_then(Value::as_bool).unwrap_or(mode != wm_policy::DESKTOP) {
+                flags |= wm_policy::FLAG_NO_IMPLICIT_MENUBAR;
+            }
+            if args.get("autoMaximize").and_then(Value::as_bool).unwrap_or(mode != wm_policy::DESKTOP) {
+                flags |= wm_policy::FLAG_AUTO_MAXIMIZE;
+            }
+            let scale = display_scale(display);
+            let (mut mx, mut my, mut mw, mut mh) = (0i32, 0i32, 0i32, 0i32);
+            if let Some(mt) = args.get("minTarget") {
+                mx = (mt.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                my = (mt.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                mw = (mt.get("w").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                mh = (mt.get("h").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                if mw > 0 && mh > 0 {
+                    flags |= wm_policy::FLAG_HAS_MIN_TARGET;
+                }
+            }
+            let rc = desk.set_wm_policy(mode, flags, mx, my, mw, mh);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "display.setConfig" => {
+            let mut mask = 0u32;
+            let mut rot = display.rotation;
+            let mut scale = display.scale;
+            if let Some(r) = args.get("rotation").and_then(Value::as_u64) {
+                mask |= 1 << 1; // DESK_DISPLAY_CHG_ROTATION
+                rot = match r {
+                    90 | 1 => 1,
+                    180 | 2 => 2,
+                    270 | 3 => 3,
+                    _ => 0,
+                };
+            }
+            if let Some(s) = args.get("scale").and_then(Value::as_f64) {
+                mask |= 1 << 2; // DESK_DISPLAY_CHG_SCALE
+                scale = if s > 10.0 {
+                    s.round() as u32
+                } else {
+                    (s * 1000.0).round() as u32
+                };
+            }
+            let rc = if mask != 0 {
+                desk.set_display_config(0, mask, rot, scale)
+            } else {
+                0
+            };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: if rc == 0 && mask != 0 {
+                    Some(RuntimeAction::RefreshDisplay)
+                } else {
+                    None
+                },
+            }
+        }
+        "display.setInsets" => {
+            let scale = display_scale(display);
+            let mut flags = 0u32;
+            let mut top = 0i32;
+            let mut bottom = 0i32;
+            let mut left = 0i32;
+            let mut right = 0i32;
+            let mut kb_h = 0i32;
+            let mut kb_ms = 0u32;
+            if args.get("top").is_some()
+                || args.get("bottom").is_some()
+                || args.get("left").is_some()
+                || args.get("right").is_some()
+            {
+                flags |= 1 << 0; // DESK_INSETS_FLAG_SAFE_AREA
+                top = (args.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                bottom = (args.get("bottom").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                left = (args.get("left").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+                right = (args.get("right").and_then(Value::as_f64).unwrap_or(0.0) as f32 * scale).round() as i32;
+            }
+            if let Some(kh) = args.get("keyboardHeight").and_then(Value::as_f64) {
+                flags |= 1 << 1; // DESK_INSETS_FLAG_KEYBOARD
+                kb_h = (kh as f32 * scale).round() as i32;
+                kb_ms = args.get("keyboardAnimMs").and_then(Value::as_u64).unwrap_or(220) as u32;
+            }
+            let rc = desk.set_insets(0, flags, top, bottom, left, right, kb_h, kb_ms);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "gesture.grab" => {
+            let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("") {
+                "edge_bottom" | "edgeSwipeBottom" => gesture::EDGE_SWIPE_BOTTOM,
+                "edge_top" | "edgeSwipeTop" => gesture::EDGE_SWIPE_TOP,
+                "edge_left" | "edgeSwipeLeft" => gesture::EDGE_SWIPE_LEFT,
+                "edge_right" | "edgeSwipeRight" => gesture::EDGE_SWIPE_RIGHT,
+                "swipe" => gesture::SWIPE,
+                "pinch" => gesture::PINCH,
+                "long_press" | "longPress" => gesture::LONG_PRESS,
+                "double_tap" | "doubleTap" => gesture::DOUBLE_TAP,
+                _ => args.get("kind").and_then(Value::as_u64).unwrap_or(0) as u32,
+            };
+            let fingers = args.get("fingers").and_then(Value::as_u64).unwrap_or(1) as u32;
+            if let Some(gid) = desk.gesture_grab(kind, fingers) {
+                ServiceOutcome {
+                    reply: Ok(json!({ "ok": true, "grabId": gid })),
+                    action: None,
+                }
+            } else {
+                ServiceOutcome {
+                    reply: Ok(json!({ "ok": false })),
+                    action: None,
+                }
+            }
+        }
+        "gesture.ungrab" => {
+            let gid = args.get("grabId").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let rc = desk.gesture_ungrab(gid);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
         "wm.list" => {
             let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
             let filter = u32::from(include_all);
@@ -349,6 +584,83 @@ pub fn dispatch_service(
             reply: Ok(svc_gpu_info(desk)),
             action: None,
         },
+        "session.info" => {
+            let shell = load_session_shell();
+            let mode = crate::tsx_loader::shell_mode_for_path(&shell);
+            ServiceOutcome {
+                reply: Ok(json!({
+                    "ok": true,
+                    "version": 1,
+                    "shell": shell,
+                    "mode": mode,
+                    "formFactor": mode,
+                    "isolateShell": true,
+                })),
+                action: None,
+            }
+        }
+        "session.switchShell" => {
+            let req_shell = args
+                .get("shell")
+                .and_then(Value::as_str)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let req_mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim());
+            let target: Option<String> = match (req_shell, req_mode) {
+                (Some(s), _) => Some(s.to_string()),
+                (None, Some("desktop")) => Some("/apps/desktop".to_string()),
+                (None, Some("mobile")) => Some("/apps/desktop-mobile".to_string()),
+                _ => None,
+            };
+            match target {
+                Some(shell) if crate::tsx_loader::is_valid_shell_target(&shell) => {
+                    let mode = crate::tsx_loader::shell_mode_for_path(&shell);
+                    let doc = json!({
+                        "version": 1,
+                        "shell": shell,
+                        "mode": mode,
+                        "formFactor": mode,
+                        "isolateShell": true,
+                    });
+                    let serialized = serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n";
+                    if let Err(err) = std::fs::write("/tmp/desk-session.json", &serialized) {
+                        return ServiceOutcome {
+                            reply: Ok(json!({
+                                "ok": false,
+                                "error": format!("failed to persist session override: {err}"),
+                            })),
+                            action: None,
+                        };
+                    }
+                    let _ = std::fs::write("/etc/desk/session.json", &serialized);
+                    ServiceOutcome {
+                        reply: Ok(json!({
+                            "ok": true,
+                            "shell": shell,
+                            "mode": mode,
+                        })),
+                        action: Some(RuntimeAction::SwitchShell { shell }),
+                    }
+                }
+                Some(shell) => ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": false,
+                        "error": format!("invalid or uninstalled shell (must declare role=shell): {shell}"),
+                    })),
+                    action: None,
+                },
+                None => ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": false,
+                        "error": "invalid shell target (expected shell path or desktop/mobile mode)",
+                    })),
+                    action: None,
+                },
+            }
+        }
         "subsurface.attach" => svc_subsurface_attach(
             caller_win_id,
             caller_instance_id,
@@ -396,12 +708,20 @@ pub fn display_info_json(d: &EwokDisplayInfo) -> Value {
     let sw = (d.safe_w as f32 / s).round().max(1.0) as i32;
     let sh = (d.safe_h as f32 / s).round().max(1.0) as i32;
     let rad = (d.shape_radius as f32 / s).round() as u32;
+    let rot_deg = match d.rotation {
+        1 => 90u32,
+        2 => 180u32,
+        3 => 270u32,
+        90 | 180 | 270 => d.rotation,
+        _ => 0u32,
+    };
     json!({
         "width": lw,
         "height": lh,
         "physicalWidth": d.width,
         "physicalHeight": d.height,
         "scale": s,
+        "rotation": rot_deg,
         "shape": shape,
         "radius": rad,
         "safe": {
@@ -1069,9 +1389,12 @@ fn svc_fs_write(args: &Value) -> Value {
     if text.len() > 256 * 1024 {
         return json!({ "ok": false, "error": "content too large" });
     }
-    // Remove first so EwokOS ext2d never leaves trailing bytes when a shorter
-    // JSON config replaces a longer previous file.
-    let _ = std::fs::remove_file(path);
+    // Remove first only for on-disk /etc/desk/ (ext2d) so a shorter JSON config
+    // never leaves trailing bytes; /tmp/ (ramfsd) supports O_TRUNC natively and
+    // must not be unlinked while concurrent readers (e.g. deskd) poll it.
+    if !path.starts_with("/tmp/") {
+        let _ = std::fs::remove_file(path);
+    }
     match OpenOptions::new()
         .create(true)
         .write(true)
@@ -1099,5 +1422,14 @@ fn svc_subsurface_detach(args: &Value) -> ServiceOutcome {
         action: Some(RuntimeAction::UntrackSubsurface {
             ctl_id: ctl_id.to_string(),
         }),
+    }
+}
+
+fn parse_hex_argb(s: &str) -> Option<u32> {
+    let hex = s.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
+        8 => u32::from_str_radix(hex, 16).ok(),
+        _ => None,
     }
 }

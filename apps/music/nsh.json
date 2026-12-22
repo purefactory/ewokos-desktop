@@ -1,12 +1,23 @@
 {
+  "manifestVersion": 1,
   "id": "com.ewokos.music",
+  "shortId": "music",
   "name": "Music",
+  "role": "app",
+  "icon": "music",
+  "category": "media",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 20,
+  "pinned": true,
+  "accent": "#f43f5e",
   "window": {
     "title": "Music — EwokOS Audio",
     "width": 1160,
     "height": 780,
-    "minWidth": 640,
-    "minHeight": 420
+    "minWidth": 360,
+    "minHeight": 260
   },
   "capabilities": {
     "windows": true,

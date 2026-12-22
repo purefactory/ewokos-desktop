@@ -11,7 +11,8 @@ export type ThemeId =
   | "apple-light"
   | "midnight-ocean"
   | "emerald-noir"
-  | "prism-glass";
+  | "prism-glass"
+  | "ar-green";
 
 export type GlassStyle = "acrylic" | "blur";
 export type GlassTintId = "obsidian" | "glacier" | "aurora" | "nebula" | "clear";
@@ -19,9 +20,42 @@ export type GlassTintId = "obsidian" | "glacier" | "aurora" | "nebula" | "clear"
 export interface ThemePrefs {
   theme: string;
   accent: string;
+  arTint?: string;
   glassStyle: GlassStyle;
   glassRadius: number;
   glassTint: GlassTintId;
+}
+
+export const DEFAULT_AR_TINT = "#00FF00";
+
+export interface ArTintSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly sub: string;
+}
+
+export const AR_TINTS: readonly ArTintSpec[] = [
+  { id: "#00FF00", label: "Green", sub: "525 nm · Default" },
+  { id: "#FFB000", label: "Amber", sub: "590 nm · Tactical" },
+  { id: "#00E5FF", label: "Cyan", sub: "490 nm · Ice HUD" },
+  { id: "#3B82FF", label: "Blue", sub: "465 nm · Cobalt" },
+  { id: "#FF3B30", label: "Crimson", sub: "635 nm · Night Ops" },
+  { id: "#D946EF", label: "Violet", sub: "420 nm · UV Synth" },
+  { id: "#F0F6FF", label: "White", sub: "Neutral · Mono" },
+] as const;
+
+export function normalizeHexColor(raw: string): string | null {
+  const s = raw.trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(s)) {
+    const r = s[0] + s[0];
+    const g = s[1] + s[1];
+    const b = s[2] + s[2];
+    return `#${(r + g + b).toUpperCase()}`;
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(s)) {
+    return `#${s.toUpperCase()}`;
+  }
+  return null;
 }
 
 export interface GlassTintSpec {
@@ -41,11 +75,12 @@ export const GLASS_TINTS: readonly GlassTintSpec[] = [
 ] as const;
 
 export const THEME_LIST = [
-  { id: "macos-dark", label: "Dark", sub: "Graphite", chrome: "#24272e", body: "#16171b", accent: "#0a84ff", glass: false },
-  { id: "apple-light", label: "Light", sub: "Silver", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff", glass: false },
-  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", chrome: "#182740", body: "#0e1729", accent: "#38bdf8", glass: false },
-  { id: "emerald-noir", label: "Emerald", sub: "Forest", chrome: "#162a25", body: "#0d1a17", accent: "#34d399", glass: false },
-  { id: "prism-glass", label: "Glass", sub: "Acrylic Blur", chrome: "#1A2B48CC", body: "#0F1D3399", accent: "#38bdf8", glass: true },
+  { id: "macos-dark", label: "Dark", sub: "Graphite", chrome: "#24272e", body: "#16171b", accent: "#0a84ff", glass: false, pixel: false },
+  { id: "apple-light", label: "Light", sub: "Silver", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff", glass: false, pixel: false },
+  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", chrome: "#182740", body: "#0e1729", accent: "#38bdf8", glass: false, pixel: false },
+  { id: "emerald-noir", label: "Emerald", sub: "Forest", chrome: "#162a25", body: "#0d1a17", accent: "#34d399", glass: false, pixel: false },
+  { id: "prism-glass", label: "Glass", sub: "Acrylic Blur", chrome: "#1A2B48CC", body: "#0F1D3399", accent: "#38bdf8", glass: true, pixel: false },
+  { id: "ar-green", label: "AR Pixel", sub: "Green HUD", chrome: "#001406", body: "#000000", accent: "#00FF41", glass: false, pixel: true },
 ] as const;
 
 export const ACCENT_LIST = [
@@ -60,6 +95,7 @@ export const ACCENT_LIST = [
 export const DEFAULT_THEME_PREFS: ThemePrefs = {
   theme: "macos-dark",
   accent: "#0a84ff",
+  arTint: DEFAULT_AR_TINT,
   glassStyle: "acrylic",
   glassRadius: 12,
   glassTint: "obsidian",
@@ -82,6 +118,7 @@ export const WIN_METRICS = {
 export interface ThemeTokens {
   readonly "--is-light": boolean;
   readonly "--is-glass": boolean;
+  readonly "--is-pixel": boolean;
   // Geometry & spacing tokens
   readonly "--win-radius": number;
   readonly "--win-titlebar-h": number;
@@ -140,6 +177,8 @@ export function glassTintById(id?: string): GlassTintSpec {
 }
 
 function resolveAccent(theme: string, accent?: string): string {
+  // Monochrome green AR glasses HUD stays locked to single-wavelength phosphor green.
+  if (theme === "ar-green") return "#00FF41";
   if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) return accent;
   if (theme === "apple-light") return "#007aff";
   if (theme === "midnight-ocean" || theme === "prism-glass") return "#38bdf8";
@@ -158,6 +197,50 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
   const accent = resolveAccent(theme, prefs.accent);
   const accentSoft = hexWithAlpha(accent, "28");
 
+  if (theme === "ar-green") {
+    return {
+      ...WIN_METRICS,
+      "--is-light": false,
+      "--is-glass": false,
+      "--is-pixel": true,
+      "--bg-window": "#020804",
+      "--bg-titlebar": "#041409",
+      "--bg-sidebar": "#030F07",
+      "--bg-inspector": "#030D06",
+      "--bg-card": "#061A0C",
+      "--bg-surface": "#0A2613",
+      "--bg-control": "#0E331A",
+      "--bg-control-hover": "#144724",
+      "--bg-control-active": "#1B5C30",
+      "--bg-field": "#041108",
+      "--bg-zebra": "#00FF410A",
+      "--bg-hover": "#00FF4118",
+      "--bg-active": "#00FF412B",
+      "--bg-stage": "#010502",
+      "--border-outer": "#00FF4180",
+      "--border-inner": "#00FF4133",
+      "--border-hairline": "#00FF4129",
+      "--border-control": "#00FF4152",
+      "--text-primary": "#4DFF78",
+      "--text-secondary": "#1FD44E",
+      "--text-muted": "#108A32",
+      "--text-disabled": "#0A4F1E",
+      "--text-on-accent": "#020A04",
+      "--color-accent": "#00FF41",
+      "--color-accent-soft": "#00FF412B",
+      "--color-success": "#39FF6A",
+      "--color-success-soft": "#00FF4124",
+      "--color-warning": "#80FF9E",
+      "--color-warning-soft": "#80FF9E22",
+      "--color-danger": "#00CC36",
+      "--color-danger-soft": "#00CC3624",
+      "--color-icon": "#39FF6A",
+      "--backdrop-style": "none",
+      "--backdrop-radius": 0,
+      "--backdrop-tint": "0x00000000",
+    };
+  }
+
   if (theme === "prism-glass") {
     const gt = glassTintById(prefs.glassTint);
     const bStyle = prefs.glassStyle === "blur" ? "blur" : "acrylic";
@@ -166,6 +249,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       ...WIN_METRICS,
       "--is-light": false,
       "--is-glass": true,
+      "--is-pixel": false,
       "--bg-window": gt.shellBg,
       "--bg-titlebar": "#0B101C94",
       "--bg-sidebar": "#0B101C78",
@@ -209,6 +293,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       ...WIN_METRICS,
       "--is-light": true,
       "--is-glass": false,
+      "--is-pixel": false,
       "--bg-window": "#F2F3F7",
       "--bg-titlebar": "#E9EBF0",
       "--bg-sidebar": "#E7E9EF",
@@ -252,6 +337,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       ...WIN_METRICS,
       "--is-light": false,
       "--is-glass": false,
+      "--is-pixel": false,
       "--bg-window": "#0D1526",
       "--bg-titlebar": "#14213B",
       "--bg-sidebar": "#111C33",
@@ -295,6 +381,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       ...WIN_METRICS,
       "--is-light": false,
       "--is-glass": false,
+      "--is-pixel": false,
       "--bg-window": "#0C1714",
       "--bg-titlebar": "#132621",
       "--bg-sidebar": "#10201C",
@@ -338,6 +425,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     ...WIN_METRICS,
     "--is-light": false,
     "--is-glass": false,
+    "--is-pixel": false,
     "--bg-window": "#161619",
     "--bg-titlebar": "#212126",
     "--bg-sidebar": "#1D1D21",

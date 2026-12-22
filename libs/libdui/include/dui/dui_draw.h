@@ -52,9 +52,11 @@ void dui_draw_frost(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
 void dui_draw_gradient(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h,
         int32_t r, uint32_t c0, uint32_t c1, int32_t horizontal);
 
-/* Optional clip rectangle applied to all dui_draw_* calls until cleared. */
+/* Optional clip rectangle & rounded-rect clip applied to all dui_draw_* calls until cleared. */
 void dui_draw_set_clip(int32_t x, int32_t y, int32_t w, int32_t h);
 void dui_draw_clear_clip(void);
+void dui_draw_set_clip_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r);
+void dui_draw_clear_clip_rrect(void);
 
 /* The pixels of row py that lie at least m (>= 0) pixels inside the rounded
  * rect (x, y, w, h, r), as [*x0, *x1); empty when *x0 >= *x1. A shape's

@@ -8,8 +8,11 @@ import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { type DockItem, matches } from "./config";
 import { appIcon } from "./icons";
-import { SHELL_APP_ID } from "./MenuBar";
+import { isShellAppId } from "./MenuBar";
+import { AppIconTile } from "./shared/AppIcon";
 import {
+  type AppEntry,
+  desktopApps,
   display,
   type Rect,
   prefs,
@@ -59,10 +62,32 @@ export function windowOf(item: DockItem, list: WinInfo[]): WinInfo | null {
   return found;
 }
 
-function iconForWindow(w: WinInfo, items: DockItem[]): string {
+function appEntryForWindow(w: WinInfo): AppEntry | undefined {
+  const appLow = (w.app || "").toLowerCase();
+  const titleLow = (w.title || "").toLowerCase();
+  return desktopApps().find(
+    (a) =>
+      a.id.toLowerCase() === appLow ||
+      a.shortId.toLowerCase() === appLow ||
+      a.icon.toLowerCase() === appLow ||
+      a.name.toLowerCase() === titleLow ||
+      a.shortId.toLowerCase() === titleLow,
+  );
+}
+
+function windowIconProps(w: WinInfo, items: DockItem[]) {
   const pinned = items.find((i) => matches(i, w));
-  if (pinned) return appIcon(pinned.icon, pinned.label);
-  return appIcon(w.app, w.title || w.app);
+  if (pinned) return { icon: pinned.icon, name: pinned.label };
+  const reg = appEntryForWindow(w);
+  if (reg) {
+    return {
+      icon: reg.icon,
+      name: reg.name,
+      iconFile: reg.iconFile,
+      accent: reg.accent,
+    };
+  }
+  return { icon: w.app, name: w.title || w.app };
 }
 
 interface HoverTarget {
@@ -129,7 +154,7 @@ export function Dock(props: {
   const unpinnedRunning = (): WinInfo[] =>
     windows().filter(
       (w) =>
-        w.app !== SHELL_APP_ID &&
+        !isShellAppId(w.app) &&
         w.state !== "minimized" &&
         !props.items.some((item) => matches(item, w)),
     );
@@ -373,7 +398,13 @@ export function Dock(props: {
         role="button"
         accessibilityLabel={item.label}
         class="active:opacity-70"
-        style={{ width: d.icon, alignItems: "center" }}
+        style={{
+          position: "relative",
+          width: d.icon,
+          height: d.icon,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
       >
         <View
           style={{
@@ -384,16 +415,20 @@ export function Dock(props: {
         >
           <Image src={appIcon(item.icon, item.label)} style={{ width: d.icon, height: d.icon }} />
         </View>
-        <View style={{ height: d.dotRow, justifyContent: "center" }}>
-          <View
-            style={{
-              width: d.dot,
-              height: d.dot,
-              borderRadius: d.dot / 2,
-              backgroundColor: running() ? dt().dotColor : "transparent",
-            }}
-          />
-        </View>
+        {() =>
+          running() ? (
+            <View
+              style={{
+                position: "absolute",
+                bottom: -7,
+                width: d.dot,
+                height: d.dot,
+                borderRadius: d.dot / 2,
+                backgroundColor: dt().dotColor,
+              }}
+            />
+          ) : null
+        }
       </View>
     );
   };
@@ -413,7 +448,13 @@ export function Dock(props: {
         role="button"
         accessibilityLabel={label()}
         class="active:opacity-70"
-        style={{ width: d.icon, alignItems: "center" }}
+        style={{
+          position: "relative",
+          width: d.icon,
+          height: d.icon,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
       >
         <View
           style={{
@@ -421,18 +462,24 @@ export function Dock(props: {
             backgroundColor: isHovered() ? dt().iconHover : "transparent",
           }}
         >
-          <Image src={iconForWindow(win(), props.items)} style={{ width: d.icon, height: d.icon }} />
-        </View>
-        <View style={{ height: d.dotRow, justifyContent: "center" }}>
-          <View
-            style={{
-              width: d.dot,
-              height: d.dot,
-              borderRadius: d.dot / 2,
-              backgroundColor: dt().dotColor,
-            }}
+          <AppIconTile
+            icon={windowIconProps(win(), props.items).icon}
+            name={windowIconProps(win(), props.items).name}
+            iconFile={windowIconProps(win(), props.items).iconFile}
+            accent={windowIconProps(win(), props.items).accent}
+            size={d.icon}
           />
         </View>
+        <View
+          style={{
+            position: "absolute",
+            bottom: -7,
+            width: d.dot,
+            height: d.dot,
+            borderRadius: d.dot / 2,
+            backgroundColor: dt().dotColor,
+          }}
+        />
       </View>
     );
   };
@@ -493,9 +540,9 @@ export function Dock(props: {
                 borderColor: dt().miniDivider,
               }}
             >
-              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: "#FF5F57" }} />
-              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: "#FEBC2E" }} />
-              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: "#28C840" }} />
+              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: dt().isPixel ? "#00FF41" : "#FF5F57" }} />
+              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: dt().isPixel ? "#18B844" : "#FEBC2E" }} />
+              <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: dt().isPixel ? "#0C7A2B" : "#28C840" }} />
             </View>
             {/* Mini window body + bottom-right app badge */}
             <View
@@ -510,15 +557,18 @@ export function Dock(props: {
                 <View style={{ width: 20, height: 3, borderRadius: 1.5, backgroundColor: dt().miniLine2 }} />
               </View>
               <View style={{ alignItems: "flex-end" }}>
-                <Image
-                  src={iconForWindow(win(), props.items)}
-                  style={{ width: 26, height: 26, borderRadius: 7 }}
+                <AppIconTile
+                  icon={windowIconProps(win(), props.items).icon}
+                  name={windowIconProps(win(), props.items).name}
+                  iconFile={windowIconProps(win(), props.items).iconFile}
+                  accent={windowIconProps(win(), props.items).accent}
+                  size={26}
+                  borderRadius={7}
                 />
               </View>
             </View>
           </View>
         </View>
-        <View style={{ height: d.dotRow }} />
       </View>
     );
   };
@@ -597,11 +647,11 @@ export function Dock(props: {
             style={{
               flex: 1,
               flexDirection: "row",
-              alignItems: "flex-end",
+              alignItems: "center",
+              justifyContent: "center",
               gap: d.gap,
               paddingHorizontal: d.padX,
-              paddingTop: d.padY,
-              paddingBottom: d.padY - 2,
+              paddingVertical: d.padY,
               borderRadius: d.radius,
               borderWidth: 1,
               borderColor: dt().border,

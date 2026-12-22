@@ -4,7 +4,7 @@
 // weather states, alpha hit-test rounded corners, blank-area dragging, and deskd's
 // slim top-centered floating mini-bar with circular close button.
 
-import { cleanup, Image, mount, signal, Text, View } from "nsh";
+import { cleanup, host, Image, mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 
 type WeatherId = "sunny" | "rain" | "snow" | "night";
@@ -277,6 +277,39 @@ function WeatherApp() {
   const activeId = signal<WeatherId>("sunny");
   const tick = signal(0);
   const emblemHover = signal(false);
+
+  // Place cleanly without covering the mobile Home Screen clock or icon grid:
+  // on compact phone screens (< 640 pt), center below the app rows and above the Dock;
+  // on tablet/desktop screens, anchor in the left margin clear of the centered hero clock.
+  const placeForDisplay = (raw: unknown) => {
+    const obj = raw as {
+      width?: number;
+      height?: number;
+      display?: { width?: number; height?: number };
+    } | null;
+    const d = obj?.display ?? obj;
+    if (!d || typeof d.width !== "number" || typeof d.height !== "number") return;
+    if (d.width < 640) {
+      const x = Math.max(12, Math.round((d.width - SIZE) / 2));
+      const y = Math.max(400, Math.min(d.height - SIZE - 140, Math.round(d.height * 0.56)));
+      Window.get("weather-widget")?.setBounds({
+        origin: { x, y },
+        size: { width: SIZE, height: SIZE },
+      });
+    } else {
+      Window.get("weather-widget")?.setBounds({
+        origin: { x: 44, y: 48 },
+        size: { width: SIZE, height: SIZE },
+      });
+    }
+  };
+  const offConn = host.on("ewok.connected", placeForDisplay);
+  const offDisp = host.on("ewok.display.changed", placeForDisplay);
+  void host.call("ewok.display.info", {}).then(placeForDisplay).catch(() => {});
+  cleanup(() => {
+    offConn();
+    offDisp();
+  });
 
   const timer = setInterval(() => {
     if (activeId() !== "sunny") {

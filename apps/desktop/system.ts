@@ -5,6 +5,7 @@
 // Every call needs `"host": ["ewok.*"]` (or the names) in nsh.json.
 
 import { host, signal } from "nsh";
+import type { AppEntry } from "./shared/shell";
 import {
   DEFAULT_THEME_PREFS,
   GLASS_TINTS,
@@ -13,6 +14,8 @@ import {
   resolveTokens,
   type ThemeTokens,
 } from "./shared/theme";
+
+export type { AppEntry };
 
 export interface Rect {
   x: number;
@@ -91,6 +94,8 @@ export const DEFAULT_PREFS: ShellPrefs = {
 export const display = signal<Display | null>(null);
 /** Every app's taskbar windows. */
 export const windows = signal<WinInfo[]>([]);
+/** Discovered desktop applications (EwokOS NSH apps + native EwokOS X apps). */
+export const desktopApps = signal<AppEntry[]>([]);
 /** Live system appearance & desktop preferences. */
 export const prefs = signal<ShellPrefs>(DEFAULT_PREFS);
 /** Live unified CSS theme tokens derived from `prefs()`. */
@@ -162,11 +167,23 @@ export function refreshWindows(): Promise<WinInfo[]> {
   );
 }
 
+export function refreshApps(): Promise<AppEntry[]> {
+  return call<{ apps: AppEntry[] }>("apps.list", { role: "app", formFactor: "desktop" }).then(
+    (r) => {
+      const list = Array.isArray(r?.apps) ? r.apps : [];
+      desktopApps.set(list);
+      return list;
+    },
+    () => desktopApps(),
+  );
+}
+
 /** Subscribes to display geometry (`ewok.connected`) and live window list updates. */
 export function connect(): void {
   host.on("ewok.connected", (data) => {
     display.set((data as { display: Display }).display);
     refreshWindows();
+    refreshApps();
   });
   host.on("ewok.wm.windows", (data) => windows.set((data as { windows: WinInfo[] }).windows));
   host.on("ewok.settings.changed", (data) => {
@@ -196,7 +213,22 @@ export const wm = {
   maximize: (id: number) => wmCall("maximize", id),
   restore: (id: number) => wmCall("restore", id),
   close: (id: number) => wmCall("close", id),
+  setPolicy: (opts: {
+    mode: "desktop" | "mobile" | "kiosk";
+    stripDecorations?: boolean;
+    noImplicitMenubar?: boolean;
+    autoMaximize?: boolean;
+  }) => call<{ ok: boolean }>("wm.setPolicy", opts).catch(() => ({ ok: false })),
 };
+
+export function setDisplayInsets(opts: {
+  top?: number;
+  bottom?: number;
+  left?: number;
+  right?: number;
+}) {
+  return call<{ ok: boolean }>("display.setInsets", opts).catch(() => ({ ok: false }));
+}
 
 /** Starts `path` with `args`, detached from the shell. */
 export function launch(path: string, args: string[] = []): Promise<{ pid: number }> {

@@ -134,7 +134,7 @@ export function DisplayPane(props: {
                           width: 6,
                           height: 6,
                           borderRadius: 3,
-                          backgroundColor: "#ffffff",
+                          backgroundColor: ui.onAccent,
                         }}
                       />
                     ) : null}
@@ -278,7 +278,7 @@ export function DisplayPane(props: {
                     justifyContent: "center",
                   }}
                 >
-                  {sel ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: "#ffffff" }} /> : null}
+                  {sel ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: ui.onAccent }} /> : null}
                 </View>
               </Button>
             );
@@ -327,7 +327,7 @@ export function GeneralPane(props: {
             justifyContent: "center",
           }}
         >
-          <Text style={{ fontSize: 22, fontWeight: "700", color: "#ffffff" }}>E</Text>
+          <Text style={{ fontSize: 22, fontWeight: "700", color: ui.onAccent }}>E</Text>
         </View>
         <View style={{ flex: 1, gap: 3 }}>
           <Text style={{ fontSize: 19, fontWeight: "700", color: ui.text }}>EwokOS Desktop</Text>

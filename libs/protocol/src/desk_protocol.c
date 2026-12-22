@@ -37,6 +37,9 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_SET_DISPLAY_CONFIG,    (int16_t)sizeof(desk_req_set_display_config_t), 0, 0, 0 },
     { DESK_REQ_SET_DISPLAY_MODE,      (int16_t)sizeof(desk_req_set_display_mode_t),   0, 0, 0 },
     { DESK_REQ_SET_DISPLAY_POWER,     (int16_t)sizeof(desk_req_set_display_power_t),  0, 0, 0 },
+    { DESK_REQ_SET_THEME,             (int16_t)sizeof(desk_req_set_theme_t),          0, 0, 0 },
+    { DESK_REQ_GET_THEME,             (int16_t)sizeof(desk_req_get_theme_t),          0, (int16_t)sizeof(desk_rep_get_theme_t), 0 },
+    { DESK_REQ_SET_INSETS,            (int16_t)sizeof(desk_req_set_insets_t),         0, 0, 0 },
 
     { DESK_REQ_SURFACE_CREATE,        (int16_t)sizeof(desk_req_surface_create_t),     0, (int16_t)sizeof(desk_rep_surface_create_t), 0 },
     { DESK_REQ_SURFACE_DESTROY,       (int16_t)sizeof(desk_req_surface_destroy_t),    0, 0, 0 },
@@ -73,6 +76,7 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_WIN_SET_BACKDROP,      (int16_t)sizeof(desk_req_win_set_backdrop_t),   0, 0, 0 },
     { DESK_REQ_WIN_SET_REGIONS,       (int16_t)sizeof(desk_req_win_set_regions_t),    0, 0, 0 },
     { DESK_REQ_WIN_SET_TRANSFORM,     (int16_t)sizeof(desk_req_win_set_transform_t),  0, 0, 0 },
+    { DESK_REQ_SET_WM_POLICY,         (int16_t)sizeof(desk_req_set_wm_policy_t),      0, 0, 0 },
 
     { DESK_REQ_POINTER_GRAB,          (int16_t)sizeof(desk_req_pointer_grab_t),       0, 0, 0 },
     { DESK_REQ_POINTER_LOCK,          (int16_t)sizeof(desk_req_pointer_lock_t),       0, 0, 0 },
@@ -112,6 +116,8 @@ static const desk_evt_info_t k_evts[] = {
     { DESK_EVT_DISPLAY_CHANGED,    (int16_t)sizeof(desk_evt_display_changed_t) },
     { DESK_EVT_DISPLAY_POWER,      (int16_t)sizeof(desk_evt_display_power_t) },
     { DESK_EVT_THEME_CHANGED,      (int16_t)sizeof(desk_evt_theme_changed_t) },
+    { DESK_EVT_INSETS_CHANGED,     (int16_t)sizeof(desk_evt_insets_changed_t) },
+    { DESK_EVT_WIN_LIFECYCLE,      (int16_t)sizeof(desk_evt_win_lifecycle_t) },
 
     { DESK_EVT_POINTER_ENTER,      (int16_t)sizeof(desk_evt_pointer_enter_t) },
     { DESK_EVT_POINTER_LEAVE,      (int16_t)sizeof(desk_evt_win_simple_t) },

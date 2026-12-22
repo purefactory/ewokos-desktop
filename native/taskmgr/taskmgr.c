@@ -419,6 +419,12 @@ static void apply_theme(app_t* a) {
         g_col_purple    = GFX_ARGB(255, 137, 68, 171);
         g_col_cyan      = GFX_ARGB(255, 0, 113, 164);
         g_col_slate     = GFX_ARGB(255, 108, 114, 128);
+    } else if (g_th.display_color_mode != 0u) {
+        /* Monochrome luminance hierarchy for AR HUD themes (green/red/blue/etc.). */
+        g_col_accent_hi = GFX_ARGB(255, 120, 255, 152);
+        g_col_purple    = GFX_ARGB(255, 36, 214, 82);
+        g_col_cyan      = GFX_ARGB(255, 16, 172, 60);
+        g_col_slate     = GFX_ARGB(255, 16, 118, 44);
     } else {
         g_col_accent_hi = tint_brighter(g_th.color_accent, 22);
         g_col_purple    = GFX_ARGB(255, 191, 90, 242);
@@ -430,7 +436,7 @@ static void apply_theme(app_t* a) {
                 g_th.backdrop_style,
                 g_th.backdrop_radius,
                 g_th.backdrop_tint,
-                g_th.is_glass ? (uint32_t)g_th.win_radius : 0u);
+                0u);
         a->dirty = true;
     }
 }
@@ -471,7 +477,8 @@ static proc_kind_t classify_proc(const procinfo_t* p, const char* base) {
             strcmp(base, "bgrun") == 0 || strcmp(base, "deskhold") == 0 ||
             strcmp(base, "sessiond") == 0 || strcmp(base, "session") == 0 ||
             strcmp(base, "sudod") == 0 || strcmp(base, "login") == 0 ||
-            strcmp(base, "desktop") == 0 || strcmp(base, "shell") == 0 || strcmp(base, "idle") == 0 ||
+            strcmp(base, "desktop") == 0 || strcmp(base, "desktop-mobile") == 0 ||
+            strcmp(base, "shell") == 0 || strcmp(base, "idle") == 0 ||
             strncmp(p->cmd, "/sbin/", 6) == 0)
         return KIND_SYSTEM;
     return KIND_CAPP;
@@ -480,7 +487,9 @@ static proc_kind_t classify_proc(const procinfo_t* p, const char* base) {
 static bool is_protected_proc(const row_t* r, int32_t self_pid) {
     if (r == NULL) return true;
     if (r->is_nsh_app) {
-        if (strcmp(r->name, "desktop") == 0 || strcmp(r->name, "shell") == 0 || r->desk_win_id <= 0)
+        if (strcmp(r->name, "desktop") == 0 || strcmp(r->name, "desktop-mobile") == 0 ||
+                strstr(r->name, ".shell.") != NULL || strcmp(r->name, "shell") == 0 ||
+                r->desk_win_id <= 0)
             return true;
         return false;
     }
@@ -1137,13 +1146,16 @@ static void draw_app(app_t* a) {
 
     gfx_clear(g, COL_BG);
 
-    /* ---- 1. Top Toolbar (macOS Activity Monitor style) ---- */
-    int32_t tb_h = S(68);
+    /* ---- 1. Top Toolbar (macOS Activity Monitor style, responsive for phone/tablet/desktop) ---- */
+    bool compact_w = (W < S(1120));
+    bool medium_w  = (!compact_w && W < S(1620));
+    int32_t tb_h = compact_w ? S(118) : S(68);
     blend_fill(g, 0, 0, W, tb_h, COL_TOOLBAR);
     blend_fill(g, 0, tb_h - 1, W, 1, COL_HAIRLINE);
 
-    /* Segmented filter control on left */
+    /* Segmented filter control */
     static const char* k_tab_names[FILTER_COUNT] = { "All", "NSH", "C App", "Driver", "System" };
+    static const char* k_tab_short[FILTER_COUNT] = { "All", "NSH", "C", "Drv", "Sys" };
     int counts[FILTER_COUNT] = {
         a->all_count,
         (int)a->kinds[KIND_NSH].count,
@@ -1154,9 +1166,16 @@ static void draw_app(app_t* a) {
     int32_t seg_x = pad;
     int32_t seg_y = S(12);
     int32_t seg_h = S(44);
-    int32_t seg_item_w = (W >= S(1400)) ? S(144) : S(116);
     int32_t seg_pad = S(3);
-    int32_t seg_total_w = seg_item_w * FILTER_COUNT + seg_pad * 2;
+    int32_t seg_total_w;
+    int32_t seg_item_w;
+    if (compact_w) {
+        seg_total_w = W - 2 * pad;
+        seg_item_w = (seg_total_w - seg_pad * 2) / FILTER_COUNT;
+    } else {
+        seg_item_w = (W >= S(1400)) ? S(144) : S(116);
+        seg_total_w = seg_item_w * FILTER_COUNT + seg_pad * 2;
+    }
     int32_t seg_r = S(11);
     dui_draw_rrect_fill(g, seg_x, seg_y, seg_total_w, seg_h, seg_r, g_th.bg_field);
     dui_draw_rrect_outline(g, seg_x, seg_y, seg_total_w, seg_h, seg_r, 1, COL_HAIRLINE);
@@ -1176,22 +1195,24 @@ static void draw_app(app_t* a) {
             dui_draw_rrect_fill(g, r.x, r.y, r.w, r.h, pill_r, g_th.bg_hover);
         }
         char lbl[32];
-        snprintf(lbl, sizeof(lbl), "%s(%d)", k_tab_names[i], counts[i]);
-        draw_text_c(a, 20, r.x, r.y, r.w, r.h, lbl,
+        snprintf(lbl, sizeof(lbl), "%s(%d)", compact_w ? k_tab_short[i] : k_tab_names[i], counts[i]);
+        draw_text_c(a, compact_w ? 18 : 20, r.x, r.y, r.w, r.h, lbl,
                 active ? COL_TEXT : COL_TEXT_SEC, active);
     }
 
-    /* Right action buttons: Live/Pause + End Process */
+    /* Action buttons: Live/Pause + End Process */
     const row_t* sel = find_selected_row(a);
     bool can_kill = (sel != NULL && !is_protected_proc(sel, a->self_pid));
 
-    int32_t kill_w = S(168);
-    int32_t pause_w = S(142);
+    int32_t kill_w = compact_w ? (W - 2 * pad - S(12)) / 2 : S(168);
+    int32_t pause_w = compact_w ? (W - 2 * pad - S(12)) - kill_w : S(142);
     int32_t btn_h = S(42);
-    int32_t btn_y = (tb_h - btn_h) / 2;
+    int32_t btn_y = compact_w ? (seg_y + seg_h + S(10)) : ((tb_h - btn_h) / 2);
     int32_t btn_r = S(10);
     rect_t rc_kill = { W - pad - kill_w, btn_y, kill_w, btn_h };
-    rect_t rc_pause = { rc_kill.x - S(12) - pause_w, btn_y, pause_w, btn_h };
+    rect_t rc_pause = compact_w
+            ? (rect_t){ pad, btn_y, pause_w, btn_h }
+            : (rect_t){ rc_kill.x - S(12) - pause_w, btn_y, pause_w, btn_h };
     a->rc_kill_btn = rc_kill;
     a->rc_pause_btn = rc_pause;
 
@@ -1219,22 +1240,29 @@ static void draw_app(app_t* a) {
 
     /* Optional transient status pill between tabs and buttons */
     uint32_t now = now_ms();
-    if (a->status_msg[0] != 0 && now < a->status_until_ms) {
+    if (!compact_w && a->status_msg[0] != 0 && now < a->status_until_ms) {
         int32_t sx = seg_x + seg_total_w + S(12);
         int32_t sw = rc_pause.x - sx - S(12);
         if (sw > S(120))
             draw_text_c(a, 19, sx, btn_y, sw, btn_h, a->status_msg, a->status_color, true);
     }
 
-    /* ---- 2. OS Performance Overview Row (3 cards) ---- */
+    /* ---- 2. OS Performance Overview Row (3 cards on wide, 2 cards on compact phone) ---- */
     int32_t ov_y = tb_h + S(14);
-    int32_t ov_h = S(246);
+    int32_t ov_h = compact_w ? S(228) : S(246);
     int32_t cgap = S(14);
-    int32_t cw = (W - 2 * pad - 2 * cgap) / 3;
-    int32_t cw3 = W - 2 * pad - 2 * cgap - 2 * cw;
-    draw_cpu_card(a, pad, ov_y, cw, ov_h);
-    draw_mem_card(a, pad + cw + cgap, ov_y, cw, ov_h);
-    draw_compare_card(a, pad + 2 * (cw + cgap), ov_y, cw3, ov_h);
+    if (compact_w) {
+        int32_t cw = (W - 2 * pad - cgap) / 2;
+        int32_t cw2 = W - 2 * pad - cgap - cw;
+        draw_cpu_card(a, pad, ov_y, cw, ov_h);
+        draw_mem_card(a, pad + cw + cgap, ov_y, cw2, ov_h);
+    } else {
+        int32_t cw = (W - 2 * pad - 2 * cgap) / 3;
+        int32_t cw3 = W - 2 * pad - 2 * cgap - 2 * cw;
+        draw_cpu_card(a, pad, ov_y, cw, ov_h);
+        draw_mem_card(a, pad + cw + cgap, ov_y, cw, ov_h);
+        draw_compare_card(a, pad + 2 * (cw + cgap), ov_y, cw3, ov_h);
+    }
 
     /* ---- 3. Process Table Card ---- */
     int32_t foot_h = S(92);
@@ -1248,34 +1276,57 @@ static void draw_app(app_t* a) {
     dui_draw_rrect_fill(g, tbl_x, tbl_y, tbl_w, tbl_h, tbl_r, COL_CARD_ALT);
     dui_draw_rrect_outline(g, tbl_x, tbl_y, tbl_w, tbl_h, tbl_r, 1, COL_BORDER);
 
-    /* Column layout (scale-proportional + adapts cleanly to width) */
+    /* Column layout: hide secondary columns on narrow screens so nothing clips off the right edge. */
     int32_t row_w = tbl_w - 2;
-    int32_t col_w[SORT_COUNT] = {
-        S(88),  /* PID (fits 79:12 for NSH apps) */
-        S(220), /* Process */
-        S(104), /* Kind */
-        S(84),  /* State */
-        S(108), /* CPU % */
-        S(118), /* Heap */
-        S(110), /* SHM */
-        S(124), /* Total */
-        S(68),  /* Core */
-        0       /* Path (flex) */
-    };
-    int32_t fixed_sum = 0;
-    for (int c = 0; c < SORT_PATH; c++) fixed_sum += col_w[c];
-    int32_t path_w = (row_w - 1) - fixed_sum;
-    if (path_w < S(160)) {
-        col_w[SORT_NAME]  = S(168);
-        col_w[SORT_HEAP]  = S(98);
-        col_w[SORT_SHM]   = S(92);
-        col_w[SORT_TOTAL] = S(106);
-        fixed_sum = 0;
+    int32_t col_w[SORT_COUNT] = { 0 };
+    if (compact_w) {
+        /* Phone portrait (e.g. 420 pt): PID | Process | CPU % | Total */
+        col_w[SORT_PID]   = S(84);
+        col_w[SORT_CPU]   = S(104);
+        col_w[SORT_TOTAL] = S(124);
+        int32_t rem = (row_w - 2) - col_w[SORT_PID] - col_w[SORT_CPU] - col_w[SORT_TOTAL];
+        col_w[SORT_NAME]  = rem > S(120) ? rem : S(120);
+    } else if (medium_w) {
+        /* Tablet portrait / compact desktop: PID | Process | Kind | State | CPU % | Total */
+        col_w[SORT_PID]   = S(88);
+        col_w[SORT_KIND]  = S(104);
+        col_w[SORT_STATE] = S(84);
+        col_w[SORT_CPU]   = S(108);
+        col_w[SORT_TOTAL] = S(124);
+        int32_t used = col_w[SORT_PID] + col_w[SORT_KIND] + col_w[SORT_STATE] +
+                col_w[SORT_CPU] + col_w[SORT_TOTAL];
+        int32_t rem = (row_w - 2) - used;
+        if (rem >= S(380)) {
+            col_w[SORT_NAME] = S(220);
+            col_w[SORT_PATH] = rem - col_w[SORT_NAME];
+        } else {
+            col_w[SORT_NAME] = rem > S(160) ? rem : S(160);
+        }
+    } else {
+        col_w[SORT_PID]   = S(88);
+        col_w[SORT_NAME]  = S(220);
+        col_w[SORT_KIND]  = S(104);
+        col_w[SORT_STATE] = S(84);
+        col_w[SORT_CPU]   = S(108);
+        col_w[SORT_HEAP]  = S(118);
+        col_w[SORT_SHM]   = S(110);
+        col_w[SORT_TOTAL] = S(124);
+        col_w[SORT_CORE]  = S(68);
+        int32_t fixed_sum = 0;
         for (int c = 0; c < SORT_PATH; c++) fixed_sum += col_w[c];
-        path_w = (row_w - 1) - fixed_sum;
-        if (path_w < S(90)) path_w = S(90);
+        int32_t path_w = (row_w - 1) - fixed_sum;
+        if (path_w < S(160)) {
+            col_w[SORT_NAME]  = S(168);
+            col_w[SORT_HEAP]  = S(98);
+            col_w[SORT_SHM]   = S(92);
+            col_w[SORT_TOTAL] = S(106);
+            fixed_sum = 0;
+            for (int c = 0; c < SORT_PATH; c++) fixed_sum += col_w[c];
+            path_w = (row_w - 1) - fixed_sum;
+            if (path_w < S(90)) path_w = S(90);
+        }
+        col_w[SORT_PATH] = path_w;
     }
-    col_w[SORT_PATH] = path_w;
 
     static const char* k_col_titles[SORT_COUNT] = {
         "PID", "Process", "Kind", "State", "CPU %", "Heap", "SHM", "Total", "Core", "Path / Command"
@@ -1293,6 +1344,10 @@ static void draw_app(app_t* a) {
 
     int32_t cx = tbl_x + 2;
     for (int c = 0; c < SORT_COUNT; c++) {
+        if (col_w[c] <= 0) {
+            a->rc_col_hdr[c] = (rect_t){ 0, 0, 0, 0 };
+            continue;
+        }
         rect_t hr = { cx, tbl_y + 1, col_w[c], hdr_h - 1 };
         a->rc_col_hdr[c] = hr;
         bool active = (a->sort_col == (sort_col_t)c);
@@ -1364,93 +1419,113 @@ static void draw_app(app_t* a) {
         int32_t x0 = tbl_x + 2;
 
         /* PID (NSH in-process apps show host_pid:inst_id) */
-        if (r->is_nsh_app)
-            snprintf(cell, sizeof(cell), "%d:%u", (int)r->pid, r->nsh_inst_id);
-        else
-            snprintf(cell, sizeof(cell), "%d", (int)r->pid);
-        draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_PID] - S(12), a->row_h, cell,
-                is_sel ? COL_TEXT : COL_TEXT_SEC, false);
-        x0 += col_w[SORT_PID];
+        if (col_w[SORT_PID] > 0) {
+            if (r->is_nsh_app)
+                snprintf(cell, sizeof(cell), "%d:%u", (int)r->pid, r->nsh_inst_id);
+            else
+                snprintf(cell, sizeof(cell), "%d", (int)r->pid);
+            draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_PID] - S(12), a->row_h, cell,
+                    is_sel ? COL_TEXT : COL_TEXT_SEC, false);
+            x0 += col_w[SORT_PID];
+        }
 
         /* Process name + thread/window badge */
-        dui_draw_circle_fill(g, x0 + S(14), ry + a->row_h / 2, dot_r, kind_color(r->kind));
-        if (r->is_nsh_app && r->surfaces > 1)
-            snprintf(cell, sizeof(cell), "%s [%uw]", r->name, r->surfaces);
-        else if (r->threads > 0)
-            snprintf(cell, sizeof(cell), "%s [%ut]", r->name, r->threads);
-        else
-            snprintf(cell, sizeof(cell), "%s", r->name);
-        draw_text_l(a, 21, x0 + S(28), ry, col_w[SORT_NAME] - S(32), a->row_h, cell,
-                COL_TEXT, r->kind == KIND_NSH || r->kind == KIND_CAPP || is_sel);
-        x0 += col_w[SORT_NAME];
+        if (col_w[SORT_NAME] > 0) {
+            dui_draw_circle_fill(g, x0 + S(14), ry + a->row_h / 2, dot_r, kind_color(r->kind));
+            if (r->is_nsh_app && r->surfaces > 1)
+                snprintf(cell, sizeof(cell), "%s [%uw]", r->name, r->surfaces);
+            else if (r->threads > 0)
+                snprintf(cell, sizeof(cell), "%s [%ut]", r->name, r->threads);
+            else
+                snprintf(cell, sizeof(cell), "%s", r->name);
+            draw_text_l(a, 21, x0 + S(28), ry, col_w[SORT_NAME] - S(32), a->row_h, cell,
+                    COL_TEXT, r->kind == KIND_NSH || r->kind == KIND_CAPP || is_sel);
+            x0 += col_w[SORT_NAME];
+        }
 
         /* Kind pill */
-        int32_t pill_pad_y = S(9);
-        int32_t pill_x = x0 + S(8);
-        int32_t pill_y = ry + pill_pad_y;
-        int32_t pill_w = col_w[SORT_KIND] - S(16);
-        int32_t pill_h = a->row_h - pill_pad_y * 2;
-        if (pill_h >= 12 && pill_y >= body_y && pill_y + pill_h <= body_y + body_h) {
-            dui_draw_rrect_fill(g, pill_x, pill_y, pill_w, pill_h, S(7), kind_bg_color(r->kind));
-            draw_text_c(a, 18, pill_x, pill_y, pill_w, pill_h, kind_label(r->kind),
-                    kind_color(r->kind), true);
+        if (col_w[SORT_KIND] > 0) {
+            int32_t pill_pad_y = S(9);
+            int32_t pill_x = x0 + S(8);
+            int32_t pill_y = ry + pill_pad_y;
+            int32_t pill_w = col_w[SORT_KIND] - S(16);
+            int32_t pill_h = a->row_h - pill_pad_y * 2;
+            if (pill_h >= 12 && pill_y >= body_y && pill_y + pill_h <= body_y + body_h) {
+                dui_draw_rrect_fill(g, pill_x, pill_y, pill_w, pill_h, S(7), kind_bg_color(r->kind));
+                draw_text_c(a, 18, pill_x, pill_y, pill_w, pill_h, kind_label(r->kind),
+                        kind_color(r->kind), true);
+            }
+            x0 += col_w[SORT_KIND];
         }
-        x0 += col_w[SORT_KIND];
 
         /* State */
-        draw_text_l(a, 20, x0 + S(10), ry, col_w[SORT_STATE] - S(12), a->row_h,
-                state_label(r->state), state_color(r->state), r->state == RUNNING);
-        x0 += col_w[SORT_STATE];
+        if (col_w[SORT_STATE] > 0) {
+            draw_text_l(a, 20, x0 + S(10), ry, col_w[SORT_STATE] - S(12), a->row_h,
+                    state_label(r->state), state_color(r->state), r->state == RUNNING);
+            x0 += col_w[SORT_STATE];
+        }
 
         /* CPU % with subtle inline bar */
         int32_t bar_h = S(3);
         if (bar_h < 2) bar_h = 2;
-        if (r->cpu_x10 > 0) {
-            int32_t bar_w = col_w[SORT_CPU] - S(14);
-            uint32_t clamped = r->cpu_x10 > 1000u ? 1000u : r->cpu_x10;
-            int32_t fw = (int32_t)((clamped * (uint32_t)bar_w) / 1000u);
-            if (fw < S(4)) fw = S(4);
-            blend_fill(g, x0 + S(7) + (bar_w - fw), ry + a->row_h - S(5), fw, bar_h,
-                    r->cpu_x10 >= 500u ? COL_ORANGE : COL_BLUE);
+        if (col_w[SORT_CPU] > 0) {
+            if (r->cpu_x10 > 0) {
+                int32_t bar_w = col_w[SORT_CPU] - S(14);
+                uint32_t clamped = r->cpu_x10 > 1000u ? 1000u : r->cpu_x10;
+                int32_t fw = (int32_t)((clamped * (uint32_t)bar_w) / 1000u);
+                if (fw < S(4)) fw = S(4);
+                blend_fill(g, x0 + S(7) + (bar_w - fw), ry + a->row_h - S(5), fw, bar_h,
+                        r->cpu_x10 >= 500u ? COL_ORANGE : COL_BLUE);
+            }
+            snprintf(cell, sizeof(cell), "%u.%u%%", r->cpu_x10 / 10u, r->cpu_x10 % 10u);
+            draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_CPU] - S(12), a->row_h, cell,
+                    r->cpu_x10 >= 200u ? COL_ORANGE : (r->cpu_x10 > 0 ? COL_TEXT : COL_TEXT_MUTED),
+                    r->cpu_x10 >= 50u);
+            x0 += col_w[SORT_CPU];
         }
-        snprintf(cell, sizeof(cell), "%u.%u%%", r->cpu_x10 / 10u, r->cpu_x10 % 10u);
-        draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_CPU] - S(12), a->row_h, cell,
-                r->cpu_x10 >= 200u ? COL_ORANGE : (r->cpu_x10 > 0 ? COL_TEXT : COL_TEXT_MUTED),
-                r->cpu_x10 >= 50u);
-        x0 += col_w[SORT_CPU];
 
         /* Heap */
-        fmt_bytes(r->heap_bytes, cell, sizeof(cell));
-        draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_HEAP] - S(12), a->row_h, cell,
-                r->heap_bytes >= 1024u * 1024u ? COL_TEXT : COL_TEXT_SEC, false);
-        x0 += col_w[SORT_HEAP];
+        if (col_w[SORT_HEAP] > 0) {
+            fmt_bytes(r->heap_bytes, cell, sizeof(cell));
+            draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_HEAP] - S(12), a->row_h, cell,
+                    r->heap_bytes >= 1024u * 1024u ? COL_TEXT : COL_TEXT_SEC, false);
+            x0 += col_w[SORT_HEAP];
+        }
 
         /* SHM */
-        fmt_bytes(r->shm_bytes, cell, sizeof(cell));
-        draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_SHM] - S(12), a->row_h, cell,
-                r->shm_bytes > 0 ? COL_GREEN : COL_TEXT_MUTED, false);
-        x0 += col_w[SORT_SHM];
+        if (col_w[SORT_SHM] > 0) {
+            fmt_bytes(r->shm_bytes, cell, sizeof(cell));
+            draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_SHM] - S(12), a->row_h, cell,
+                    r->shm_bytes > 0 ? COL_GREEN : COL_TEXT_MUTED, false);
+            x0 += col_w[SORT_SHM];
+        }
 
         /* Total Mem + inline comparison bar */
-        if (r->total_bytes > 0) {
-            int32_t bar_w = col_w[SORT_TOTAL] - S(14);
-            int32_t fw = (int32_t)((r->total_bytes * (uint64_t)bar_w) / peak_mem);
-            if (fw < S(4)) fw = S(4);
-            blend_fill(g, x0 + S(7) + (bar_w - fw), ry + a->row_h - S(5), fw, bar_h, kind_color(r->kind));
+        if (col_w[SORT_TOTAL] > 0) {
+            if (r->total_bytes > 0) {
+                int32_t bar_w = col_w[SORT_TOTAL] - S(14);
+                int32_t fw = (int32_t)((r->total_bytes * (uint64_t)bar_w) / peak_mem);
+                if (fw < S(4)) fw = S(4);
+                blend_fill(g, x0 + S(7) + (bar_w - fw), ry + a->row_h - S(5), fw, bar_h, kind_color(r->kind));
+            }
+            fmt_bytes(r->total_bytes, cell, sizeof(cell));
+            draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_TOTAL] - S(12), a->row_h, cell, COL_TEXT,
+                    r->total_bytes >= 1024u * 1024u);
+            x0 += col_w[SORT_TOTAL];
         }
-        fmt_bytes(r->total_bytes, cell, sizeof(cell));
-        draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_TOTAL] - S(12), a->row_h, cell, COL_TEXT,
-                r->total_bytes >= 1024u * 1024u);
-        x0 += col_w[SORT_TOTAL];
 
         /* Core */
-        snprintf(cell, sizeof(cell), "C%u", r->core);
-        draw_text_c(a, 18, x0 + S(2), ry, col_w[SORT_CORE] - S(4), a->row_h, cell, COL_TEXT_MUTED, false);
-        x0 += col_w[SORT_CORE];
+        if (col_w[SORT_CORE] > 0) {
+            snprintf(cell, sizeof(cell), "C%u", r->core);
+            draw_text_c(a, 18, x0 + S(2), ry, col_w[SORT_CORE] - S(4), a->row_h, cell, COL_TEXT_MUTED, false);
+            x0 += col_w[SORT_CORE];
+        }
 
         /* Full Path / Command */
-        draw_text_l(a, 20, x0 + S(10), ry, col_w[SORT_PATH] - S(16), a->row_h, r->cmd,
-                is_sel ? COL_TEXT : COL_TEXT_SEC, false);
+        if (col_w[SORT_PATH] > 0) {
+            draw_text_l(a, 20, x0 + S(10), ry, col_w[SORT_PATH] - S(16), a->row_h, r->cmd,
+                    is_sel ? COL_TEXT : COL_TEXT_SEC, false);
+        }
     }
 
     /* Process list scrollbar intentionally hidden to match NSH apps (wheel & keys still scroll). */
@@ -1831,10 +1906,18 @@ int main(void) {
         if (disp.scale >= 250u) a.disp_scale = disp.scale;
         int32_t sw = tm_scale_px(&a, INIT_W);
         int32_t sh = tm_scale_px(&a, INIT_H);
-        if (disp.width > 120u && sw > (int32_t)disp.width - 60) sw = (int32_t)disp.width - 60;
-        if (disp.height > 120u && sh > (int32_t)disp.height - 80) sh = (int32_t)disp.height - 80;
-        if (sw < 560) sw = 560;
-        if (sh < 380) sh = 380;
+        int32_t pad_w = tm_scale_px(&a, 48);
+        int32_t pad_h = tm_scale_px(&a, 300); /* menubar + titlebar + dock + margin */
+        int32_t min_w = tm_scale_px(&a, 720); /* 360 pt */
+        int32_t min_h = tm_scale_px(&a, 520); /* 260 pt */
+        if (disp.width > (uint32_t)pad_w + 160u && sw > (int32_t)disp.width - pad_w)
+            sw = (int32_t)disp.width - pad_w;
+        if (disp.height > (uint32_t)pad_h + 160u && sh > (int32_t)disp.height - pad_h)
+            sh = (int32_t)disp.height - pad_h;
+        if (sw < min_w && (int32_t)disp.width > min_w) sw = min_w;
+        if (sh < min_h && (int32_t)disp.height > min_h) sh = min_h;
+        if (sw < 240) sw = 240;
+        if (sh < 180) sh = 180;
         init_w = (uint32_t)sw;
         init_h = (uint32_t)sh;
     }
@@ -1862,6 +1945,8 @@ int main(void) {
     }
     a.win_id = a.conf.win_id;
     apply_theme(&a);
+    desk_win_set_size_hints(a.conn, a.win_id,
+            tm_scale_px(&a, 720), tm_scale_px(&a, 520), 0, 0, 0, 0);
     if (a.conf.width > 0 && a.conf.height > 0 &&
             ((uint32_t)a.conf.width != a.surf.width || (uint32_t)a.conf.height != a.surf.height))
         resize_surface(&a, (uint32_t)a.conf.width, (uint32_t)a.conf.height);

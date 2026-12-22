@@ -138,6 +138,44 @@ enum {
 };
 #define DESK_TRANSFORM_RESET        (1u << 8) /* target identity: tx=0,ty=0,scale=1.0,opacity=255 */
 
+/* v1.3 Shell WM policy modes (DESK_REQ_SET_WM_POLICY). */
+enum {
+    DESK_WM_POLICY_DESKTOP = 0u, /* floating / cascading decorated windows */
+    DESK_WM_POLICY_MOBILE  = 1u, /* single-task full-workarea undecorated apps */
+    DESK_WM_POLICY_KIOSK   = 2u  /* locked fullscreen single app */
+};
+
+#define DESK_WM_POLICY_FLAG_NO_IMPLICIT_MENUBAR (1u << 0) /* never reserve default menubar_h */
+#define DESK_WM_POLICY_FLAG_HAS_MIN_TARGET      (1u << 1) /* honor explicit min_target rect */
+#define DESK_WM_POLICY_FLAG_HIDE_DECORATIONS    (1u << 2) /* strip DECORATED on NORMAL windows */
+#define DESK_WM_POLICY_FLAG_AUTO_MAXIMIZE       (1u << 3) /* fit NORMAL windows to workarea */
+
+/* v1.3 Theme RPC update flags (DESK_REQ_SET_THEME). */
+#define DESK_THEME_FLAG_NAME            (1u << 0) /* apply theme_name */
+#define DESK_THEME_FLAG_ACCENT          (1u << 1) /* apply accent_argb */
+#define DESK_THEME_FLAG_COLOR_SCHEME    (1u << 2) /* apply color_scheme */
+#define DESK_THEME_FLAG_RELOAD_SETTINGS (1u << 3) /* re-read persisted display filter / glass settings */
+
+/* v1.3 Insets update flags (DESK_REQ_SET_INSETS / DESK_EVT_INSETS_CHANGED). */
+#define DESK_INSETS_FLAG_SAFE_AREA      (1u << 0) /* update safe_top/bottom/left/right */
+#define DESK_INSETS_FLAG_KEYBOARD       (1u << 1) /* update keyboard_height & anim_ms */
+
+/* v1.3 Window / App lifecycle states (DESK_EVT_WIN_LIFECYCLE). */
+enum {
+    DESK_LIFECYCLE_ACTIVE     = 0u, /* visible and focused */
+    DESK_LIFECYCLE_INACTIVE   = 1u, /* visible, unfocused */
+    DESK_LIFECYCLE_BACKGROUND = 2u, /* hidden, minimized, or fully occluded */
+    DESK_LIFECYCLE_SUSPENDED  = 3u  /* backgrounded; throttle rendering & release caches */
+};
+
+enum {
+    DESK_LIFECYCLE_REASON_FOCUS    = 0u,
+    DESK_LIFECYCLE_REASON_MINIMIZE = 1u,
+    DESK_LIFECYCLE_REASON_OCCLUDED = 2u,
+    DESK_LIFECYCLE_REASON_SHELL    = 3u,
+    DESK_LIFECYCLE_REASON_POWER    = 4u
+};
+
 typedef struct {
     int32_t  win_id;         /* server-assigned, unique per connection */
     int32_t  surface_id;     /* bound surface, -1 when none (never -1 in v0.1 after create) */

@@ -1,10 +1,14 @@
 import {
   ACCENT_LIST,
+  AR_TINTS,
+  type ArTintSpec,
+  DEFAULT_AR_TINT,
   DEFAULT_THEME_PREFS,
   GLASS_TINTS,
   type GlassStyle,
   type GlassTintId,
   glassTintById,
+  normalizeHexColor,
   resolveTokens,
   THEME_LIST,
 } from "./shared/theme";
@@ -17,12 +21,16 @@ import {
 } from "./shared/wallpapers";
 
 export {
+  AR_TINTS,
+  DEFAULT_AR_TINT,
   GLASS_TINTS,
   glassTintById,
+  normalizeHexColor,
   PHOTO_WALLPAPERS,
   STUDIO_WALLPAPERS,
   WALLPAPERS,
   wallpaperById,
+  type ArTintSpec,
   type GlassStyle,
   type GlassTintId,
   type WallpaperPreset,
@@ -30,12 +38,21 @@ export {
 export const THEMES = THEME_LIST;
 export const ACCENTS = ACCENT_LIST;
 
-export type SectionId = "appearance" | "wallpaper" | "dock" | "display" | "general";
+export type SectionId =
+  | "wifi"
+  | "bluetooth"
+  | "appearance"
+  | "wallpaper"
+  | "dock"
+  | "display"
+  | "general"
+  | "about";
 export type DockMode = "show" | "auto-hide" | "hidden";
 
 export interface SystemPrefs {
   theme: string;
   accent: string;
+  arTint: string;
   wallpaperPreset: string;
   wallpaperFit: "cover" | "contain" | "fill";
   showDesktopTitle: boolean;
@@ -47,6 +64,9 @@ export interface SystemPrefs {
   glassStyle: GlassStyle;
   glassRadius: number;
   glassTint: GlassTintId;
+  wifiEnabled: boolean;
+  wifiNetwork: string;
+  bluetoothEnabled: boolean;
 }
 
 export interface DisplayInfo {
@@ -105,6 +125,7 @@ export interface FontsConfig {
 export interface Palette {
   isLight: boolean;
   isGlass: boolean;
+  isPixel: boolean;
   bg: string;
   titlebar: string;
   sidebar: string;
@@ -118,12 +139,14 @@ export interface Palette {
   secondary: string;
   muted: string;
   accent: string;
+  onAccent: string;
   rowHover: string;
   navActive: string;
 }
 
 export const DEFAULT_PREFS: SystemPrefs = {
   ...DEFAULT_THEME_PREFS,
+  arTint: DEFAULT_AR_TINT,
   wallpaperPreset: "starwars",
   wallpaperFit: "cover",
   showDesktopTitle: true,
@@ -132,6 +155,9 @@ export const DEFAULT_PREFS: SystemPrefs = {
   menuBarStyle: "auto",
   dockStyle: "auto",
   dockMode: "show",
+  wifiEnabled: true,
+  wifiNetwork: "EwokNet-5G",
+  bluetoothEnabled: true,
 };
 
 export const TITLE_PRESETS = [
@@ -148,6 +174,16 @@ const badge = (bg1: string, bg2: string, glyph: string) =>
   )}`;
 
 export const NAV_ICONS: Record<SectionId, string> = {
+  wifi: badge(
+    "#0A84FF",
+    "#0066D6",
+    `<path d="M6.2 12.2a11.5 11.5 0 0 1 15.6 0M9 15.2a7.5 7.5 0 0 1 10 0M11.8 18.2a3.5 3.5 0 0 1 4.4 0" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/><circle cx="14" cy="21" r="1.4" fill="#fff"/>`,
+  ),
+  bluetooth: badge(
+    "#007AFF",
+    "#0055D4",
+    `<path d="M10.5 9.8 18 17.2 14 21V7l4 3.8-7.5 7.4" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
   appearance: badge(
     "#0A84FF",
     "#5E5CE6",
@@ -178,15 +214,85 @@ export const NAV_ICONS: Record<SectionId, string> = {
     `<circle cx="14" cy="14" r="5.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-dasharray="3.2 2.2"/>` +
       `<circle cx="14" cy="14" r="2.1" fill="#fff"/>`,
   ),
+  about: badge(
+    "#64748B",
+    "#475569",
+    `<circle cx="14" cy="14" r="7.5" fill="none" stroke="#fff" stroke-width="1.8"/><circle cx="14" cy="10.2" r="1.2" fill="#fff"/><path d="M14 13v5.2" stroke="#fff" stroke-width="2" stroke-linecap="round"/>`,
+  ),
 };
 
-export const SECTIONS: Array<{ id: SectionId; label: string }> = [
-  { id: "appearance", label: "Appearance" },
-  { id: "wallpaper", label: "Wallpaper" },
-  { id: "dock", label: "Desktop & Dock" },
-  { id: "display", label: "Display & Fonts" },
-  { id: "general", label: "General" },
+const greenBadge = (glyph: string) =>
+  `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">` +
+      `<rect x="1" y="1" width="26" height="26" rx="7" fill="#072812" stroke="#00FF41" stroke-opacity="0.65" stroke-width="1.2"/>${glyph}</svg>`,
+  )}`;
+
+export const NAV_ICONS_GREEN: Record<SectionId, string> = {
+  wifi: greenBadge(
+    `<path d="M6.2 12.2a11.5 11.5 0 0 1 15.6 0M9 15.2a7.5 7.5 0 0 1 10 0M11.8 18.2a3.5 3.5 0 0 1 4.4 0" fill="none" stroke="#00FF41" stroke-width="1.9" stroke-linecap="round"/><circle cx="14" cy="21" r="1.4" fill="#00FF41"/>`,
+  ),
+  bluetooth: greenBadge(
+    `<path d="M10.5 9.8 18 17.2 14 21V7l4 3.8-7.5 7.4" fill="none" stroke="#00FF41" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+  appearance: greenBadge(
+    `<circle cx="14" cy="14" r="7" fill="none" stroke="#00FF41" stroke-width="2"/><path d="M14 7a7 7 0 0 1 0 14z" fill="#00FF41"/>`,
+  ),
+  wallpaper: greenBadge(
+    `<rect x="6" y="7" width="16" height="14" rx="2.5" fill="none" stroke="#00FF41" stroke-width="1.8"/>` +
+      `<circle cx="11" cy="11.5" r="1.6" fill="#00FF41"/>` +
+      `<path d="M7.5 18.5l4.2-4.2 3.2 3.1 2.2-2.2 3.4 3.3" stroke="#00FF41" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+  dock: greenBadge(
+    `<rect x="5" y="6" width="18" height="16" rx="3" fill="none" stroke="#00FF41" stroke-width="1.8"/>` +
+      `<rect x="8" y="17" width="12" height="2.6" rx="1.3" fill="#00FF41"/>`,
+  ),
+  display: greenBadge(
+    `<rect x="5.5" y="6.5" width="17" height="11.5" rx="2" fill="none" stroke="#00FF41" stroke-width="1.8"/>` +
+      `<path d="M10.5 21.5h7M14 18v3.5" stroke="#00FF41" stroke-width="1.8" stroke-linecap="round"/>`,
+  ),
+  general: greenBadge(
+    `<circle cx="14" cy="14" r="5.2" fill="none" stroke="#00FF41" stroke-width="2.2" stroke-dasharray="3.2 2.2"/>` +
+      `<circle cx="14" cy="14" r="2.1" fill="#00FF41"/>`,
+  ),
+  about: greenBadge(
+    `<circle cx="14" cy="14" r="7.5" fill="none" stroke="#00FF41" stroke-width="1.8"/><circle cx="14" cy="10.2" r="1.2" fill="#00FF41"/><path d="M14 13v5.2" stroke="#00FF41" stroke-width="2" stroke-linecap="round"/>`,
+  ),
+};
+
+export interface SectionGroup {
+  id: string;
+  items: Array<{ id: SectionId; label: string }>;
+}
+
+export const SECTION_GROUPS: readonly SectionGroup[] = [
+  {
+    id: "connectivity",
+    items: [
+      { id: "wifi", label: "Wi-Fi" },
+      { id: "bluetooth", label: "Bluetooth" },
+    ],
+  },
+  {
+    id: "personalization",
+    items: [
+      { id: "appearance", label: "Appearance" },
+      { id: "wallpaper", label: "Wallpaper" },
+      { id: "dock", label: "Desktop & Dock" },
+    ],
+  },
+  {
+    id: "system",
+    items: [
+      { id: "display", label: "Display & Fonts" },
+      { id: "general", label: "General" },
+      { id: "about", label: "About" },
+    ],
+  },
 ];
+
+export const SECTIONS: Array<{ id: SectionId; label: string }> = SECTION_GROUPS.flatMap(
+  (g) => g.items,
+);
 
 export function paletteFor(themeId: string, accent: string, glassTint?: string): Palette {
   const t = resolveTokens({
@@ -197,6 +303,7 @@ export function paletteFor(themeId: string, accent: string, glassTint?: string):
   return {
     isLight: t["--is-light"],
     isGlass: t["--is-glass"],
+    isPixel: t["--is-pixel"],
     bg: t["--bg-window"],
     titlebar: t["--bg-titlebar"],
     sidebar: t["--bg-sidebar"],
@@ -210,6 +317,7 @@ export function paletteFor(themeId: string, accent: string, glassTint?: string):
     secondary: t["--text-secondary"],
     muted: t["--text-muted"],
     accent: t["--color-accent"],
+    onAccent: t["--text-on-accent"],
     rowHover: t["--bg-hover"],
     navActive: t["--bg-active"],
   };

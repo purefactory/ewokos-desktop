@@ -29,11 +29,13 @@ fi
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-45}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 
-# Match the guest framebuffer at 1:1 Retina logical points (e.g. 2752x2064 @2x
-# -> 1376x1032 pt, exact 13" iPad Pro dimensions) and automatically follow
-# runtime resolution switches (such as iPhone Air). Keep zoom-to-fit only for
-# --fullscreen so fullscreen fills the display cleanly.
-COCOA="cocoa,show-cursor=on"
+# Always keep zoom-to-fit=on (NSWindowStyleMaskResizable) enabled so clicking
+# the macOS green fullscreen button or pressing Ctrl+Cmd+F NEVER hits QEMU's
+# non-resizable fullscreen bug (which retains a 32 pt titlebar inset and causes
+# a frozen duplicate EwokOS top menubar). On macOS, libqemu_cocoa_fix.dylib
+# restores automatic 1:1 Retina windowed sizing on boot and resolution switches
+# while preserving NSWindowStyleMaskResizable at all times.
+COCOA="cocoa,show-cursor=on,zoom-to-fit=on"
 DISPLAY_OPT="$COCOA"
 AUDIO_OPT="-audiodev coreaudio,id=snd0 -device virtio-sound-device,audiodev=snd0"
 for a in "$@"; do
@@ -43,10 +45,27 @@ for a in "$@"; do
       AUDIO_OPT="-audiodev none,id=snd0 -device virtio-sound-device,audiodev=snd0"
       ;;
     --fullscreen)
-      DISPLAY_OPT="$COCOA,zoom-to-fit=on,full-screen=on"
+      DISPLAY_OPT="$COCOA,full-screen=on"
       ;;
   esac
 done
+
+COCOA_FIX_DYLIB=""
+if [ "$DISPLAY_OPT" != "none" ] && [ "$(uname -s)" = "Darwin" ] && [ -f "$ROOT/scripts/qemu_cocoa_fix.m" ]; then
+  _fix_out="$ROOT/build/host/libqemu_cocoa_fix.dylib"
+  if [ ! -f "$_fix_out" ] || [ "$ROOT/scripts/qemu_cocoa_fix.m" -nt "$_fix_out" ]; then
+    mkdir -p "$ROOT/build/host"
+    if clang -shared -fobjc-arc -Wall -Wextra -Werror -framework Cocoa \
+        "$ROOT/scripts/qemu_cocoa_fix.m" -o "$_fix_out" 2>/dev/null; then
+      :
+    else
+      rm -f "$_fix_out"
+    fi
+  fi
+  if [ -f "$_fix_out" ]; then
+    COCOA_FIX_DYLIB="$_fix_out"
+  fi
+fi
 
 if [ ! -f "$IMG" ]; then
   echo "missing $IMG — building it (make deploy-image)" >&2
@@ -70,19 +89,23 @@ trap 'cleanup; exit 130' INT TERM
 
 spawn_qemu() {
   rm -f "$SER" "$MON" "$QMP" "$SERIAL_LOG"
-  qemu-system-aarch64 \
-   -M virt,highmem=on,gic-version=3,accel=hvf -cpu host -m 8192 -smp 4 \
-   -chardev "socket,id=ser0,path=$SER,server=on,wait=off,logfile=$SERIAL_LOG" \
-   -serial chardev:ser0 -monitor "unix:$MON,server=on,wait=off" \
-   -qmp "unix:$QMP,server=on,wait=off" \
-   -display "$DISPLAY_OPT" \
-   -device ramfb \
-   -kernel "$KERNEL" -snapshot \
-   -drive file="$IMG",format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0 \
-   -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-   -device virtio-tablet-device -device virtio-keyboard-device \
-   $AUDIO_OPT \
-   2> >(grep -v 'IMKCFRunLoopWakeUpReliable' >&2) &
+  (
+    if [ -n "$COCOA_FIX_DYLIB" ]; then
+      export DYLD_INSERT_LIBRARIES="$COCOA_FIX_DYLIB"
+    fi
+    exec qemu-system-aarch64 \
+     -M virt,highmem=on,gic-version=3,accel=hvf -cpu host -m 8192 -smp 4 \
+     -chardev "socket,id=ser0,path=$SER,server=on,wait=off,logfile=$SERIAL_LOG" \
+     -serial chardev:ser0 -monitor "unix:$MON,server=on,wait=off" \
+     -qmp "unix:$QMP,server=on,wait=off" \
+     -display "$DISPLAY_OPT" \
+     -device ramfb \
+     -kernel "$KERNEL" -snapshot \
+     -drive file="$IMG",format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0 \
+     -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+     -device virtio-tablet-device -device virtio-keyboard-device \
+     $AUDIO_OPT
+  ) 2> >(grep -v 'IMKCFRunLoopWakeUpReliable' >&2) &
   QEMU_PID=$!
 }
 

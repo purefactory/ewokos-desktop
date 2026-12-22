@@ -19,10 +19,10 @@ pub mod windows;
 
 pub use crate::{
     host::{
-        DEFAULT_FONT_SCALE, ewokos_environment, ewokos_environment_with_scale,
-        ewokos_environment_with_ui_scale,
+        DEFAULT_FONT_SCALE, EwokEnvironmentOptions, ewokos_environment, ewokos_environment_full,
+        ewokos_environment_with_scale, ewokos_environment_with_ui_scale, infer_idiom,
     },
-    input::InputController,
+    input::{InputController, TouchAction},
     nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
     paint::{
         DEFAULT_CLEAR_ARGB, DrawCmd, FontRole, PaintedFrame, TRANSPARENT_CLEAR_ARGB, paint_root,

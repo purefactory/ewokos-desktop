@@ -101,29 +101,48 @@ static inline int32_t fx_isqrt(int32_t n) {
 }
 
 /* Compute horizontal inside span [span_x0, span_x1) for row y of a rounded
- * rect (rx, ry, rw, rh, cr), clamped to [x0, x1). Matches inside_rrect(). */
+ * rect (rx, ry, rw, rh, cr), clamped to [x0, x1). Uses exact doubled-integer
+ * pixel-center math (x + 0.5, y + 0.5) so the backdrop arc matches libdui's
+ * rrect_sdf(..., cr) <= 0.0f border & surface clip to the exact pixel. */
 static inline void rrect_row_span(int32_t y,
         int32_t rx, int32_t ry, int32_t rw, int32_t rh, int32_t cr,
         int32_t x0, int32_t x1, int32_t* span_x0, int32_t* span_x1) {
+    if (rw <= 0 || rh <= 0 || y < ry || y >= ry + rh) {
+        *span_x0 = x0;
+        *span_x1 = x0;
+        return;
+    }
+    int32_t max_r = (rw < rh ? rw : rh) / 2;
+    if (cr > max_r) cr = max_r;
     if (cr <= 0) {
-        *span_x0 = x0;
-        *span_x1 = x1;
+        int32_t sx0 = rx > x0 ? rx : x0;
+        int32_t sx1 = (rx + rw) < x1 ? (rx + rw) : x1;
+        if (sx1 < sx0) sx1 = sx0;
+        *span_x0 = sx0;
+        *span_x1 = sx1;
         return;
     }
-    int32_t dy = 0;
+    int32_t dy2 = 0;
     if (y < ry + cr) {
-        dy = (ry + cr) - y;
+        dy2 = 2 * ((ry + cr) - y) - 1;
     } else if (y >= ry + rh - cr) {
-        dy = y - (ry + rh - cr - 1);
+        dy2 = 2 * (y - (ry + rh - cr)) + 1;
     } else {
-        *span_x0 = x0;
-        *span_x1 = x1;
+        int32_t sx0 = rx > x0 ? rx : x0;
+        int32_t sx1 = (rx + rw) < x1 ? (rx + rw) : x1;
+        if (sx1 < sx0) sx1 = sx0;
+        *span_x0 = sx0;
+        *span_x1 = sx1;
         return;
     }
-    int32_t rem = cr * cr - dy * dy;
-    int32_t max_dx = rem >= 0 ? fx_isqrt(rem) : -1;
-    int32_t sx0 = (rx + cr) - max_dx;
-    int32_t sx1 = (rx + rw - cr - 1) + max_dx + 1;
+    int32_t cr2 = 2 * cr;
+    int32_t rem4 = cr2 * cr2 - dy2 * dy2;
+    int32_t dx2 = rem4 >= 0 ? fx_isqrt(rem4) : -1;
+    int32_t half_dx = dx2 >= 0 ? ((dx2 + 1) >> 1) : 0;
+    int32_t sx0 = (rx + cr) - half_dx;
+    int32_t sx1 = (rx + rw - cr) + half_dx;
+    if (sx0 < rx) sx0 = rx;
+    if (sx1 > rx + rw) sx1 = rx + rw;
     if (sx0 < x0) sx0 = x0;
     if (sx1 > x1) sx1 = x1;
     if (sx1 < sx0) sx1 = sx0;

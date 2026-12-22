@@ -19,23 +19,23 @@ use nsh_core::desktop::{
     CloseReason, DesktopCommand, Display, DisplayId, WindowAttributes, WindowCloseCause,
     WindowEvent, WindowKind, WindowMode, WindowRequest,
 };
-use nsh_core::platform::ColorScheme;
+use nsh_core::platform::{ColorScheme, Lifecycle};
 use nsh_core::{
     Bounds, EdgeInsets, EventKind, EventPayload, NO_NATIVE_HEADER, NodeId, Point, Points, ROOT_ID,
     Size,
 };
 use nsh_engine::{CacheOptions, EngineConfig, EngineControl, HostChannel, LocalEngine};
 use nsh_platform_ewokos::{
-    EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
-    Role, SourceImageCache, Surface, Surfaces, TreeSink, ViewTree, WireModifiers,
-    ewokos_environment_with_ui_scale, paint_root, services as nsh_services,
-    services::ServiceRequest,
+    EwokEnvironmentOptions, EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
+    Role, SourceImageCache, Surface, Surfaces, TouchAction, TreeSink, ViewTree, WireModifiers,
+    ewokos_environment_full, paint_root, services as nsh_services, services::ServiceRequest,
     windows::DEFAULT_SIZE,
 };
 use serde_json::{Value, json};
 
 use crate::desk_ffi::{
-    DeskConn, EwokDeskEvent, EwokDisplayInfo, evt, input, klog_line, time_us, win_state,
+    DeskConn, EwokDeskEvent, EwokDisplayInfo, conn_flag, evt, gesture, input, klog_line, lifecycle,
+    time_us, win_state,
 };
 use crate::services::{
     RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json, display_scale,
@@ -47,6 +47,8 @@ use crate::tsx_loader::{LoadedApp, load_app};
 pub const DAEMON_PID_PATH: &str = "/tmp/nsh.pid";
 /// Append-only newline-delimited launch queue polled by `--daemon`.
 pub const DAEMON_QUEUE_PATH: &str = "/tmp/nsh.queue";
+/// Atomic live shell-switch handoff file polled by `--shell`.
+pub const SHELL_SWITCH_PATH: &str = "/tmp/nsh.shell.switch";
 /// Live per-app telemetry snapshot read by Task Manager (`/bin/taskmgr`).
 pub const DAEMON_APPS_PATH: &str = "/tmp/nsh-apps.tsv";
 
@@ -88,12 +90,46 @@ impl nsh_engine::Assets for DirectoryAssets {
     }
 }
 
+/// Process isolation mode for `/bin/nsh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMode {
+    /// Standalone single-app process (no daemon queue).
+    Standalone,
+    /// Legacy combined `--daemon` hosting shell + apps in one process.
+    CombinedDaemon,
+    /// Privileged `--shell` process (requests `SHELL | CAPTURE | INPUT_INJECT | WANT_TOUCH`,
+    /// hosts the active shell from `/etc/desk/session.json`, delegates apps to `--app-daemon`).
+    Shell,
+    /// Unprivileged `--app-daemon` process (requests `WANT_TOUCH` only; owns `/tmp/nsh.queue`
+    /// and hosts all user apps isolated from the privileged shell).
+    AppDaemon,
+}
+
+impl RuntimeMode {
+    /// Returns `true` for resident daemon modes that stay alive when empty.
+    pub fn is_resident(self) -> bool {
+        !matches!(self, RuntimeMode::Standalone)
+    }
+
+    /// Returns `true` if this runtime should request privileged `DESK_CONN_FLAG_SHELL` roles.
+    pub fn is_privileged_shell(self) -> bool {
+        matches!(self, RuntimeMode::Shell | RuntimeMode::CombinedDaemon)
+    }
+
+    /// Returns `true` if this runtime owns `/tmp/nsh.pid` and polls `/tmp/nsh.queue`.
+    pub fn owns_launch_queue(self) -> bool {
+        matches!(self, RuntimeMode::AppDaemon | RuntimeMode::CombinedDaemon)
+    }
+}
+
 /// One isolated NSH app running inside the unified `MultiAppRuntime`.
 pub struct AppInstance {
     /// Unique monotonic instance id inside the runtime.
     pub instance_id: u32,
     /// Logical app id (`nsh.json` `"id"`, passed to `deskd` as `app_id`).
     pub app_id: String,
+    /// Whether this app declares `"role": "shell"` in `nsh.json`.
+    pub is_shell: bool,
     /// Default window title for surfaces that omit one.
     pub title: String,
     /// Source path this app was loaded from (for logging/diagnostics).
@@ -130,8 +166,12 @@ pub struct AppInstance {
     had_windows: bool,
     /// Whether the app requested quit or closed all its windows.
     ended: bool,
+    /// Latest NSH lifecycle state (`Active`, `Inactive`, `Background`).
+    lifecycle: Lifecycle,
     /// Fallback root viewport size.
     viewport: (u32, u32),
+    /// Logical window id currently being dragged via `ewok.window.startMove`.
+    moving_win: Option<String>,
     /// Monotonic microsecond timestamp when this app instance started.
     started_us: u64,
     /// Cumulative active microseconds spent pumping/painting this app.
@@ -145,6 +185,11 @@ impl AppInstance {
         loaded: LoadedApp,
         text_engine: &EwokTextEngine,
         display: &EwokDisplayInfo,
+        color_scheme: ColorScheme,
+        accent_argb: u32,
+        safe_area_px: [i32; 4],
+        keyboard_height_px: i32,
+        keyboard_duration_ms: u32,
     ) -> Result<Self, String> {
         let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -175,14 +220,21 @@ impl AppInstance {
         let _ = fs::create_dir_all(&data_dir);
 
         let scale = display_scale(display);
+        let is_shell = loaded.is_shell();
         let mut cfg = EngineConfig::new(loaded.bundle);
         cfg.viewport = points(viewport);
-        cfg.environment = ewokos_environment_with_ui_scale(
-            viewport.0,
-            viewport.1,
-            ColorScheme::Dark,
-            scale,
-        );
+        cfg.environment = ewokos_environment_full(&EwokEnvironmentOptions {
+            width: viewport.0,
+            height: viewport.1,
+            color_scheme,
+            accent_argb,
+            ui_scale: scale,
+            idiom: None,
+            safe_area_px,
+            keyboard_height_px,
+            keyboard_duration_ms,
+            lifecycle: Lifecycle::Active,
+        });
         cfg.header_heights = NO_NATIVE_HEADER;
         cfg.ui_sets = vec![nsh_base::registry()];
         cfg.cache = CacheOptions::off();
@@ -198,6 +250,7 @@ impl AppInstance {
         let mut inst = Self {
             instance_id,
             app_id: loaded.app_id,
+            is_shell,
             title: loaded.title,
             source_path: source_path.to_string(),
             engine,
@@ -216,7 +269,9 @@ impl AppInstance {
             wm_filter: 0,
             had_windows: false,
             ended: false,
+            lifecycle: Lifecycle::Active,
             viewport,
+            moving_win: None,
             started_us: time_us(),
             cpu_us_total: 0,
         };
@@ -259,6 +314,22 @@ impl AppInstance {
                 "physicalWidth": self.viewport.0,
                 "physicalHeight": self.viewport.1,
                 "display": display_info_json(display),
+            }),
+        );
+    }
+
+    fn emit_window_resized(&self, display: &EwokDisplayInfo, phys_w: u32, phys_h: u32) {
+        let s = display_scale(display);
+        let lw = (phys_w as f32 / s).round().max(1.0) as u32;
+        let lh = (phys_h as f32 / s).round().max(1.0) as u32;
+        let _ = self.host.send(
+            "ewok.window.resized",
+            json!({
+                "width": lw,
+                "height": lh,
+                "physicalWidth": phys_w,
+                "physicalHeight": phys_h,
+                "scale": s,
             }),
         );
     }
@@ -382,7 +453,7 @@ impl AppInstance {
             background: self.backgrounds.get("main").cloned(),
             last_frame: None,
         };
-        if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id) {
+        if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id, 1.0) {
             let win_id = slot.conf.win_id;
             let actual = (slot.conf.w.max(1) as u32, slot.conf.h.max(1) as u32);
             if actual != self.viewport {
@@ -464,7 +535,7 @@ impl AppInstance {
                     self.surfaces.remove(ROOT_ID);
                 }
 
-                if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id) {
+                if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id, scale) {
                     let win_id = slot.conf.win_id;
                     let w = slot.conf.w.max(1) as u32;
                     let h = slot.conf.h.max(1) as u32;
@@ -477,9 +548,13 @@ impl AppInstance {
 
                 self.control
                     .set_root_size(root, points(surface.size), EdgeInsets::default());
+                let main_sz = if main { Some(surface.size) } else { None };
                 self.surfaces.insert(surface);
                 self.had_windows = true;
                 self.mark_dirty();
+                if let Some((mw, mh)) = main_sz {
+                    self.emit_window_resized(display, mw, mh);
+                }
             }
             DesktopCommand::SetAttributes(attrs) if root == ROOT_ID => {
                 if let Some(title) = attrs.title.as_deref()
@@ -916,7 +991,12 @@ pub struct MultiAppRuntime {
     /// Fast `deskd win_id -> (instance_id, sid)` lookup table.
     win_index: HashMap<i32, (u32, u32)>,
     next_instance_id: u32,
-    daemon_mode: bool,
+    mode: RuntimeMode,
+    color_scheme: ColorScheme,
+    accent_argb: u32,
+    safe_area_px: [i32; 4],
+    keyboard_height_px: i32,
+    keyboard_duration_ms: u32,
     last_wm_push_us: u64,
     last_telemetry_us: u64,
     wm_dirty: bool,
@@ -927,14 +1007,22 @@ pub struct MultiAppRuntime {
 
 impl MultiAppRuntime {
     /// Connects to `/dev/desk`, queries primary display, and loads the shared font once.
-    pub fn new(daemon_mode: bool) -> Result<Self, String> {
-        let desk = DeskConn::connect("/dev/desk")
+    pub fn new(mode: RuntimeMode) -> Result<Self, String> {
+        let flags = if mode.is_privileged_shell() {
+            conn_flag::SHELL
+                | conn_flag::CAPTURE
+                | conn_flag::INPUT_INJECT
+                | conn_flag::WANT_TOUCH
+        } else {
+            conn_flag::WANT_TOUCH
+        };
+        let desk = DeskConn::connect_ex("/dev/desk", flags)
             .ok_or_else(|| "failed to connect to /dev/desk".to_string())?;
         let display = desk.display(0).unwrap_or(EwokDisplayInfo {
             index: 0,
             width: 1280,
             height: 720,
-            scale: 1,
+            scale: 1000,
             refresh_hz: 60,
             rotation: 0,
             shape_type: 0,
@@ -944,20 +1032,32 @@ impl MultiAppRuntime {
             safe_w: 1280,
             safe_h: 720,
         });
+        let (color_scheme, accent_argb) = match desk.get_theme() {
+            Some((_, scheme, accent, _)) => (
+                if scheme == 1 {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                },
+                accent,
+            ),
+            None => (ColorScheme::Dark, 0),
+        };
 
         let text_engine = load_shared_font();
         klog_line(&format!(
-            "nsh: runtime ready ({}x{}, safe={}x{}@{},{}, daemon={})",
+            "nsh: runtime ready ({}x{}@{:.2}x, safe={}x{}@{},{}, mode={:?})",
             display.width,
             display.height,
+            display_scale(&display),
             display.safe_w,
             display.safe_h,
             display.safe_x,
             display.safe_y,
-            daemon_mode
+            mode
         ));
 
-        if daemon_mode {
+        if mode.owns_launch_queue() {
             let _ = fs::write(DAEMON_PID_PATH, format!("{}\n", std::process::id()));
             let _ = fs::write(DAEMON_QUEUE_PATH, "");
             let _ = fs::write(DAEMON_APPS_PATH, "");
@@ -972,7 +1072,12 @@ impl MultiAppRuntime {
             apps: Vec::new(),
             win_index: HashMap::new(),
             next_instance_id: 1,
-            daemon_mode,
+            mode,
+            color_scheme,
+            accent_argb,
+            safe_area_px: [0, 0, 0, 0],
+            keyboard_height_px: 0,
+            keyboard_duration_ms: 0,
             last_wm_push_us: 0,
             last_telemetry_us: 0,
             wm_dirty: false,
@@ -982,7 +1087,7 @@ impl MultiAppRuntime {
 
     /// Writes `/tmp/nsh-apps.tsv` so Task Manager can inspect every in-process NSH app.
     fn write_apps_telemetry(&mut self) {
-        if !self.daemon_mode {
+        if !self.mode.owns_launch_queue() {
             return;
         }
         let host_pid = std::process::id();
@@ -1003,8 +1108,18 @@ impl MultiAppRuntime {
         self.next_instance_id += 1;
         let name = loaded.app_id.clone();
 
-        let mut inst =
-            AppInstance::start(id, target, loaded, &self.text_engine, &self.display)?;
+        let mut inst = AppInstance::start(
+            id,
+            target,
+            loaded,
+            &self.text_engine,
+            &self.display,
+            self.color_scheme,
+            self.accent_argb,
+            self.safe_area_px,
+            self.keyboard_height_px,
+            self.keyboard_duration_ms,
+        )?;
         inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
         if let Some(ref settings) = self.last_settings {
             let _ = inst.host.send("ewok.settings.changed", settings.clone());
@@ -1034,6 +1149,7 @@ impl MultiAppRuntime {
     /// Runs the unified cooperative event loop until all apps exit (or forever in `--daemon` mode).
     pub fn run(&mut self) {
         let mut last_queue_check_us = time_us();
+        let mut last_shell_check_us = last_queue_check_us;
 
         loop {
             // 1. Drain pending `ewok.*` service calls across all apps.
@@ -1103,25 +1219,38 @@ impl MultiAppRuntime {
             if reaped {
                 self.write_apps_telemetry();
             }
-            if !self.daemon_mode && self.apps.is_empty() {
+            if !self.mode.is_resident() && self.apps.is_empty() {
                 klog_line("nsh: all apps exited, shutting down");
                 break;
             }
 
-            // 5. Poll `/tmp/nsh.queue` & refresh `/tmp/nsh-apps.tsv` when in `--daemon` mode.
-            if self.daemon_mode {
-                let now = time_us();
-                if now.saturating_sub(last_queue_check_us) >= 120_000 {
-                    last_queue_check_us = now;
+            // 5. Poll `/tmp/nsh.queue` (AppDaemon) and `/tmp/nsh.shell.switch` (Shell)
+            // using independent clocks so CombinedDaemon never starves either queue.
+            let now_poll = time_us();
+            if self.mode.owns_launch_queue() {
+                if now_poll.saturating_sub(last_queue_check_us) >= 120_000 {
+                    last_queue_check_us = now_poll;
                     self.poll_launch_queue();
                 }
-                if now.saturating_sub(self.last_telemetry_us) >= 1_000_000 {
+                if now_poll.saturating_sub(self.last_telemetry_us) >= 1_000_000 {
                     self.write_apps_telemetry();
                 }
             }
+            if self.mode.is_privileged_shell()
+                && now_poll.saturating_sub(last_shell_check_us) >= 200_000
+            {
+                last_shell_check_us = now_poll;
+                self.poll_shell_switch();
+            }
 
             // 6. Wait for the next `deskd` event (bounded by timer wakeup or IPC poll).
-            let mut wait_ms = if self.wm_dirty { 50 } else if self.daemon_mode { 100 } else { 250 };
+            let mut wait_ms = if self.wm_dirty {
+                50
+            } else if self.mode.owns_launch_queue() {
+                100
+            } else {
+                250
+            };
             if let Some(c_ms) = capture_wait_ms {
                 wait_ms = wait_ms.min(c_ms);
             }
@@ -1139,13 +1268,17 @@ impl MultiAppRuntime {
                 while let Some(ev) = self.desk.peek_event() {
                     self.handle_desk_event(ev);
                 }
+                if self.mode.is_privileged_shell() {
+                    last_shell_check_us = time_us();
+                    self.poll_shell_switch();
+                }
             }
         }
 
         for app in &mut self.apps {
             app.destroy_all(&self.desk, &mut self.win_index);
         }
-        if self.daemon_mode {
+        if self.mode.owns_launch_queue() {
             let _ = fs::remove_file(DAEMON_PID_PATH);
         }
     }
@@ -1158,6 +1291,7 @@ impl MultiAppRuntime {
 
     fn serve_all_services(&mut self) {
         let mut pending_launches: Vec<(String, Option<String>)> = Vec::new();
+        let mut pending_shell_switch: Option<String> = None;
         let mut bg_updates: Vec<(usize, String, Option<Value>)> = Vec::new();
         let mut broadcasts: Vec<(String, Value)> = Vec::new();
         let mut refresh_display = false;
@@ -1177,6 +1311,35 @@ impl MultiAppRuntime {
                     caller_inst_id,
                     &req,
                 );
+                if matches!(req.name, "window.startMove" | "window.startResize")
+                    && outcome
+                        .reply
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("ok"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    if req.name == "window.startMove" {
+                        let win_name = req
+                            .call
+                            .data()
+                            .get("window")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                app.surfaces
+                                    .iter_mut()
+                                    .find(|s| s.sid == 0 && !s.id.is_empty())
+                                    .map(|s| s.id.clone())
+                            });
+                        app.moving_win = win_name;
+                    }
+                    if let Ok(mut t) = app.tree.lock() {
+                        app.input.cancel_press(&mut t, &app.control);
+                    }
+                }
                 req.call.reply(outcome.reply);
 
                 if let Some(action) = outcome.action {
@@ -1215,6 +1378,9 @@ impl MultiAppRuntime {
                         RuntimeAction::RefreshDisplay => {
                             refresh_display = true;
                         }
+                        RuntimeAction::SwitchShell { shell } => {
+                            pending_shell_switch = Some(shell);
+                        }
                     }
                 }
             }
@@ -1249,9 +1415,135 @@ impl MultiAppRuntime {
         }
 
         for (target, app_id) in pending_launches {
+            // In separated `--shell` mode, hand off user apps to the unprivileged
+            // `--app-daemon` process so shell & apps stay isolated.
+            if self.mode == RuntimeMode::Shell
+                && try_delegate_to_daemon(&target, app_id.as_deref())
+            {
+                klog_line(&format!("nsh-shell: delegated '{target}' to app-daemon"));
+                continue;
+            }
             if let Err(err) = self.launch_app(&target, app_id.as_deref()) {
                 klog_line(&format!("nsh: in-process launch '{target}' failed: {err}"));
             }
+        }
+
+        if let Some(shell) = pending_shell_switch {
+            if self.mode.is_privileged_shell() {
+                self.switch_shell(&shell);
+            } else {
+                // Unprivileged AppDaemon (e.g. System Settings): hand off to `--shell`
+                // via atomic trigger file and notify local apps.
+                let tmp = format!("{SHELL_SWITCH_PATH}.tmp");
+                if fs::write(&tmp, format!("{shell}\n")).is_ok() {
+                    let _ = fs::rename(&tmp, SHELL_SWITCH_PATH);
+                } else {
+                    let _ = fs::write(SHELL_SWITCH_PATH, format!("{shell}\n"));
+                }
+                let mode = crate::tsx_loader::shell_mode_for_path(&shell);
+                for app in &self.apps {
+                    let _ = app.host.send(
+                        "ewok.session.changed",
+                        json!({ "shell": shell, "mode": mode }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_shell_switch(&mut self) {
+        let Ok(raw) = fs::read_to_string(SHELL_SWITCH_PATH) else {
+            return;
+        };
+        let _ = fs::remove_file(SHELL_SWITCH_PATH);
+        let target = raw.trim();
+        if crate::tsx_loader::is_valid_shell_target(target) {
+            self.switch_shell(target);
+        }
+    }
+
+    fn switch_shell(&mut self, target: &str) {
+        if !crate::tsx_loader::is_valid_shell_target(target) {
+            klog_line(&format!("nsh-shell: invalid switch target: {target}"));
+            return;
+        }
+        if self.apps.iter().any(|a| a.is_shell && a.source_path == target) {
+            return;
+        }
+        klog_line(&format!("nsh-shell: live switching active shell -> {target}"));
+
+        // Remember currently active shell instance(s) so we keep them on screen
+        // until the replacement shell has launched, applied policy, and painted
+        // its initial surfaces (no black flash frame; automatic fallback on error).
+        let old_shell_ids: Vec<u32> = self
+            .apps
+            .iter()
+            .filter(|a| a.is_shell)
+            .map(|a| a.instance_id)
+            .collect();
+
+        let new_id = match self.launch_app(target, None) {
+            Ok(id) => id,
+            Err(err) => {
+                klog_line(&format!(
+                    "nsh-shell: launch '{target}' failed (keeping current shell): {err}"
+                ));
+                return;
+            }
+        };
+
+        // Warm-pump the new shell so its async config/wallpaper/settings reads
+        // resolve and its desktop + panel surfaces commit before we tear down
+        // the outgoing shell.
+        let warm_start = time_us();
+        for _ in 0..16 {
+            self.serve_all_services();
+            if let Some(app) = self.apps.iter_mut().find(|a| a.instance_id == new_id) {
+                let _ = app.pump();
+                if app.apply_window_commands(&self.desk, &self.display, &mut self.win_index) {
+                    let _ = app.pump();
+                    app.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
+                }
+                app.paint_and_flush(
+                    &self.desk,
+                    &self.text_engine,
+                    &mut self.source_images,
+                    &mut self.images,
+                    &mut self.win_index,
+                );
+                let ready = !app.slots.is_empty()
+                    && app.wake_rx.is_empty()
+                    && app.services_rx.is_empty();
+                if ready && time_us().saturating_sub(warm_start) >= 25_000 {
+                    break;
+                }
+            } else {
+                break;
+            }
+            if time_us().saturating_sub(warm_start) >= 180_000 {
+                break;
+            }
+            crate::desk_ffi::sleep_ms(8);
+        }
+
+        // Now tear down the outgoing shell cleanly without exposing a black frame.
+        let mut i = 0;
+        while i < self.apps.len() {
+            if old_shell_ids.contains(&self.apps[i].instance_id) {
+                let mut old = self.apps.remove(i);
+                old.destroy_all(&self.desk, &mut self.win_index);
+            } else {
+                i += 1;
+            }
+        }
+
+        self.wm_dirty = true;
+        let mode = crate::tsx_loader::shell_mode_for_path(target);
+        for app in &self.apps {
+            let _ = app.host.send(
+                "ewok.session.changed",
+                json!({ "shell": target, "mode": mode }),
+            );
         }
     }
 
@@ -1324,10 +1616,7 @@ impl MultiAppRuntime {
                     && let Ok(inst_id) = id_str.trim().parse::<u32>()
                 {
                     for app in &mut self.apps {
-                        if app.instance_id == inst_id
-                            && app.app_id != "desktop"
-                            && app.app_id != "shell"
-                        {
+                        if app.instance_id == inst_id && !app.is_shell {
                             app.ended = true;
                             need_reap = true;
                         }
@@ -1347,18 +1636,44 @@ impl MultiAppRuntime {
         }
     }
 
+    fn push_env_to_all(&mut self) {
+        let scale = display_scale(&self.display);
+        for app in &mut self.apps {
+            app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {
+                width: app.viewport.0,
+                height: app.viewport.1,
+                color_scheme: self.color_scheme,
+                accent_argb: self.accent_argb,
+                ui_scale: scale,
+                idiom: None,
+                safe_area_px: self.safe_area_px,
+                keyboard_height_px: self.keyboard_height_px,
+                keyboard_duration_ms: self.keyboard_duration_ms,
+                lifecycle: app.lifecycle,
+            }));
+            app.mark_dirty();
+        }
+    }
+
     fn refresh_display(&mut self) {
         if let Some(d) = self.desk.display(0) {
             self.display = d;
             let new_scale = display_scale(&self.display);
             for app in &mut self.apps {
+                app.moving_win = None;
                 app.viewport = (d.width.max(1), d.height.max(1));
-                app.control.set_environment(ewokos_environment_with_ui_scale(
-                    app.viewport.0,
-                    app.viewport.1,
-                    ColorScheme::Dark,
-                    new_scale,
-                ));
+                app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {
+                    width: app.viewport.0,
+                    height: app.viewport.1,
+                    color_scheme: self.color_scheme,
+                    accent_argb: self.accent_argb,
+                    ui_scale: new_scale,
+                    idiom: None,
+                    safe_area_px: self.safe_area_px,
+                    keyboard_height_px: self.keyboard_height_px,
+                    keyboard_duration_ms: self.keyboard_duration_ms,
+                    lifecycle: app.lifecycle,
+                }));
                 app.sync_display(&self.display);
                 app.emit_connected(&self.display);
                 let mut roots: Vec<(NodeId, (u32, u32))> = Vec::new();
@@ -1369,6 +1684,7 @@ impl MultiAppRuntime {
                 for (root, sz) in roots {
                     if root == ROOT_ID {
                         app.control.resize(points(sz));
+                        app.emit_window_resized(&self.display, sz.0, sz.1);
                     } else {
                         app.control.set_root_size(root, points(sz), EdgeInsets::default());
                     }
@@ -1390,6 +1706,105 @@ impl MultiAppRuntime {
             }
             evt::DISPLAY_CHANGED => {
                 self.refresh_display();
+                return;
+            }
+            evt::THEME_CHANGED => {
+                self.color_scheme = if ev.u1 == 1 {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                };
+                if ev.u2 != 0 {
+                    self.accent_argb = ev.u2;
+                }
+                self.push_env_to_all();
+                let payload = json!({
+                    "generation": ev.u0,
+                    "colorScheme": if ev.u1 == 1 { "dark" } else { "light" },
+                    "accentArgb": ev.u2,
+                });
+                for app in &self.apps {
+                    let _ = app.host.send("ewok.theme.changed", payload.clone());
+                }
+                // Cross-process sync: replay /tmp/desk-settings.json to apps when
+                // theme changes arrive from a separate Shell process.
+                if let Ok(text) = fs::read_to_string("/tmp/desk-settings.json")
+                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+                {
+                    self.last_settings = Some(val.clone());
+                    for app in &self.apps {
+                        let _ = app.host.send("ewok.settings.changed", val.clone());
+                    }
+                }
+                return;
+            }
+            evt::INSETS_CHANGED => {
+                if (ev.u2 & 1) != 0 {
+                    self.safe_area_px = [ev.i0, ev.i3, ev.i1, ev.i2]; // [top, right, bottom, left]
+                }
+                if (ev.u2 & 2) != 0 {
+                    self.keyboard_height_px = ev.u0 as i32;
+                    self.keyboard_duration_ms = ev.u1;
+                }
+                self.push_env_to_all();
+                let scale = display_scale(&self.display);
+                let payload = json!({
+                    "top": self.safe_area_px[0] as f32 / scale,
+                    "right": self.safe_area_px[1] as f32 / scale,
+                    "bottom": self.safe_area_px[2] as f32 / scale,
+                    "left": self.safe_area_px[3] as f32 / scale,
+                    "keyboardHeight": self.keyboard_height_px as f32 / scale,
+                    "keyboardAnimMs": self.keyboard_duration_ms,
+                });
+                for app in &self.apps {
+                    let _ = app.host.send("ewok.insets.changed", payload.clone());
+                }
+                return;
+            }
+            evt::GESTURE => {
+                let scale = display_scale(&self.display);
+                let kind_name = match ev.u0 {
+                    gesture::TAP => "tap",
+                    gesture::DOUBLE_TAP => "double_tap",
+                    gesture::LONG_PRESS => "long_press",
+                    gesture::SWIPE => "swipe",
+                    gesture::PINCH => "pinch",
+                    gesture::ROTATE => "rotate",
+                    gesture::EDGE_SWIPE_LEFT => "edge_left",
+                    gesture::EDGE_SWIPE_RIGHT => "edge_right",
+                    gesture::EDGE_SWIPE_TOP => "edge_top",
+                    gesture::EDGE_SWIPE_BOTTOM => "edge_bottom",
+                    _ => "unknown",
+                };
+                let phase_name = match ev.u2 {
+                    gesture::PHASE_BEGIN => "begin",
+                    gesture::PHASE_UPDATE => "update",
+                    gesture::PHASE_END => "end",
+                    gesture::PHASE_CANCEL => "cancel",
+                    _ => "discrete",
+                };
+                let payload = json!({
+                    "kind": kind_name,
+                    "phase": phase_name,
+                    "grabId": ev.u3,
+                    "winId": ev.win_id,
+                    "x": ev.i0 as f32 / scale,
+                    "y": ev.i1 as f32 / scale,
+                    "dx": ev.i2 as f32 / scale,
+                    "dy": ev.i3 as f32 / scale,
+                    "fingers": ev.u1,
+                });
+                if ev.win_id == 0 {
+                    for app in &self.apps {
+                        if app.is_shell || app.wm_subscribed {
+                            let _ = app.host.send("ewok.gesture", payload.clone());
+                        }
+                    }
+                } else if let Some(&(inst_id, _)) = self.win_index.get(&ev.win_id)
+                    && let Some(app) = self.apps.iter().find(|a| a.instance_id == inst_id)
+                {
+                    let _ = app.host.send("ewok.gesture", payload);
+                }
                 return;
             }
             _ => {}
@@ -1432,8 +1847,16 @@ impl MultiAppRuntime {
                 if let Some(vis) = vis_changed {
                     app.sync_subsurfaces_visibility(vis);
                 }
+                let mut resized_main = false;
+                let mut moved_surface: Option<(String, i32, i32, u32, u32)> = None;
                 if let Some(surface) = app.surfaces.by_sid(sid) {
                     surface.position = Some((ev.i0, ev.i1));
+                    if app.moving_win.as_deref() == Some(surface.id.as_str())
+                        && !surface.id.is_empty()
+                    {
+                        app.moving_win = None;
+                        moved_surface = Some((surface.id.clone(), ev.i0, ev.i1, w, h));
+                    }
                     if surface.size != (w, h) {
                         surface.size = (w, h);
                         surface.last_frame = None;
@@ -1449,7 +1872,26 @@ impl MultiAppRuntime {
                                 .set_root_size(root, points((w, h)), EdgeInsets::default());
                         }
                         app.mark_root_dirty(root);
+                        if sid == 0 || root == ROOT_ID {
+                            resized_main = true;
+                        }
                     }
+                }
+                if let Some((win_name, x, y, width, height)) = moved_surface {
+                    let scale = display_scale(&self.display).max(1.0);
+                    let _ = app.host.send(
+                        "ewok.window.moved",
+                        json!({
+                            "window": win_name,
+                            "x": (x as f32 / scale).round() as i32,
+                            "y": (y as f32 / scale).round() as i32,
+                            "width": (width as f32 / scale).round() as i32,
+                            "height": (height as f32 / scale).round() as i32,
+                        }),
+                    );
+                }
+                if resized_main {
+                    app.emit_window_resized(&self.display, w, h);
                 }
             }
             evt::WIN_CLOSE => {
@@ -1641,6 +2083,65 @@ impl MultiAppRuntime {
                         "",
                         Some(s),
                         WireModifiers(0),
+                    );
+                }
+            }
+            evt::WIN_LIFECYCLE => {
+                let new_state = ev.u0;
+                if let Some(slot) = app.slots.get_mut(&sid) {
+                    let was_bg = slot.lifecycle >= lifecycle::BACKGROUND;
+                    slot.lifecycle = new_state;
+                    if was_bg && new_state < lifecycle::BACKGROUND && slot.dirty {
+                        slot.flush(&self.desk, &self.images);
+                    }
+                }
+                let nsh_lc = match new_state {
+                    lifecycle::ACTIVE => Lifecycle::Active,
+                    lifecycle::INACTIVE => Lifecycle::Inactive,
+                    _ => Lifecycle::Background,
+                };
+                if app.lifecycle != nsh_lc {
+                    app.lifecycle = nsh_lc;
+                    app.sync_subsurfaces_visibility(nsh_lc != Lifecycle::Background);
+                    let scale = display_scale(&self.display);
+                    app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {
+                        width: app.viewport.0,
+                        height: app.viewport.1,
+                        color_scheme: self.color_scheme,
+                        accent_argb: self.accent_argb,
+                        ui_scale: scale,
+                        idiom: None,
+                        safe_area_px: self.safe_area_px,
+                        keyboard_height_px: self.keyboard_height_px,
+                        keyboard_duration_ms: self.keyboard_duration_ms,
+                        lifecycle: nsh_lc,
+                    }));
+                }
+            }
+            evt::TOUCH_DOWN | evt::TOUCH_MOTION | evt::TOUCH_UP | evt::TOUCH_CANCEL => {
+                let Some(slot) = app.slots.get(&sid) else {
+                    return;
+                };
+                let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
+                let action = match ev.kind {
+                    evt::TOUCH_DOWN => TouchAction::Down,
+                    evt::TOUCH_MOTION => TouchAction::Move,
+                    evt::TOUCH_UP => TouchAction::Up,
+                    _ => TouchAction::Cancel,
+                };
+                let pressure = (ev.u0 as f32 / 65535.0).clamp(0.0, 1.0);
+                if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    app.input.handle_touch(
+                        &mut t,
+                        &app.control,
+                        action,
+                        ev.i3 as u32,
+                        lx,
+                        ly,
+                        pressure,
                     );
                 }
             }

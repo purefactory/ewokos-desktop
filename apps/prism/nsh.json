@@ -1,12 +1,23 @@
 {
+  "manifestVersion": 1,
   "id": "com.ewokos.prism",
+  "shortId": "prism",
   "name": "Prism",
+  "role": "app",
+  "icon": "prism",
+  "category": "graphics",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 60,
+  "pinned": false,
+  "accent": "#a855f7",
   "window": {
     "title": "Prism — Desk v1.2 Spatial Studio",
     "width": 1220,
     "height": 840,
-    "minWidth": 660,
-    "minHeight": 440
+    "minWidth": 360,
+    "minHeight": 260
   },
   "capabilities": {
     "windows": true,

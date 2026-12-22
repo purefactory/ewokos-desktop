@@ -1,12 +1,19 @@
 // System Settings — Pure-NSH Responsive Apple-Style Settings for EwokOS Desktop
 // Controls live compositor themes (/etc/desk/theme.json), real-time Desk v1.2 frosted
 // acrylic glass (WIN_SET_BACKDROP), shell appearance & wallpaper (/etc/desk/settings.json
-// + ewok.settings.broadcast), fonts (/etc/desk/fonts.json), and hardware telemetry.
+// + ewok.settings.broadcast), Wi-Fi & Bluetooth toggles, fonts (/etc/desk/fonts.json),
+// and device About telemetry.
+//
+// Layout adapts cleanly to device width:
+//   - iPhone / compact (< 680pt): Authentic iOS grouped Settings list with animated
+//     slide-in push navigation (`‹ Settings` back bar + left-edge swipe-right pop).
+//   - iPad / Desktop (>= 680pt): macOS / iPadOS grouped sidebar + detail split view.
 
 import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { AppearancePane, DockPane, WallpaperPane } from "./AppearancePanes";
+import { AboutPane, BluetoothPane, WifiPane } from "./ConnectivityPanes";
 import {
   DEFAULT_PREFS,
   type DisplayInfo,
@@ -14,22 +21,55 @@ import {
   glassTintById,
   type GpuInfo,
   NAV_ICONS,
+  NAV_ICONS_GREEN,
   paletteFor,
+  SECTION_GROUPS,
   SECTIONS,
   type SectionId,
   type SystemPrefs,
+  THEMES,
+  wallpaperById,
 } from "./data";
+import { createResponsive } from "./shared/responsive";
+import { WIN_METRICS } from "./shared/theme";
 import { DisplayPane, GeneralPane } from "./SystemPanes";
 
-const WIN_CORNER_R = 20;
+const WIN_CORNER_R = WIN_METRICS["--win-radius"];
+
+function easeOutCubic(t: number): number {
+  const inv = 1 - Math.max(0, Math.min(1, t));
+  return 1 - inv * inv * inv;
+}
+
+type SwipeBackEvent = {
+  position?: { x: number; y: number };
+  pagePosition?: { x: number; y: number };
+  touches?: Array<{ position?: { x: number; y: number }; pagePosition?: { x: number; y: number } }>;
+};
+
+function readPt(ev?: SwipeBackEvent): { x: number; y: number } | null {
+  if (!ev) return null;
+  if (ev.pagePosition) return ev.pagePosition;
+  if (ev.touches?.[0]?.pagePosition) return ev.touches[0].pagePosition;
+  if (ev.position) return ev.position;
+  if (ev.touches?.[0]?.position) return ev.touches[0].position;
+  return null;
+}
 
 function App() {
+  const vp = createResponsive({ defaultWidth: 820, defaultHeight: 520 });
   const section = signal<SectionId>("appearance");
+  // Compact iOS push navigation state: null = root Settings list, non-null = pushed detail screen.
+  const compactDetail = signal<SectionId | null>(null);
+  const slideProgress = signal<number>(0);
+
   const prefs = signal<SystemPrefs>(DEFAULT_PREFS);
   const displayInfo = signal<DisplayInfo>({});
   const gpuInfo = signal<GpuInfo>({});
   const fontsCfg = signal<FontsConfig>({});
   const switchingRes = signal<string | null>(null);
+  const shellMode = signal<"desktop" | "mobile" | "loading">("loading");
+  const switchingShell = signal<boolean>(false);
   const statusMsg = signal<string>("");
   const selfWinId = signal<number>(0);
 
@@ -38,6 +78,90 @@ function App() {
     statusMsg.set(msg);
     if (statusTimer) clearTimeout(statusTimer);
     statusTimer = setTimeout(() => statusMsg.set(""), 2200);
+  };
+
+  let slideTimer: ReturnType<typeof setInterval> | null = null;
+  const stopSlideAnim = () => {
+    if (slideTimer !== null) {
+      clearInterval(slideTimer);
+      slideTimer = null;
+    }
+  };
+
+  const animateSlideTo = (target: number, durationMs = 220, onDone?: () => void) => {
+    stopSlideAnim();
+    const start = slideProgress();
+    if (Math.abs(target - start) < 0.01) {
+      slideProgress.set(target);
+      onDone?.();
+      return;
+    }
+    const t0 = Date.now();
+    slideTimer = setInterval(() => {
+      const p = Math.min(1, (Date.now() - t0) / durationMs);
+      slideProgress.set(start + (target - start) * easeOutCubic(p));
+      if (p >= 1) {
+        slideProgress.set(target);
+        stopSlideAnim();
+        onDone?.();
+      }
+    }, 16);
+  };
+
+  const pushCompactSection = (id: SectionId) => {
+    section.set(id);
+    compactDetail.set(id);
+    animateSlideTo(1, 220);
+  };
+
+  const popCompactSection = () => {
+    animateSlideTo(0, 200, () => {
+      compactDetail.set(null);
+    });
+  };
+
+  // Interactive iOS left-edge swipe right to pop back to the root Settings list.
+  let edgeSwipe: { startX: number; startY: number; active: boolean } | null = null;
+  const onDetailPointerDown = (ev?: SwipeBackEvent) => {
+    if (!isCompact() || compactDetail() === null) return;
+    const pt = readPt(ev);
+    if (pt && pt.x <= 36) {
+      stopSlideAnim();
+      edgeSwipe = { startX: pt.x, startY: pt.y, active: false };
+    } else {
+      edgeSwipe = null;
+    }
+  };
+  const onDetailPointerMove = (ev?: SwipeBackEvent) => {
+    if (!edgeSwipe) return;
+    const pt = readPt(ev);
+    if (!pt) return;
+    const dx = pt.x - edgeSwipe.startX;
+    const dy = pt.y - edgeSwipe.startY;
+    if (!edgeSwipe.active) {
+      if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        edgeSwipe.active = true;
+      } else if (Math.abs(dy) > 14) {
+        edgeSwipe = null;
+        return;
+      }
+    }
+    if (edgeSwipe.active) {
+      const w = Math.max(240, vp.width());
+      const progress = Math.max(0, Math.min(1, 1 - dx / w));
+      slideProgress.set(progress);
+    }
+  };
+  const onDetailPointerUp = () => {
+    if (!edgeSwipe) return;
+    const wasActive = edgeSwipe.active;
+    edgeSwipe = null;
+    if (!wasActive) return;
+    if (slideProgress() < 0.72) {
+      popCompactSection();
+    } else {
+      animateSlideTo(1, 160);
+    }
   };
 
   const readJson = async <T,>(path: string): Promise<T | null> => {
@@ -107,112 +231,158 @@ function App() {
     const enteringGlass = prev.theme !== "prism-glass" && next.theme === "prism-glass";
     const leavingGlass = prev.theme === "prism-glass" && next.theme !== "prism-glass";
 
-    // Broadcast ONLY the patched keys so switching theme never overwrites the
-    // active desktop wallpaper or other unrelated preferences.
-    const broadcastPromise = host.call("ewok.settings.broadcast", patch).catch(() => {});
+    const broadcastPromise =
+      Object.keys(patch).length > 0
+        ? host.call("ewok.settings.broadcast", patch).catch(() => {})
+        : Promise.resolve();
 
     if (backdropChanged && enteringGlass) {
-      // Enable compositor blur BEFORE painting the translucent glass surface
-      // so the window never flashes ghost-transparent.
       await syncBackdrop(next);
       prefs.set(next);
-    } else if (backdropChanged && leavingGlass) {
-      // Paint the opaque surface first, then turn off blur on the next tick.
-      prefs.set(next);
-      setTimeout(() => {
-        void syncBackdrop(next);
-      }, 20);
     } else {
-      if (backdropChanged && next.theme === "prism-glass") {
+      prefs.set(next);
+      if (backdropChanged && !leavingGlass) {
         await syncBackdrop(next);
       }
-      prefs.set(next);
     }
-
-    await broadcastPromise;
     flashStatus(label);
 
-    const writes: Promise<unknown>[] = [writeJson("/etc/desk/settings.json", next)];
-    if (patch.theme !== undefined) {
-      writes.push(writeJson("/etc/desk/theme.json", { theme: next.theme }));
+    if (patch.theme !== undefined || patch.accent !== undefined || patch.arTint !== undefined) {
+      const themePayload: Record<string, unknown> = {
+        version: 1,
+        theme: next.theme,
+        accent: next.accent,
+        arTint: next.arTint,
+      };
+      if (next.theme === "ar-green") {
+        themePayload.arColor = next.arTint;
+      }
+      await writeJson("/etc/desk/theme.json", themePayload);
+      const scheme = next.theme === "apple-light" ? "light" : "dark";
+      await host
+        .call("ewok.theme.set", {
+          theme: next.theme,
+          accent: next.accent,
+          arTint: next.arTint,
+          colorScheme: scheme,
+        })
+        .catch(() => {});
     }
-    await Promise.all(writes);
+    if (Object.keys(patch).length > 0) {
+      await writeJson("/tmp/desk-settings.json", next);
+      await writeJson("/etc/desk/settings.json", next);
+    }
+    await broadcastPromise;
+    if (leavingGlass) {
+      await syncBackdrop(next);
+    }
   };
 
   const selectResolution = async (width: number, height: number) => {
-    const cur = displayInfo();
-    if (cur.width === width && cur.height === height) return;
-    if (switchingRes() !== null) return;
-    const key = `${width}x${height}`;
-    switchingRes.set(key);
+    const id = `${width}x${height}`;
+    switchingRes.set(id);
+    flashStatus(`Switching to ${width} × ${height}…`);
     try {
       const res = (await host.call("ewok.display.setMode", { width, height })) as {
         ok?: boolean;
-        display?: DisplayInfo;
         error?: string;
+        width?: number;
+        height?: number;
+        physicalWidth?: number;
+        physicalHeight?: number;
+        scale?: number;
       };
       if (res?.ok) {
-        if (res.display) displayInfo.set(res.display);
-        else displayInfo.set({ ...cur, width, height });
+        displayInfo.set({
+          ...displayInfo(),
+          width: res.width ?? width,
+          height: res.height ?? height,
+          physicalWidth: res.physicalWidth ?? width,
+          physicalHeight: res.physicalHeight ?? height,
+          scale: res.scale ?? displayInfo().scale ?? 1,
+        });
+        await writeJson("/etc/display.json", { width, height });
         flashStatus(`Display: ${width} × ${height}`);
       } else {
-        flashStatus(res?.error ?? "Mode switch failed");
+        flashStatus(res?.error ? `Mode failed: ${res.error}` : "Mode switch failed");
       }
     } catch {
-      flashStatus("Mode switch failed");
+      flashStatus("Mode switch unavailable");
     } finally {
       switchingRes.set(null);
     }
   };
 
-  const selectFont = async (fontName: string) => {
-    const cur = fontsCfg();
+  const selectFont = async (name: string) => {
     const next: FontsConfig = {
-      version: cur.version ?? 1,
-      default: fontName,
-      roles: { ...(cur.roles ?? {}), default: fontName, ui: fontName, mono: fontName, title: fontName },
-      families: cur.families ?? [],
+      ...(fontsCfg().families ? fontsCfg() : { version: 1 }),
+      default: name,
     };
     fontsCfg.set(next);
     await writeJson("/etc/desk/fonts.json", next);
-    flashStatus(`Font: ${fontName}`);
+    flashStatus(`Font: ${name} (new apps)`);
+  };
+
+  const switchShellMode = async (mode: "desktop" | "mobile") => {
+    if (switchingShell() || shellMode() === mode) return;
+    const target = mode === "mobile" ? "/apps/desktop-mobile" : "/apps/desktop";
+    switchingShell.set(true);
+    flashStatus(mode === "mobile" ? "Switching to Mobile / Pad…" : "Switching to Desktop…");
+    try {
+      const res = (await host.call("ewok.session.switchShell", { mode, shell: target })) as {
+        ok?: boolean;
+        mode?: string;
+        error?: string;
+      };
+      if (res?.ok) {
+        shellMode.set(mode);
+        flashStatus(mode === "mobile" ? "Mobile / Pad mode active" : "Desktop mode active");
+      } else {
+        flashStatus(res?.error ? `Switch failed: ${res.error}` : "Switch failed");
+      }
+    } catch {
+      flashStatus("Shell switch unavailable");
+    } finally {
+      switchingShell.set(false);
+    }
   };
 
   const launchApp = async (path: string, args: string[]) => {
-    try {
-      await host.call("ewok.sys.launch", { path, args });
-    } catch {}
+    flashStatus(`Launching ${path.split("/").pop()}…`);
+    await host.call("ewok.sys.launch", { path, args }).catch(() => {});
   };
 
-  host.on("ewok.connected", (ev: unknown) => {
-    const d = (ev as { display?: DisplayInfo } | null)?.display;
-    if (d && typeof d.width === "number" && typeof d.height === "number") {
-      displayInfo.set(d);
+  host.on("ewok.session.changed", (ev: unknown) => {
+    const data = ev as { mode?: string } | null;
+    if (data?.mode === "desktop" || data?.mode === "mobile") {
+      shellMode.set(data.mode);
     }
+  });
+
+  // Sync external changes (e.g. Wi-Fi / Bluetooth / Theme toggled from Control Center).
+  host.on("ewok.settings.changed", (ev: unknown) => {
+    const data = ev as Partial<SystemPrefs> | null;
+    if (!data || typeof data !== "object") return;
+    prefs.set({ ...prefs(), ...data });
   });
 
   setTimeout(() => {
     void (async () => {
       await ensureSelfWinId();
-      await host
-        .call("ewok.window.setSizeHints", {
-          minW: 640,
-          minH: 440,
-          maxW: 1600,
-          maxH: 1100,
-          stepW: 2,
-          stepH: 2,
-        })
-        .catch(() => {});
-      const [themeFile, savedSettings, liveSettings, shellCfg, disp, gpu, fonts] = await Promise.all([
-        readJson<{ theme?: string }>("/etc/desk/theme.json"),
-        readJson<Partial<SystemPrefs>>("/etc/desk/settings.json"),
-        readJson<Partial<SystemPrefs>>("/tmp/desk-settings.json"),
-        readJson<{ desktop?: { title?: string; subtitle?: string } }>("/etc/desk/shell.json"),
-        host.call("ewok.display.info", {}).catch(() => ({})) as Promise<DisplayInfo>,
-        host.call("ewok.gpu.info", {}).catch(() => ({})) as Promise<GpuInfo>,
-        readJson<FontsConfig>("/etc/desk/fonts.json"),
-      ]);
+      const [savedSettings, liveSettings, shellCfg, themeFile, disp, gpu, fonts, sess] =
+        await Promise.all([
+          readJson<Partial<SystemPrefs>>("/etc/desk/settings.json"),
+          readJson<Partial<SystemPrefs>>("/tmp/desk-settings.json"),
+          readJson<{ desktop?: { title?: string; subtitle?: string } }>("/etc/desk/shell.json"),
+          readJson<{ theme?: string }>("/etc/desk/theme.json"),
+          host.call("ewok.display.info", {}).catch(() => null) as Promise<DisplayInfo | null>,
+          host.call("ewok.gpu.info", {}).catch(() => null) as Promise<GpuInfo | null>,
+          readJson<FontsConfig>("/etc/desk/fonts.json"),
+          host.call("ewok.session.info", {}).catch(() => null) as Promise<{
+            ok?: boolean;
+            mode?: string;
+          } | null>,
+        ]);
       const loaded: SystemPrefs = {
         ...DEFAULT_PREFS,
         ...(shellCfg?.desktop?.title ? { desktopTitle: shellCfg.desktop.title } : {}),
@@ -228,168 +398,473 @@ function App() {
       if (disp) displayInfo.set(disp);
       if (gpu) gpuInfo.set(gpu);
       if (fonts) fontsCfg.set(fonts);
+      if (sess?.mode === "desktop" || sess?.mode === "mobile") {
+        shellMode.set(sess.mode);
+      }
     })();
   }, 30);
 
-  return (
-    <View style={{ flex: 1, width: "100%", height: "100%", flexDirection: "column" }}>
-      {() => {
-        const p = prefs();
-        const ui = paletteFor(p.theme, p.accent, p.glassTint);
-        const curSection = section();
-        const curDisplay = displayInfo();
-        const curGpu = gpuInfo();
-        const curFonts = fontsCfg();
-        const curSwitching = switchingRes();
-        const activeTitle = SECTIONS.find((s) => s.id === curSection)?.label ?? "Settings";
+  const ui = () => paletteFor(prefs().theme, prefs().accent, prefs().glassTint);
+  const isCompact = () => vp.width() < 680;
+  const sidebarW = () => (vp.width() < 920 ? 194 : 210);
 
+  const summaryFor = (id: SectionId): string => {
+    const p = prefs();
+    if (id === "wifi") return p.wifiEnabled !== false ? p.wifiNetwork || "Connected" : "Off";
+    if (id === "bluetooth") return p.bluetoothEnabled !== false ? "On" : "Off";
+    if (id === "appearance") return THEMES.find((t) => t.id === p.theme)?.label ?? "Dark";
+    if (id === "wallpaper") return wallpaperById(p.wallpaperPreset)?.label ?? "Photo";
+    if (id === "dock") return shellMode() === "desktop" ? "Desktop" : "Mobile";
+    if (id === "display") {
+      const d = displayInfo();
+      const w = d.physicalWidth ?? d.width;
+      const h = d.physicalHeight ?? d.height;
+      return w && h ? `${w}×${h}` : "";
+    }
+    if (id === "about") return "EwokOS 1.3";
+    return "";
+  };
+
+  const renderDetailContent = (curSection: SectionId) => {
+    if (curSection === "wallpaper") {
+      return (
+        <WallpaperPane
+          ui={ui}
+          p={prefs}
+          compact={isCompact}
+          onApply={(patch, label) => void applyPrefs(patch, label)}
+          onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
+        />
+      );
+    }
+    return () => {
+      const p = prefs();
+      const curUi = ui();
+      const compact = isCompact();
+      if (curSection === "wifi") {
         return (
+          <WifiPane
+            ui={curUi}
+            p={p}
+            compact={compact}
+            onApply={(patch, label) => void applyPrefs(patch, label)}
+          />
+        );
+      }
+      if (curSection === "bluetooth") {
+        return (
+          <BluetoothPane
+            ui={curUi}
+            p={p}
+            compact={compact}
+            onApply={(patch, label) => void applyPrefs(patch, label)}
+          />
+        );
+      }
+      if (curSection === "appearance") {
+        return (
+          <AppearancePane
+            ui={curUi}
+            p={p}
+            compact={compact}
+            onApply={(patch, label) => void applyPrefs(patch, label)}
+            onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
+          />
+        );
+      }
+      if (curSection === "dock") {
+        return (
+          <DockPane
+            ui={curUi}
+            p={p}
+            compact={compact}
+            shellMode={shellMode()}
+            switchingShell={switchingShell()}
+            onSwitchShell={(mode) => void switchShellMode(mode)}
+            onApply={(patch, label) => void applyPrefs(patch, label)}
+            onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
+          />
+        );
+      }
+      if (curSection === "display") {
+        return (
+          <DisplayPane
+            ui={curUi}
+            display={displayInfo()}
+            gpu={gpuInfo()}
+            fonts={fontsCfg()}
+            switchingRes={switchingRes()}
+            onSelectResolution={(w, h) => void selectResolution(w, h)}
+            onSelectFont={(name) => void selectFont(name)}
+          />
+        );
+      }
+      if (curSection === "about") {
+        return (
+          <AboutPane
+            ui={curUi}
+            display={displayInfo()}
+            gpu={gpuInfo()}
+            shellMode={shellMode()}
+            compact={compact}
+          />
+        );
+      }
+      return <GeneralPane ui={curUi} onLaunch={(path, args) => void launchApp(path, args)} />;
+    };
+  };
+
+  return (
+    <View
+      onLayout={vp.onLayout}
+      style={{ flex: 1, width: "100%", height: "100%", flexDirection: "column" }}
+    >
+      <View
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          backgroundColor: ui().bg,
+          flexDirection: "column",
+          overflow: "hidden",
+        }}
+      >
+        {/* Compact iPhone / Narrow Mode: Authentic iOS Grouped List + Slide-In Drill-Down */}
+        <If when={isCompact()}>
           <View
             style={{
               flex: 1,
               width: "100%",
-              height: "100%",
-              backgroundColor: ui.bg,
-              flexDirection: "column",
+              position: "relative",
               overflow: "hidden",
             }}
+            onMouseMove={(ev?: SwipeBackEvent) => onDetailPointerMove(ev)}
+            onMouseUp={() => onDetailPointerUp()}
           >
-            {/* Body: Sidebar + Scrollable Detail Pane (deskd draws the unified native window frame) */}
-            <View style={{ flex: 1, flexDirection: "row", overflow: "hidden" }}>
-              {/* Left Sidebar */}
-              <View
-                style={{
-                  width: 200,
-                  height: "100%",
-                  backgroundColor: ui.sidebar,
-                  borderRightWidth: 1,
-                  borderColor: ui.hairline,
-                  paddingVertical: 14,
-                  paddingHorizontal: 10,
-                  flexDirection: "column",
-                  justifyContent: "space-between",
-                }}
-              >
-                <View style={{ flexDirection: "column", gap: 4 }}>
-                  <Text
+            {/* Layer 1: Root iOS Settings Grouped List */}
+            <View
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                backgroundColor: ui().bg,
+                opacity: slideProgress() >= 0.999 ? 0 : 1,
+                pointerEvents: compactDetail() !== null ? "none" : "auto",
+                transform: [{ translateX: Math.round(-slideProgress() * vp.width() * 0.28) }],
+              }}
+            >
+              <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 20 }}>
+                <View style={{ paddingTop: 6, paddingHorizontal: 4, gap: 2 }}>
+                  <Text style={{ fontSize: 30, fontWeight: "700", color: ui().text }}>
+                    Settings
+                  </Text>
+                </View>
+
+                {SECTION_GROUPS.map((group) => (
+                  <View
+                    key={group.id}
                     style={{
-                      fontSize: 13,
-                      fontWeight: "600",
-                      color: ui.muted,
-                      paddingHorizontal: 12,
-                      marginBottom: 8,
+                      backgroundColor: ui().card,
+                      borderRadius: 13,
+                      borderWidth: 1,
+                      borderColor: ui().hairline,
+                      overflow: "hidden",
                     }}
                   >
-                    SYSTEM SETTINGS
-                  </Text>
-                  {SECTIONS.map((s) => {
-                    const active = curSection === s.id;
-                    return (
+                    {group.items.map((item, idx) => (
                       <Button
-                        key={s.id}
-                        onPress={() => section.set(s.id)}
-                        hoverStyle={{ backgroundColor: active ? ui.accent : ui.rowHover }}
+                        key={item.id}
+                        onPress={() => pushCompactSection(item.id)}
+                        hoverStyle={{ backgroundColor: ui().rowHover }}
                         style={{
-                          height: 44,
-                          paddingHorizontal: 12,
-                          borderRadius: 9,
-                          backgroundColor: active ? ui.accent : "transparent",
+                          minHeight: 50,
+                          paddingHorizontal: 14,
+                          paddingVertical: 10,
                           flexDirection: "row",
                           alignItems: "center",
+                          justifyContent: "space-between",
+                          borderBottomWidth: idx < group.items.length - 1 ? 1 : 0,
+                          borderColor: ui().hairline,
+                          backgroundColor: "transparent",
                           gap: 12,
                         }}
                       >
-                        <Image src={NAV_ICONS[s.id]} style={{ width: 26, height: 26 }} />
-                        <Text
-                          style={{
-                            fontSize: 15,
-                            fontWeight: active ? "600" : "400",
-                            color: active ? "#ffffff" : ui.text,
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
+                          <Image
+                            src={ui().isPixel ? NAV_ICONS_GREEN[item.id] : NAV_ICONS[item.id]}
+                            style={{ width: 28, height: 28, flexShrink: 0 }}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{ fontSize: 16, fontWeight: "400", color: ui().text }}
+                          >
+                            {item.label}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {() => {
+                            const val = summaryFor(item.id);
+                            return val ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{ fontSize: 14, color: ui().secondary }}
+                              >
+                                {val}
+                              </Text>
+                            ) : null;
                           }}
-                        >
-                          {s.label}
-                        </Text>
+                          <Text style={{ fontSize: 18, fontWeight: "500", color: ui().muted }}>
+                            ›
+                          </Text>
+                        </View>
                       </Button>
-                    );
-                  })}
-                </View>
+                    ))}
+                  </View>
+                ))}
 
-                <Text style={{ fontSize: 12, color: ui.muted, paddingHorizontal: 12 }}>
-                  EwokOS · Desk v1.2
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: ui().muted,
+                    textAlign: "center",
+                    paddingBottom: 12,
+                  }}
+                >
+                  EwokOS · Desk v1.3
                 </Text>
-              </View>
+              </Scroll>
+            </View>
 
-              {/* Right Responsive Detail Pane */}
-              <View style={{ flex: 1, height: "100%", flexDirection: "column" }}>
-                <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 20 }}>
-                  {curSection === "appearance" ? (
-                    <AppearancePane
-                      ui={ui}
-                      p={p}
-                      onApply={(patch, label) => void applyPrefs(patch, label)}
-                      onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
-                    />
-                  ) : curSection === "wallpaper" ? (
-                    <WallpaperPane
-                      ui={ui}
-                      p={p}
-                      onApply={(patch, label) => void applyPrefs(patch, label)}
-                      onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
-                    />
-                  ) : curSection === "dock" ? (
-                    <DockPane
-                      ui={ui}
-                      p={p}
-                      onApply={(patch, label) => void applyPrefs(patch, label)}
-                      onReset={() => void applyPrefs(DEFAULT_PREFS, "Reset to defaults")}
-                    />
-                  ) : curSection === "display" ? (
-                    <DisplayPane
-                      ui={ui}
-                      display={curDisplay}
-                      gpu={curGpu}
-                      fonts={curFonts}
-                      switchingRes={curSwitching}
-                      onSelectResolution={(w, h) => void selectResolution(w, h)}
-                      onSelectFont={(name) => void selectFont(name)}
-                    />
-                  ) : (
-                    <GeneralPane ui={ui} onLaunch={(path, args) => void launchApp(path, args)} />
-                  )}
-                </Scroll>
-
-                {/* Subtle Bottom Status Strip */}
+            {/* Layer 2: Pushed Secondary Detail Screen (slides in from right) */}
+            <If when={compactDetail() !== null}>
+              <View
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  backgroundColor: ui().bg,
+                  flexDirection: "column",
+                  boxShadow: "-8 0 24 rgba(0, 0, 0, 0.35)",
+                  transform: [{ translateX: Math.round((1 - slideProgress()) * vp.width()) }],
+                }}
+                onPressDown={(ev?: SwipeBackEvent) => onDetailPointerDown(ev)}
+                onPressUp={() => onDetailPointerUp()}
+              >
+                {/* iOS Navigation Bar with ‹ Settings back button */}
                 <View
                   style={{
-                    height: 36,
-                    paddingHorizontal: 18,
-                    borderTopWidth: 1,
-                    borderColor: ui.hairline,
-                    backgroundColor: ui.isGlass ? "#0B101C55" : "transparent",
+                    height: 50,
+                    paddingHorizontal: 10,
+                    backgroundColor: ui().sidebar,
+                    borderBottomWidth: 1,
+                    borderColor: ui().hairline,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
                   }}
                 >
-                  <Text style={{ fontSize: 12, color: ui.muted }}>
-                    {ui.isGlass
-                      ? `${activeTitle} · PRISM GLASS (${p.glassStyle ?? "acrylic"}, ${p.glassRadius ?? 18}px blur)`
-                      : `${activeTitle} · Saved to /etc/desk/`}
+                  <Button
+                    onPress={popCompactSection}
+                    hoverStyle={{ backgroundColor: ui().rowHover }}
+                    style={{
+                      height: 36,
+                      paddingHorizontal: 8,
+                      borderRadius: 8,
+                      backgroundColor: "transparent",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ fontSize: 22, fontWeight: "500", color: ui().accent }}>‹</Text>
+                    <Text style={{ fontSize: 16, fontWeight: "500", color: ui().accent }}>
+                      Settings
+                    </Text>
+                  </Button>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      textAlign: "center",
+                      fontSize: 16,
+                      fontWeight: "600",
+                      color: ui().text,
+                    }}
+                  >
+                    {() =>
+                      SECTIONS.find((s) => s.id === (compactDetail() ?? section()))?.label ??
+                      "Settings"
+                    }
+                  </Text>
+                  <View style={{ width: 82 }} />
+                </View>
+
+                <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 14 }}>
+                  {() => renderDetailContent(compactDetail() ?? section())}
+                </Scroll>
+
+                {/* Subtle Bottom Status Strip */}
+                <View
+                  style={{
+                    height: 34,
+                    paddingHorizontal: 14,
+                    borderTopWidth: 1,
+                    borderColor: ui().hairline,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text numberOfLines={1} style={{ fontSize: 12, color: ui().muted }}>
+                    {() => {
+                      const curUi = ui();
+                      const p = prefs();
+                      const activeTitle =
+                        SECTIONS.find((s) => s.id === (compactDetail() ?? section()))?.label ??
+                        "Settings";
+                      return curUi.isPixel
+                        ? `${activeTitle} · AR HUD (${(p.arTint ?? "#00FF00").toUpperCase()})`
+                        : `${activeTitle} · Saved to /etc/desk/`;
+                    }}
                   </Text>
                   {() => {
                     const msg = statusMsg();
                     return msg ? (
-                      <Text style={{ fontSize: 12, fontWeight: "600", color: ui.accent }}>
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: ui().accent }}>
                         {msg}
                       </Text>
                     ) : null;
                   }}
                 </View>
               </View>
+            </If>
+          </View>
+        </If>
+
+        {/* Wide iPad / Desktop Mode: Grouped Sidebar + Scrollable Detail Split View */}
+        <If when={!isCompact()}>
+          <View style={{ flex: 1, flexDirection: "row", overflow: "hidden" }}>
+            <View
+              style={{
+                width: sidebarW(),
+                height: "100%",
+                backgroundColor: ui().sidebar,
+                borderRightWidth: 1,
+                borderColor: ui().hairline,
+                paddingVertical: 14,
+                paddingHorizontal: 10,
+                flexDirection: "column",
+                justifyContent: "space-between",
+              }}
+            >
+              <Scroll scrollbar={false} style={{ flex: 1 }}>
+                <View style={{ flexDirection: "column", gap: 14 }}>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: ui().muted,
+                      paddingHorizontal: 12,
+                    }}
+                  >
+                    SYSTEM SETTINGS
+                  </Text>
+
+                  {SECTION_GROUPS.map((group) => (
+                    <View key={group.id} style={{ flexDirection: "column", gap: 3 }}>
+                      {group.items.map((s) => (
+                        <Button
+                          key={s.id}
+                          onPress={() => section.set(s.id)}
+                          hoverStyle={{
+                            backgroundColor: section() === s.id ? ui().accent : ui().rowHover,
+                          }}
+                          style={{
+                            height: 40,
+                            paddingHorizontal: 10,
+                            borderRadius: 9,
+                            backgroundColor: section() === s.id ? ui().accent : "transparent",
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 11,
+                          }}
+                        >
+                          <Image
+                            src={ui().isPixel ? NAV_ICONS_GREEN[s.id] : NAV_ICONS[s.id]}
+                            style={{ width: 24, height: 24 }}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 14,
+                              fontWeight: section() === s.id ? "600" : "400",
+                              color: section() === s.id ? ui().onAccent : ui().text,
+                            }}
+                          >
+                            {s.label}
+                          </Text>
+                        </Button>
+                      ))}
+                    </View>
+                  ))}
+                </View>
+              </Scroll>
+
+              <Text style={{ fontSize: 12, color: ui().muted, paddingHorizontal: 12, paddingTop: 8 }}>
+                EwokOS · Desk v1.3
+              </Text>
+            </View>
+
+            {/* Right Responsive Detail Pane */}
+            <View style={{ flex: 1, minWidth: 0, height: "100%", flexDirection: "column" }}>
+              <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 20 }}>
+                {() => renderDetailContent(section())}
+              </Scroll>
+
+              {/* Subtle Bottom Status Strip */}
+              <View
+                style={{
+                  height: 36,
+                  paddingHorizontal: 18,
+                  borderTopWidth: 1,
+                  borderColor: ui().hairline,
+                  backgroundColor: ui().isGlass ? "#0B101C55" : "transparent",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Text style={{ fontSize: 12, color: ui().muted }}>
+                  {() => {
+                    const curUi = ui();
+                    const p = prefs();
+                    const activeTitle =
+                      SECTIONS.find((s) => s.id === section())?.label ?? "Settings";
+                    return curUi.isGlass
+                      ? `${activeTitle} · PRISM GLASS (${p.glassStyle ?? "acrylic"}, ${p.glassRadius ?? 18}px blur)`
+                      : curUi.isPixel
+                        ? `${activeTitle} · AR HUD (${(p.arTint ?? "#00FF00").toUpperCase()})`
+                        : `${activeTitle} · Saved to /etc/desk/`;
+                  }}
+                </Text>
+                {() => {
+                  const msg = statusMsg();
+                  return msg ? (
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: ui().accent }}>
+                      {msg}
+                    </Text>
+                  ) : null;
+                }}
+              </View>
             </View>
           </View>
-        );
-      }}
+        </If>
+      </View>
     </View>
   );
 }
@@ -398,10 +873,9 @@ mount(() => (
   <Window
     id="main"
     title="System Settings"
-    transparent
-    defaultPosition="center"
     defaultSize={{ width: 820, height: 520 }}
+    minSize={{ width: 320, height: 420 }}
   >
-    {App}
+    <App />
   </Window>
 ));

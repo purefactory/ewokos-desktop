@@ -1,0 +1,19 @@
+{
+  "manifestVersion": 1,
+  "id": "com.ewokos.desktop-mobile",
+  "shortId": "desktop-mobile",
+  "name": "EwokOS Mobile",
+  "role": "shell",
+  "icon": "ewok",
+  "category": "system",
+  "formFactors": ["mobile", "tablet"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "window": {
+    "title": "EwokOS Mobile"
+  },
+  "capabilities": {
+    "windows": true,
+    "host": ["ewok.*"]
+  }
+}

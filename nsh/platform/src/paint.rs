@@ -40,7 +40,7 @@ pub enum FontRole {
 /// All colors use native EwokOS `0xAARRGGBB` byte order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DrawCmd {
-    /// Push a clip rectangle onto the renderer's clip stack.
+    /// Push a clip rectangle (optionally rounded when `radius > 0`) onto the renderer's clip stack.
     ClipPush {
         /// Left coordinate in surface pixels.
         x: i32,
@@ -50,6 +50,8 @@ pub enum DrawCmd {
         w: i32,
         /// Clip height in pixels.
         h: i32,
+        /// Corner radius in pixels (`0` for sharp rectangular clip).
+        radius: i32,
     },
     /// Pop the most recently pushed clip rectangle.
     ClipPop,
@@ -309,7 +311,7 @@ impl PaintedFrame {
         let end_a = a.len() - suffix;
         for (idx, cmd) in a[..end_a].iter().enumerate() {
             match *cmd {
-                DrawCmd::ClipPush { x, y, w, h } => {
+                DrawCmd::ClipPush { x, y, w, h, .. } => {
                     let r = RectI {
                         x0: x,
                         y0: y,
@@ -352,7 +354,7 @@ impl PaintedFrame {
         let end_b = b.len() - suffix;
         for (idx, cmd) in b[..end_b].iter().enumerate() {
             match *cmd {
-                DrawCmd::ClipPush { x, y, w, h } => {
+                DrawCmd::ClipPush { x, y, w, h, .. } => {
                     let r = RectI {
                         x0: x,
                         y0: y,
@@ -561,25 +563,32 @@ impl<'a> PaintCtx<'a> {
             y1: y + h.max(0),
         };
 
+        let radius = effective_radius(node, w, h);
+
         // Cull subtrees completely outside the current clip when clipping applies.
         let clips_self = node.style.overflow_hidden
             || node.kind == ViewKind::Scroll
             || node.kind == ViewKind::Input
-            || node.style.clip_path().is_some();
+            || node.style.clip_path().is_some()
+            || (node.kind == ViewKind::Image && radius > 0);
 
-        let child_clip = if clips_self {
-            let own = if let Some(cp) = node.style.clip_path() {
-                let (rect, _) = cp.resolve(node.frame.size);
+        let (own_clip_rect, clip_radius) = if let Some(cp) = node.style.clip_path() {
+            let (rect, _) = cp.resolve(node.frame.size);
+            (
                 RectI {
                     x0: (fx + rect.origin.x.0).round() as i32,
                     y0: (fy + rect.origin.y.0).round() as i32,
                     x1: (fx + rect.origin.x.0 + rect.size.width.0).round() as i32,
                     y1: (fy + rect.origin.y.0 + rect.size.height.0).round() as i32,
-                }
-            } else {
-                node_box
-            };
-            clip.intersect(own)
+                },
+                0,
+            )
+        } else {
+            (node_box, radius)
+        };
+
+        let child_clip = if clips_self {
+            clip.intersect(own_clip_rect)
         } else {
             clip
         };
@@ -587,8 +596,6 @@ impl<'a> PaintCtx<'a> {
         if clips_self && child_clip.is_empty() {
             return;
         }
-
-        let radius = effective_radius(node, w, h);
 
         // 1. Outer drop shadows (drawn underneath background & outside clip).
         if w > 0
@@ -652,14 +659,15 @@ impl<'a> PaintCtx<'a> {
             }
         }
 
-        // 3. Push clip rect for children & inner content if required.
+        // 3. Push clip rect (with rounded corners when `clip_radius > 0`) for children & inner content.
         let pushed_clip = clips_self && !child_clip.is_empty();
         if pushed_clip {
             self.push_op(DrawCmd::ClipPush {
-                x: child_clip.x0,
-                y: child_clip.y0,
-                w: child_clip.x1 - child_clip.x0,
-                h: child_clip.y1 - child_clip.y0,
+                x: own_clip_rect.x0,
+                y: own_clip_rect.y0,
+                w: own_clip_rect.x1 - own_clip_rect.x0,
+                h: own_clip_rect.y1 - own_clip_rect.y0,
+                radius: clip_radius,
             });
         }
 

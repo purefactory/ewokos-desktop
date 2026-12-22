@@ -88,6 +88,11 @@ typedef struct {
     uint32_t backdrop_style;
     uint32_t backdrop_radius;
     uint32_t backdrop_tint;
+
+    /* Compositor display output color filter (0=none, 1=mono, 2=duotone) */
+    uint32_t display_color_mode;
+    uint32_t display_color_tint;
+    uint32_t display_color_shadow;
 } dui_app_theme_t;
 
 /* Populate `out` from the currently loaded theme + /etc/desk/settings.json

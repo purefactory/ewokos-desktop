@@ -138,6 +138,16 @@ int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
         uint32_t display_index, uint32_t flags, uint32_t max_w, uint32_t max_h,
         desk_rep_capture_frame_t* out);
 
+/* ---- v1.3 theme RPC, shell WM policy & insets ----------------------------- */
+int32_t desk_set_theme(desk_conn_t* c, uint32_t flags, const char* theme_name,
+        uint32_t color_scheme, uint32_t accent_argb);
+int32_t desk_get_theme(desk_conn_t* c, desk_rep_get_theme_t* out);
+int32_t desk_set_insets(desk_conn_t* c, uint32_t display_index, uint32_t flags,
+        int32_t safe_top, int32_t safe_bottom, int32_t safe_left, int32_t safe_right,
+        int32_t keyboard_height, uint32_t keyboard_anim_ms);
+int32_t desk_set_wm_policy(desk_conn_t* c, uint32_t mode, uint32_t flags,
+        const desk_rect_t* min_target);
+
 /* ---- seat / global grabs -------------------------------------------------- */
 int32_t desk_pointer_grab(desk_conn_t* c, int32_t win_id, bool enable);
 int32_t desk_pointer_lock(desk_conn_t* c, int32_t win_id, bool enable);

@@ -20,6 +20,14 @@ pub mod evt {
     pub const WIN_INFO: u16 = 0x8007;
     /// Display mode/scale/rotation changed.
     pub const DISPLAY_CHANGED: u16 = 0x8008;
+    /// Display power state changed (v1.2).
+    pub const DISPLAY_POWER: u16 = 0x8009;
+    /// System theme / color-scheme / accent changed (v1.2/v1.3).
+    pub const THEME_CHANGED: u16 = 0x800A;
+    /// Dynamic safe-area / software keyboard insets changed (v1.3).
+    pub const INSETS_CHANGED: u16 = 0x800B;
+    /// Window lifecycle state changed (v1.3).
+    pub const WIN_LIFECYCLE: u16 = 0x800C;
 
     /// Pointer entered a window.
     pub const POINTER_ENTER: u16 = 0x8010;
@@ -38,6 +46,97 @@ pub mod evt {
     pub const KEY_RELEASE: u16 = 0x8021;
     /// UTF-8 text input from layout/IME.
     pub const TEXT_INPUT: u16 = 0x8022;
+
+    /// Multi-touch contact pressed.
+    pub const TOUCH_DOWN: u16 = 0x8024;
+    /// Multi-touch contact moved.
+    pub const TOUCH_MOTION: u16 = 0x8025;
+    /// Multi-touch contact lifted.
+    pub const TOUCH_UP: u16 = 0x8026;
+    /// Multi-touch contact cancelled by system gesture grab.
+    pub const TOUCH_CANCEL: u16 = 0x8027;
+    /// Recognised touch gesture (phased in v1.3).
+    pub const GESTURE: u16 = 0x8028;
+}
+
+/// Desk connection HELLO role flags (`libs/protocol/include/desk/protocol.h`).
+pub mod conn_flag {
+    /// Opt in to raw multi-touch events (`DESK_CONN_FLAG_WANT_TOUCH`).
+    pub const WANT_TOUCH: u32 = 1 << 0;
+    /// Privileged Shell/WM role (`DESK_CONN_FLAG_SHELL`).
+    pub const SHELL: u32 = 1 << 1;
+    /// Privileged IME role (`DESK_CONN_FLAG_IME`).
+    pub const IME: u32 = 1 << 2;
+    /// Privileged screen/window capture role (`DESK_CONN_FLAG_CAPTURE`).
+    pub const CAPTURE: u32 = 1 << 3;
+    /// Privileged input injection role (`DESK_CONN_FLAG_INPUT_INJECT`).
+    pub const INPUT_INJECT: u32 = 1 << 4;
+}
+
+/// Desk Protocol v1.3 lifecycle states (`libs/protocol/include/desk/window.h`).
+pub mod lifecycle {
+    /// Foreground & focused.
+    pub const ACTIVE: u32 = 0;
+    /// Visible but unfocused.
+    pub const INACTIVE: u32 = 1;
+    /// Minimized, hidden, or fully occluded.
+    pub const BACKGROUND: u32 = 2;
+    /// Frozen / deeply suspended.
+    pub const SUSPENDED: u32 = 3;
+}
+
+/// Desk Protocol v1.3 WM policies (`libs/protocol/include/desk/window.h`).
+pub mod wm_policy {
+    /// Floating decorated desktop windows.
+    pub const DESKTOP: u32 = 0;
+    /// Full-work-area single-app mobile mode.
+    pub const MOBILE: u32 = 1;
+    /// Fullscreen kiosk mode.
+    pub const KIOSK: u32 = 2;
+
+    /// Strip server-side titlebar decorations.
+    pub const FLAG_STRIP_DECORATIONS: u32 = 1 << 0;
+    /// Suppress implicit desktop menubar reservation.
+    pub const FLAG_NO_IMPLICIT_MENUBAR: u32 = 1 << 1;
+    /// Auto-maximize normal windows to fill work area.
+    pub const FLAG_AUTO_MAXIMIZE: u32 = 1 << 2;
+    /// Honor explicit minimize animation target rect.
+    pub const FLAG_HAS_MIN_TARGET: u32 = 1 << 3;
+}
+
+/// Desk Protocol v1.3 gesture kinds & phases (`libs/protocol/include/desk/input.h`).
+pub mod gesture {
+    /// Single tap.
+    pub const TAP: u32 = 1;
+    /// Double tap.
+    pub const DOUBLE_TAP: u32 = 2;
+    /// Press-and-hold long press.
+    pub const LONG_PRESS: u32 = 3;
+    /// Free swipe.
+    pub const SWIPE: u32 = 4;
+    /// Two-finger pinch zoom.
+    pub const PINCH: u32 = 5;
+    /// Two-finger rotation.
+    pub const ROTATE: u32 = 6;
+    /// Swipe from left display edge.
+    pub const EDGE_SWIPE_LEFT: u32 = 7;
+    /// Swipe from right display edge.
+    pub const EDGE_SWIPE_RIGHT: u32 = 8;
+    /// Swipe from top display edge.
+    pub const EDGE_SWIPE_TOP: u32 = 9;
+    /// Swipe from bottom display edge.
+    pub const EDGE_SWIPE_BOTTOM: u32 = 10;
+
+    /// One-shot discrete gesture (tap, double-tap, long-press).
+    pub const PHASE_DISCRETE: u32 = 0;
+    /// Continuous gesture started.
+    pub const PHASE_BEGIN: u32 = 1;
+    /// Continuous gesture updated.
+    pub const PHASE_UPDATE: u32 = 2;
+    /// Continuous gesture finished cleanly.
+    pub const PHASE_END: u32 = 3;
+    /// Continuous gesture cancelled.
+    pub const PHASE_CANCEL: u32 = 4;
 }
 
 /// Desk window type codes (`libs/protocol/include/desk/window.h`).
@@ -349,6 +448,7 @@ unsafe extern "C" {
     fn ewok_sleep_ms(ms: u32);
 
     fn ewok_desk_connect(dev_path: *const c_char) -> *mut c_void;
+    fn ewok_desk_connect_ex(dev_path: *const c_char, flags: u32) -> *mut c_void;
     fn ewok_desk_disconnect(conn: *mut c_void);
     fn ewok_desk_get_display(
         conn: *mut c_void,
@@ -361,6 +461,55 @@ unsafe extern "C" {
         width: u32,
         height: u32,
     ) -> i32;
+    fn ewok_desk_set_display_config(
+        conn: *mut c_void,
+        index: u32,
+        change_mask: u32,
+        rotation: u32,
+        scale: u32,
+    ) -> i32;
+    fn ewok_desk_set_theme(
+        conn: *mut c_void,
+        flags: u32,
+        color_scheme: u32,
+        accent_argb: u32,
+        theme_name: *const c_char,
+    ) -> i32;
+    fn ewok_desk_get_theme(
+        conn: *mut c_void,
+        out_gen: *mut u32,
+        out_scheme: *mut u32,
+        out_accent: *mut u32,
+        out_name: *mut u8,
+        name_cap: u32,
+    ) -> i32;
+    fn ewok_desk_set_insets(
+        conn: *mut c_void,
+        index: u32,
+        flags: u32,
+        top: i32,
+        bottom: i32,
+        left: i32,
+        right: i32,
+        kb_h: i32,
+        kb_anim_ms: u32,
+    ) -> i32;
+    fn ewok_desk_set_wm_policy(
+        conn: *mut c_void,
+        mode: u32,
+        flags: u32,
+        min_x: i32,
+        min_y: i32,
+        min_w: i32,
+        min_h: i32,
+    ) -> i32;
+    fn ewok_desk_gesture_grab(
+        conn: *mut c_void,
+        kind: u32,
+        fingers: u32,
+        out_grab_id: *mut u32,
+    ) -> i32;
+    fn ewok_desk_gesture_ungrab(conn: *mut c_void, grab_id: u32) -> i32;
     fn ewok_desk_query_gpu(conn: *mut c_void, out: *mut EwokGpuInfo) -> i32;
 
     fn ewok_sub_ctl_create(out_shm_id: *mut i32) -> *mut c_void;
@@ -527,6 +676,8 @@ unsafe extern "C" {
     );
     fn ewok_dui_set_clip(x: i32, y: i32, w: i32, h: i32);
     fn ewok_dui_clear_clip();
+    fn ewok_dui_set_clip_rrect(x: i32, y: i32, w: i32, h: i32, r: i32);
+    fn ewok_dui_clear_clip_rrect();
     fn ewok_dui_fill_rrect(
         pixels: *mut u32,
         w: i32,
@@ -737,7 +888,20 @@ pub struct DeskConn {
 }
 
 impl DeskConn {
-    /// Connects to `/dev/desk` (or `path`), retrying briefly if `deskd` is still starting.
+    /// Connects to `/dev/desk` (or `path`) with explicit `conn_flag::*` flags.
+    pub fn connect_ex(path: &str, flags: u32) -> Option<Self> {
+        let cpath = CString::new(path).ok()?;
+        for _ in 0..40 {
+            let raw = unsafe { ewok_desk_connect_ex(cpath.as_ptr(), flags) };
+            if !raw.is_null() {
+                return Some(Self { raw });
+            }
+            sleep_ms(100);
+        }
+        None
+    }
+
+    /// Connects to `/dev/desk` (or `path`) with full Shell + Capture + InputInject + Touch flags.
     pub fn connect(path: &str) -> Option<Self> {
         let cpath = CString::new(path).ok()?;
         for _ in 0..40 {
@@ -760,6 +924,85 @@ impl DeskConn {
     /// Switches display `index` resolution at runtime via `DESK_REQ_SET_DISPLAY_MODE`.
     pub fn set_display_mode(&self, index: u32, width: u32, height: u32) -> i32 {
         unsafe { ewok_desk_set_display_mode(self.raw, index, width, height) }
+    }
+
+    /// Updates display rotation and/or scale via `DESK_REQ_SET_DISPLAY_CONFIG`.
+    pub fn set_display_config(&self, index: u32, change_mask: u32, rotation: u32, scale: u32) -> i32 {
+        unsafe { ewok_desk_set_display_config(self.raw, index, change_mask, rotation, scale) }
+    }
+
+    /// Updates system theme / color scheme / accent via Desk Protocol v1.3 `SET_THEME`.
+    pub fn set_theme(&self, flags: u32, color_scheme: u32, accent_argb: u32, name: Option<&str>) -> i32 {
+        let cname = name.and_then(|s| CString::new(s).ok());
+        let ptr = cname.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        unsafe { ewok_desk_set_theme(self.raw, flags, color_scheme, accent_argb, ptr) }
+    }
+
+    /// Queries current active theme metadata via Desk Protocol v1.3 `GET_THEME`.
+    pub fn get_theme(&self) -> Option<(u32, u32, u32, String)> {
+        let mut generation = 0u32;
+        let mut scheme = 0u32;
+        let mut accent = 0u32;
+        let mut buf = [0u8; 64];
+        let n = unsafe {
+            ewok_desk_get_theme(
+                self.raw,
+                &mut generation,
+                &mut scheme,
+                &mut accent,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        let name = std::str::from_utf8(&buf[..n as usize]).unwrap_or("").to_string();
+        Some((generation, scheme, accent, name))
+    }
+
+    /// Publishes dynamic safe-area and keyboard insets via `DESK_REQ_SET_INSETS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_insets(
+        &self,
+        index: u32,
+        flags: u32,
+        top: i32,
+        bottom: i32,
+        left: i32,
+        right: i32,
+        kb_h: i32,
+        kb_anim_ms: u32,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_set_insets(self.raw, index, flags, top, bottom, left, right, kb_h, kb_anim_ms)
+        }
+    }
+
+    /// Configures Shell WM policy (`DESKTOP` / `MOBILE` / `KIOSK`) via `SET_WM_POLICY`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_wm_policy(
+        &self,
+        mode: u32,
+        flags: u32,
+        min_x: i32,
+        min_y: i32,
+        min_w: i32,
+        min_h: i32,
+    ) -> i32 {
+        unsafe { ewok_desk_set_wm_policy(self.raw, mode, flags, min_x, min_y, min_w, min_h) }
+    }
+
+    /// Grabs a system-wide touch gesture (Shell only). Returns `Some(grab_id)` on success.
+    pub fn gesture_grab(&self, kind: u32, fingers: u32) -> Option<u32> {
+        let mut gid = 0u32;
+        let rc = unsafe { ewok_desk_gesture_grab(self.raw, kind, fingers, &mut gid) };
+        if rc == 0 { Some(gid) } else { None }
+    }
+
+    /// Releases a previously grabbed gesture id.
+    pub fn gesture_ungrab(&self, grab_id: u32) -> i32 {
+        unsafe { ewok_desk_gesture_ungrab(self.raw, grab_id) }
     }
 
     /// Queries Desk Protocol v1.1 GPU / G2D / Subsurface capabilities.
@@ -1141,9 +1384,19 @@ pub mod dui {
         unsafe { ewok_dui_set_clip(x, y, w, h) };
     }
 
-    /// Clears the active `libdui` clip rectangle.
+    /// Clears the active `libdui` clip rectangle (and any rounded-rect clip).
     pub fn clear_clip() {
         unsafe { ewok_dui_clear_clip() };
+    }
+
+    /// Sets an active anti-aliased rounded-rectangle clip mask.
+    pub fn set_clip_rrect(x: i32, y: i32, w: i32, h: i32, r: i32) {
+        unsafe { ewok_dui_set_clip_rrect(x, y, w, h, r) };
+    }
+
+    /// Clears the active rounded-rectangle clip mask.
+    pub fn clear_clip_rrect() {
+        unsafe { ewok_dui_clear_clip_rrect() };
     }
 
     /// Fills a rounded rectangle.

@@ -1,10 +1,23 @@
 {
+  "manifestVersion": 1,
   "id": "com.ewokos.finder",
+  "shortId": "finder",
   "name": "Finder",
+  "role": "app",
+  "icon": "finder",
+  "category": "utilities",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 10,
+  "pinned": true,
+  "accent": "#2563eb",
   "window": {
     "title": "Finder",
     "width": 1360,
-    "height": 840
+    "height": 840,
+    "minWidth": 360,
+    "minHeight": 260
   },
   "capabilities": {
     "windows": true,

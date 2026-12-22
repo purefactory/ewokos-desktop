@@ -68,10 +68,12 @@ static void test_sizes(void) {
     /* v0.3 */
     CHECK(desk_req_payload_size(DESK_REQ_WIN_REQUEST_CLOSE) == 8);
     CHECK(desk_rep_payload_size(DESK_REQ_WIN_REQUEST_CLOSE) == 0);  /* empty */
-    /* v1.1 Subsurface & GPU query + v1.2 long-term extensions */
-    CHECK(DESK_VERSION == DESK_VERSION_V1_2);
+    /* v1.1 Subsurface & GPU query + v1.2/v1.3 long-term extensions */
+    CHECK(DESK_VERSION == DESK_VERSION_V1_3);
+    CHECK(desk_version_compatible(DESK_VERSION_V1_3, DESK_VERSION_V1_2));
     CHECK(desk_version_compatible(DESK_VERSION_V1_2, DESK_VERSION_V1_1));
     CHECK(desk_version_compatible(DESK_VERSION_V1_2, DESK_VERSION_V1_0));
+    CHECK(desk_version_negotiate(DESK_VERSION_V1_3, DESK_VERSION_V1_2) == DESK_VERSION_V1_2);
     CHECK(desk_version_negotiate(DESK_VERSION_V1_2, DESK_VERSION_V1_0) == DESK_VERSION_V1_0);
     CHECK(desk_req_payload_size(DESK_REQ_SUBSURFACE_CREATE) == 32);
     CHECK(desk_rep_payload_size(DESK_REQ_SUBSURFACE_CREATE) == 8);
@@ -113,6 +115,26 @@ static void test_sizes(void) {
     CHECK(desk_rep_payload_size(DESK_REQ_CAPTURE_FRAME) == 24);
     CHECK(desk_evt_payload_size(DESK_EVT_DISPLAY_POWER) == 16);
     CHECK(desk_evt_payload_size(DESK_EVT_THEME_CHANGED) == 16);
+    /* v1.3 theme RPC, WM policy, phased gestures, insets & lifecycle */
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_THEME_RPC) != 0);
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_WM_POLICY) != 0);
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_GESTURE_PHASES) != 0);
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_INSETS) != 0);
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_APP_LIFECYCLE) != 0);
+    CHECK((DESK_CAP2_ALL_V13 & DESK_CAP2_STRICT_PERMS) != 0);
+    CHECK(desk_req_payload_size(DESK_REQ_SET_THEME) == 80);
+    CHECK(desk_rep_payload_size(DESK_REQ_SET_THEME) == 0);
+    CHECK(desk_req_payload_size(DESK_REQ_GET_THEME) == 8);
+    CHECK(desk_rep_payload_size(DESK_REQ_GET_THEME) == 80);
+    CHECK(desk_req_payload_size(DESK_REQ_SET_INSETS) == 32);
+    CHECK(desk_rep_payload_size(DESK_REQ_SET_INSETS) == 0);
+    CHECK(desk_req_payload_size(DESK_REQ_SET_WM_POLICY) == 32);
+    CHECK(desk_rep_payload_size(DESK_REQ_SET_WM_POLICY) == 0);
+    CHECK(desk_evt_payload_size(DESK_EVT_INSETS_CHANGED) == 32);
+    CHECK(desk_evt_payload_size(DESK_EVT_WIN_LIFECYCLE) == 16);
+    CHECK(desk_gesture_meta_phase(DESK_GESTURE_META(DESK_GESTURE_PHASE_UPDATE, 42)) == DESK_GESTURE_PHASE_UPDATE);
+    CHECK(desk_gesture_meta_grab_id(DESK_GESTURE_META(DESK_GESTURE_PHASE_UPDATE, 42)) == 42u);
+    CHECK(DESK_GESTURE_META(DESK_GESTURE_PHASE_DISCRETE, 7) == 7u);
     CHECK(desk_req_payload_size(0x7FFE) == -1);                 /* unknown */
     CHECK(desk_req_payload_size(DESK_EVT_FRAME_DONE) == -1);    /* not a request */
 
@@ -262,11 +284,12 @@ static void test_validate_replies_and_events(void) {
 }
 
 static void test_version_and_caps(void) {
-    CHECK(DESK_VERSION == 0x00010002u);
+    CHECK(DESK_VERSION == 0x00010003u);
     CHECK(DESK_VERSION_MAJOR_OF(DESK_VERSION) == 1);
-    CHECK(DESK_VERSION_MINOR_OF(DESK_VERSION) == 2);
-    /* future v1.x clients negotiate min minor with v1.2 */
-    CHECK(desk_version_negotiate(DESK_VERSION, 0x00010003u) == 0x00010002u);
+    CHECK(DESK_VERSION_MINOR_OF(DESK_VERSION) == 3);
+    /* future v1.x clients negotiate min minor with v1.3 */
+    CHECK(desk_version_negotiate(DESK_VERSION, 0x00010004u) == 0x00010003u);
+    CHECK(desk_version_negotiate(DESK_VERSION, DESK_VERSION_V1_2) == DESK_VERSION_V1_2);
     CHECK(desk_version_negotiate(DESK_VERSION, DESK_VERSION_V1_1) == DESK_VERSION_V1_1);
     CHECK(desk_version_negotiate(DESK_VERSION, DESK_VERSION_V1_0) == DESK_VERSION_V1_0);
     CHECK(desk_version_negotiate(0x00010003u, 0x00010001u) == 0x00010001u);

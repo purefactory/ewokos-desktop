@@ -4,6 +4,7 @@
 import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createResponsive } from "./shared/responsive";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 function svgUri(inner: string, viewBox = "0 0 24 24"): string {
@@ -62,6 +63,9 @@ interface HigPalette {
   blue: string;
   blueHover: string;
   blueActive: string;
+  onAccent: string;
+  onAccentSub: string;
+  onAccentPill: string;
   folderBlue: string;
   folderFill: string;
   indigo: string;
@@ -83,6 +87,7 @@ interface HigPalette {
 function higFromTokens(t: ThemeTokens): HigPalette {
   const light = t["--is-light"];
   const glass = t["--is-glass"];
+  const mono = t["--is-pixel"];
   const acc = t["--color-accent"];
   return {
     isLight: light,
@@ -108,22 +113,25 @@ function higFromTokens(t: ThemeTokens): HigPalette {
     blue: acc,
     blueHover: acc,
     blueActive: acc,
-    folderBlue: light ? "#007aff" : "#38bdf8",
-    folderFill: light ? "#e3f0ff" : glass ? "#38bdf826" : "#1a334d",
-    indigo: light ? "#5856d6" : "#818cf8",
-    indigoFill: light ? "#ececff" : glass ? "#818cf826" : "#25244a",
-    teal: light ? "#0a84a8" : "#2dd4bf",
-    tealFill: light ? "#e0f5fa" : glass ? "#2dd4bf26" : "#17333b",
-    purple: light ? "#af52de" : "#c084fc",
-    purpleFill: light ? "#f5e8fc" : glass ? "#c084fc26" : "#351e45",
+    onAccent: t["--text-on-accent"],
+    onAccentSub: mono ? "#020A04CC" : "#e8f2ff",
+    onAccentPill: mono ? "#020A0424" : "#ffffff2e",
+    folderBlue: mono ? "#4DFF78" : light ? "#007aff" : "#38bdf8",
+    folderFill: mono ? "#00FF4128" : light ? "#e3f0ff" : glass ? "#38bdf826" : "#1a334d",
+    indigo: mono ? "#2CE85B" : light ? "#5856d6" : "#818cf8",
+    indigoFill: mono ? "#00FF411E" : light ? "#ececff" : glass ? "#818cf826" : "#25244a",
+    teal: mono ? "#6BFF8E" : light ? "#0a84a8" : "#2dd4bf",
+    tealFill: mono ? "#00FF4122" : light ? "#e0f5fa" : glass ? "#2dd4bf26" : "#17333b",
+    purple: mono ? "#1EC448" : light ? "#af52de" : "#c084fc",
+    purpleFill: mono ? "#00FF4118" : light ? "#f5e8fc" : glass ? "#c084fc26" : "#351e45",
     green: t["--color-success"],
-    greenFill: light ? "#e3f6e8" : glass ? "#34d39926" : "#193322",
+    greenFill: mono ? "#00FF4124" : light ? "#e3f6e8" : glass ? "#34d39926" : "#193322",
     orange: t["--color-warning"],
-    orangeFill: light ? "#fff1de" : glass ? "#fbbf2426" : "#3b2a14",
+    orangeFill: mono ? "#80FF9E20" : light ? "#fff1de" : glass ? "#fbbf2426" : "#3b2a14",
     red: t["--color-danger"],
-    redFill: light ? "#ffe6e8" : glass ? "#fb718526" : "#3b1b1a",
-    grayBadge: light ? "#8e8e93" : "#48484a",
-    grayFill: light ? "#eceef2" : glass ? "#ffffff16" : "#2c2c2e",
+    redFill: mono ? "#00CC3624" : light ? "#ffe6e8" : glass ? "#fb718526" : "#3b1b1a",
+    grayBadge: mono ? "#139436" : light ? "#8e8e93" : "#48484a",
+    grayFill: mono ? "#00FF4112" : light ? "#eceef2" : glass ? "#ffffff16" : "#2c2c2e",
   };
 }
 
@@ -385,7 +393,7 @@ function ToolbarIconButton(props: {
         style={{
           width: iconSize,
           height: iconSize,
-          tintColor: props.disabled ? hig.disabledLabel : props.active ? "#ffffff" : hig.label,
+          tintColor: props.disabled ? hig.disabledLabel : props.active ? hig.onAccent : hig.label,
         }}
       />
     </View>
@@ -751,6 +759,23 @@ function FinderApp() {
     onChange: (tok) => applyTokens(tok),
   });
 
+  const vp = createResponsive({
+    defaultWidth: 960,
+    defaultHeight: 580,
+    onChange: (w) => {
+      if (w < 860 && !inspectorUserToggled) {
+        showInspector.set(false);
+      } else if (w >= 920 && !inspectorUserToggled) {
+        showInspector.set(true);
+      }
+    },
+  });
+  let inspectorUserToggled = false;
+  const toggleInspector = () => {
+    inspectorUserToggled = true;
+    showInspector.set(!showInspector());
+  };
+
   if (host.available()) {
     host.on("ewok.connected", () => {
       connected.set(true);
@@ -760,9 +785,17 @@ function FinderApp() {
   loadDir("/", false);
 
   return (
-    <View style={{ flex: 1, width: "100%", height: "100%" }}>
+    <View
+      onLayout={vp.onLayout}
+      style={{ flex: 1, width: "100%", height: "100%" }}
+    >
       {() => {
         void themeRev();
+        const compact = vp.width() < 680;
+        const showKindCol = vp.width() >= 600;
+        const sidebarW = vp.width() < 920 ? 156 : 176;
+        const inspectorW = vp.width() < 920 ? 210 : 236;
+        const fullWidthInspector = compact && showInspector();
         return (
       <View
         onKeyDown={handleKeyDown}
@@ -772,10 +805,11 @@ function FinderApp() {
           backgroundColor: hig.windowBg,
         }}
       >
-        {/* ── Left Source-List Sidebar (macOS Finder HIG) ── */}
+        {/* ── Left Source-List Sidebar (hidden on compact phone screens) ── */}
+        {!compact ? (
         <View
           style={{
-            width: 176,
+            width: sidebarW,
             backgroundColor: hig.sidebarBg,
             borderRightWidth: 1,
             borderRightColor: hig.separator,
@@ -824,7 +858,7 @@ function FinderApp() {
                           width: 34,
                           height: 20,
                           borderRadius: 5,
-                          backgroundColor: active ? "#ffffff2e" : item.fill,
+                          backgroundColor: active ? hig.onAccentPill : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
                         }}
@@ -833,7 +867,7 @@ function FinderApp() {
                           style={{
                             fontSize: 10,
                             fontWeight: "700",
-                            color: active ? "#ffffff" : item.color,
+                            color: active ? hig.onAccent : item.color,
                           }}
                         >
                           {item.badge}
@@ -844,7 +878,7 @@ function FinderApp() {
                         style={{
                           fontSize: 13,
                           fontWeight: active ? "600" : "500",
-                          color: active ? "#ffffff" : hig.label,
+                          color: active ? hig.onAccent : hig.label,
                         }}
                       >
                         {item.label}
@@ -892,7 +926,7 @@ function FinderApp() {
                           width: 34,
                           height: 20,
                           borderRadius: 5,
-                          backgroundColor: active ? "#ffffff2e" : item.fill,
+                          backgroundColor: active ? hig.onAccentPill : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
                         }}
@@ -901,7 +935,7 @@ function FinderApp() {
                           style={{
                             fontSize: 10,
                             fontWeight: "700",
-                            color: active ? "#ffffff" : item.color,
+                            color: active ? hig.onAccent : item.color,
                           }}
                         >
                           {item.badge}
@@ -912,7 +946,7 @@ function FinderApp() {
                         style={{
                           fontSize: 13,
                           fontWeight: active ? "600" : "500",
-                          color: active ? "#ffffff" : hig.label,
+                          color: active ? hig.onAccent : hig.label,
                         }}
                       >
                         {item.label}
@@ -957,59 +991,85 @@ function FinderApp() {
             </Text>
           </View>
         </View>
+        ) : null}
 
         {/* ── Right Content Column (Toolbar + List/Inspector + Path Bar) ── */}
-        <View style={{ flex: 1, flexDirection: "column", backgroundColor: hig.windowBg }}>
-          {/* Unified macOS Toolbar */}
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "column", backgroundColor: hig.windowBg }}>
+          {/* Unified Toolbar (adapts to compact 2-row iOS Files header on phones) */}
           <View
             style={{
-              height: 46,
               backgroundColor: hig.toolbarBg,
               borderBottomWidth: 1,
               borderBottomColor: hig.separator,
-              paddingHorizontal: 12,
-              flexDirection: "row",
-              alignItems: "center",
+              paddingHorizontal: compact ? 10 : 12,
+              paddingVertical: compact ? 8 : 0,
+              height: compact ? undefined : 46,
+              flexDirection: compact ? "column" : "row",
+              alignItems: compact ? "stretch" : "center",
               justifyContent: "space-between",
               gap: 8,
             }}
           >
             {/* Left: Back / Forward / Up SVG Icon Controls + Folder Title */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {() => (
-                <ToolbarIconButton
-                  icon={ICONS.chevronLeft}
-                  size={15}
-                  width={30}
-                  disabled={historyIndex() <= 0}
-                  onPress={goBack}
-                />
-              )}
-              {() => (
-                <ToolbarIconButton
-                  icon={ICONS.chevronRight}
-                  size={15}
-                  width={30}
-                  disabled={historyIndex() + 1 >= history().length}
-                  onPress={goForward}
-                />
-              )}
-              {() => (
-                <ToolbarIconButton
-                  icon={ICONS.arrowUp}
-                  size={15}
-                  width={30}
-                  disabled={currentPath() === "/"}
-                  onPress={goUp}
-                />
-              )}
-              <View style={{ width: 6 }} />
-              <Text style={{ fontSize: 15, fontWeight: "700", color: hig.label }}>
-                {() => folderTitle(currentPath())}
-              </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                {() => (
+                  <ToolbarIconButton
+                    icon={ICONS.chevronLeft}
+                    size={15}
+                    width={30}
+                    disabled={historyIndex() <= 0}
+                    onPress={goBack}
+                  />
+                )}
+                {!compact ? (
+                  () => (
+                    <ToolbarIconButton
+                      icon={ICONS.chevronRight}
+                      size={15}
+                      width={30}
+                      disabled={historyIndex() + 1 >= history().length}
+                      onPress={goForward}
+                    />
+                  )
+                ) : null}
+                {() => (
+                  <ToolbarIconButton
+                    icon={ICONS.arrowUp}
+                    size={15}
+                    width={30}
+                    disabled={currentPath() === "/"}
+                    onPress={goUp}
+                  />
+                )}
+                <View style={{ width: 4 }} />
+                <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "700", color: hig.label, flex: 1 }}>
+                  {() => folderTitle(currentPath())}
+                </Text>
+              </View>
+
+              {compact ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <ToolbarIconButton
+                    icon={ICONS.refresh}
+                    size={15}
+                    width={30}
+                    onPress={() => loadDir(currentPath(), false)}
+                  />
+                  {() => (
+                    <ToolbarIconButton
+                      icon={ICONS.inspector}
+                      size={15}
+                      width={30}
+                      active={showInspector()}
+                      onPress={toggleInspector}
+                    />
+                  )}
+                </View>
+              ) : null}
             </View>
 
-            {/* Right: Search Filter + Refresh + Inspector Toggle */}
+            {/* Right (or Row 2 on compact): Search Filter + Refresh + Inspector Toggle */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Input
                 value={searchQuery()}
@@ -1019,7 +1079,8 @@ function FinderApp() {
                 onBlur={() => searchFocused.set(false)}
                 placeholder="Filter folder..."
                 style={{
-                  width: 176,
+                  flex: compact ? 1 : undefined,
+                  width: compact ? undefined : vp.width() < 920 ? 132 : 176,
                   height: 30,
                   backgroundColor: hig.fieldBg,
                   borderRadius: 6,
@@ -1054,27 +1115,73 @@ function FinderApp() {
                   </View>
                 ) : null
               }
-              <ToolbarIconButton
-                icon={ICONS.refresh}
-                size={15}
-                width={30}
-                onPress={() => loadDir(currentPath(), false)}
-              />
-              {() => (
-                <ToolbarIconButton
-                  icon={ICONS.inspector}
-                  size={15}
-                  width={30}
-                  active={showInspector()}
-                  onPress={() => showInspector.set(!showInspector())}
-                />
-              )}
+              {!compact ? (
+                <>
+                  <ToolbarIconButton
+                    icon={ICONS.refresh}
+                    size={15}
+                    width={30}
+                    onPress={() => loadDir(currentPath(), false)}
+                  />
+                  {() => (
+                    <ToolbarIconButton
+                      icon={ICONS.inspector}
+                      size={15}
+                      width={30}
+                      active={showInspector()}
+                      onPress={toggleInspector}
+                    />
+                  )}
+                </>
+              ) : null}
             </View>
+
+            {/* Compact Phone Quick-Location Chips (replaces left sidebar) */}
+            {compact ? (
+              <Scroll horizontal={true} scrollbar={false} style={{ width: "100%", height: 32 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 8 }}>
+                  {[...getFavorites(), ...getLocations()].map((item) => {
+                    const active = currentPath() === item.path;
+                    return (
+                      <View
+                        key={item.path}
+                        role="button"
+                        onPress={() => {
+                          if (fullWidthInspector) showInspector.set(false);
+                          selectSidebar(item.path);
+                        }}
+                        style={{
+                          paddingHorizontal: 10,
+                          height: 28,
+                          flexShrink: 0,
+                          borderRadius: 14,
+                          backgroundColor: active ? hig.blue : hig.controlBg,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: active ? "600" : "500",
+                            color: active ? hig.onAccent : hig.label,
+                          }}
+                        >
+                          {item.label}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </Scroll>
+            ) : null}
           </View>
 
           {/* Main Split Workspace: File List + Quick Look Inspector */}
           <View style={{ flex: 1, flexDirection: "row", minWidth: 0 }}>
-            {/* ── File List Column ── */}
+            {/* ── File List Column (hidden only when compact full-width Inspector is active) ── */}
+            {!fullWidthInspector ? (
             <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
               {/* Sortable Column Headers */}
               <View
@@ -1105,6 +1212,7 @@ function FinderApp() {
                     ) : null
                   }
                 </View>
+                {showKindCol ? (
                 <View
                   role="button"
                   onPress={() => toggleSort("kind")}
@@ -1122,6 +1230,7 @@ function FinderApp() {
                     ) : null
                   }
                 </View>
+                ) : null}
                 <View
                   role="button"
                   onPress={() => toggleSort("size")}
@@ -1254,7 +1363,7 @@ function FinderApp() {
                                   width: 38,
                                   height: 22,
                                   borderRadius: 5,
-                                  backgroundColor: selected ? "#ffffff2e" : vis.fill,
+                                  backgroundColor: selected ? hig.onAccentPill : vis.fill,
                                   alignItems: "center",
                                   justifyContent: "center",
                                 }}
@@ -1263,7 +1372,7 @@ function FinderApp() {
                                   style={{
                                     fontSize: 10,
                                     fontWeight: "700",
-                                    color: selected ? "#ffffff" : vis.color,
+                                    color: selected ? hig.onAccent : vis.color,
                                   }}
                                 >
                                   {vis.badge}
@@ -1274,7 +1383,7 @@ function FinderApp() {
                                 style={{
                                   fontSize: 13,
                                   fontWeight: selected || entry.kind === "dir" ? "600" : "400",
-                                  color: selected ? "#ffffff" : hig.label,
+                                  color: selected ? hig.onAccent : hig.label,
                                 }}
                               >
                                 {entry.name}
@@ -1282,17 +1391,19 @@ function FinderApp() {
                             </View>
 
                             {/* Kind */}
+                            {showKindCol ? (
                             <View style={{ width: 132 }}>
                               <Text
                                 numberOfLines={1}
                                 style={{
                                   fontSize: 12,
-                                  color: selected ? "#e8f2ff" : hig.secondaryLabel,
+                                  color: selected ? hig.onAccentSub : hig.secondaryLabel,
                                 }}
                               >
                                 {vis.kindLabel}
                               </Text>
                             </View>
+                            ) : null}
 
                             {/* Size */}
                             <View style={{ width: 74, alignItems: "flex-end" }}>
@@ -1300,7 +1411,7 @@ function FinderApp() {
                                 numberOfLines={1}
                                 style={{
                                   fontSize: 12,
-                                  color: selected ? "#e8f2ff" : hig.tertiaryLabel,
+                                  color: selected ? hig.onAccentSub : hig.tertiaryLabel,
                                 }}
                               >
                                 {entry.kind === "dir" ? "--" : formatBytes(entry.size)}
@@ -1314,6 +1425,7 @@ function FinderApp() {
                 }}
               </Scroll>
             </View>
+            ) : null}
 
             {/* ── Right Quick Look / Get Info Inspector Pane ── */}
             {() => {
@@ -1329,9 +1441,10 @@ function FinderApp() {
                 return (
                   <View
                     style={{
-                      width: 236,
+                      width: fullWidthInspector ? undefined : inspectorW,
+                      flex: fullWidthInspector ? 1 : undefined,
                       backgroundColor: hig.inspectorBg,
-                      borderLeftWidth: 1,
+                      borderLeftWidth: fullWidthInspector ? 0 : 1,
                       borderLeftColor: hig.separator,
                       padding: 14,
                       flexDirection: "column",
@@ -1400,9 +1513,10 @@ function FinderApp() {
               return (
                 <View
                   style={{
-                    width: 236,
+                    width: fullWidthInspector ? undefined : inspectorW,
+                    flex: fullWidthInspector ? 1 : undefined,
                     backgroundColor: hig.inspectorBg,
-                    borderLeftWidth: 1,
+                    borderLeftWidth: fullWidthInspector ? 0 : 1,
                     borderLeftColor: hig.separator,
                     padding: 14,
                     flexDirection: "column",
@@ -1454,7 +1568,7 @@ function FinderApp() {
                         hoverStyle={{ backgroundColor: hig.blueHover }}
                         activeStyle={{ backgroundColor: hig.blueActive }}
                       >
-                        <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>
+                        <Text style={{ fontSize: 13, fontWeight: "600", color: hig.onAccent }}>
                           Open App
                         </Text>
                       </View>
@@ -1494,7 +1608,7 @@ function FinderApp() {
                       hoverStyle={{ backgroundColor: hig.blueHover }}
                       activeStyle={{ backgroundColor: hig.blueActive }}
                     >
-                      <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>
+                      <Text style={{ fontSize: 13, fontWeight: "600", color: hig.onAccent }}>
                         Open Folder
                       </Text>
                     </View>
