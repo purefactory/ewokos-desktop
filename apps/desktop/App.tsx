@@ -1,5 +1,5 @@
 // The EwokOS desktop shell, an NSH app like any other: deskd knows nothing
-// of it. init starts `/bin/nsh --daemon --app-id desktop /apps/desktop` at boot
+// of it. Zygote COW-forks `/bin/nsh --shell` (which loads `/apps/desktop`) at boot
 // and this app opens its windows: the desktop (wallpaper), the menu bar,
 // the Dock, and their menus. Another shell (a watch face, a phone home
 // screen) is another app in apps/ started the same way.
@@ -52,7 +52,6 @@ effect(() => {
     readText("/etc/desk/theme.json").catch(() => null),
     readText("/tmp/desk-theme.txt").catch(() => null),
   ]).then(([c, saved, liveSaved, themeFile, themeTxt]) => {
-    config.set(c);
     const base: Record<string, unknown> = {
       desktopTitle: c.desktop.title,
       desktopSubtitle: c.desktop.subtitle,
@@ -78,7 +77,11 @@ effect(() => {
     if (themeTxt?.ok && themeTxt.text?.trim()) {
       base.theme = themeTxt.text.trim();
     }
+    // Apply final merged wallpaper/theme prefs BEFORE setting `config` so the
+    // wallpaper sync effect fires once with the active preset (never decoding
+    // the fallback wallpaper first).
     mergePrefs(base);
+    config.set(c);
   });
 });
 

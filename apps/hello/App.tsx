@@ -5,6 +5,7 @@ import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createResponsive } from "./shared/responsive";
+import { setupAppState } from "./shared/state";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 interface HigPalette {
@@ -296,6 +297,29 @@ function App() {
     "12:00:02  Loaded Sarasa Mono SC TrueType metrics",
     "12:00:02  Compositor ready · libdui v0.2",
   ]);
+
+  setupAppState<{ activeTab?: TabId; count?: number; draft?: string; events?: string[] }>({
+    capture: () => ({
+      activeTab: activeTab(),
+      count: count(),
+      draft: draft(),
+      events: events().slice(0, 20),
+    }),
+    restore: (st) => {
+      if (st.activeTab === "general" || st.activeTab === "controls" || st.activeTab === "about") {
+        activeTab.set(st.activeTab);
+      }
+      if (typeof st.count === "number" && Number.isFinite(st.count)) {
+        count.set(Math.round(st.count));
+      }
+      if (typeof st.draft === "string") {
+        draft.set(st.draft);
+      }
+      if (Array.isArray(st.events) && st.events.length > 0) {
+        events.set(st.events.filter((e): e is string => typeof e === "string").slice(0, 20));
+      }
+    },
+  });
 
   const appendEvent = (msg: string) => {
     const idx = events().length + 1;

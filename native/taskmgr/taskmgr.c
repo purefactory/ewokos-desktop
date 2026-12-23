@@ -127,26 +127,18 @@ typedef struct {
     uint32_t cpu_x10;      /* tenths of a percent, e.g. 125 = 12.5% */
     uint32_t threads;      /* child thread count */
     uint64_t heap_bytes;
+    uint64_t shared_ro_bytes;  /* COW read-only ELF shared with nsh-zygote (not double-counted) */
     uint64_t shm_bytes;
     uint64_t total_bytes;
     proc_kind_t kind;
-    bool is_nsh_app;
-    uint32_t nsh_inst_id;
-    int32_t desk_win_id;
-    uint32_t surfaces;
+    bool is_nsh_user_app;  /* isolated user NSH process (killable via real OS kill) */
     char name[48];
     char cmd[PROC_INFO_MAX_CMD_LEN];
 } row_t;
 
 static inline uint64_t row_key(const row_t* r) {
-    return ((uint64_t)(uint32_t)r->pid << 32) | (uint64_t)r->nsh_inst_id;
+    return (uint64_t)(uint32_t)r->pid;
 }
-
-#define MAX_NSH_TRACK 32
-typedef struct {
-    uint32_t inst_id;
-    uint64_t cpu_us;
-} nsh_cpu_prev_t;
 
 typedef struct {
     uint32_t count;
@@ -219,10 +211,6 @@ typedef struct {
     bool sb_hover;
     int sb_drag_off;
     uint32_t sb_until_ms;
-
-    nsh_cpu_prev_t prev_nsh_cpu[MAX_NSH_TRACK];
-    int prev_nsh_count;
-    uint32_t prev_nsh_ms;
 
     int32_t ptr_x, ptr_y;
     bool dirty;
@@ -486,20 +474,80 @@ static proc_kind_t classify_proc(const procinfo_t* p, const char* base) {
 
 static bool is_protected_proc(const row_t* r, int32_t self_pid) {
     if (r == NULL) return true;
-    if (r->is_nsh_app) {
-        if (strcmp(r->name, "desktop") == 0 || strcmp(r->name, "desktop-mobile") == 0 ||
-                strstr(r->name, ".shell.") != NULL || strcmp(r->name, "shell") == 0 ||
-                r->desk_win_id <= 0)
-            return true;
+    if (r->pid <= 1 || r->pid == self_pid) return true;
+    if (r->is_nsh_user_app)
         return false;
-    }
-    if (r->pid <= 1 || r->pid == self_pid || r->uid < 0) return true;
+    if (r->uid < 0) return true;
     if (strcmp(r->name, "init") == 0 || strcmp(r->name, "deskd") == 0 ||
             strcmp(r->name, "vfsd") == 0 || strcmp(r->name, "cored") == 0 ||
             strcmp(r->name, "deskhold") == 0 || strcmp(r->name, "displayd") == 0 ||
-            strcmp(r->name, "nsh (Runtime)") == 0)
+            strcmp(r->name, "nsh-zygote") == 0 || strcmp(r->name, "nsh-shell") == 0)
         return true;
     return false;
+}
+
+static int32_t read_first_pid(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[64];
+    ssize_t nr = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (nr <= 0) return -1;
+    buf[nr] = 0;
+    long v = strtol(buf, NULL, 10);
+    return (v > 0) ? (int32_t)v : -1;
+}
+
+/* Enrich real isolated `/bin/nsh` OS processes with their registered app id & path. */
+static void enrich_nsh_proc_row(row_t* r, int32_t zygote_pid, int32_t shell_pid) {
+    if (r->pid == zygote_pid) {
+        snprintf(r->name, sizeof(r->name), "nsh-zygote");
+        r->kind = KIND_NSH;
+        return;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/nsh-procs/%d", (int)r->pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (r->pid == shell_pid) {
+            snprintf(r->name, sizeof(r->name), "nsh-shell");
+            r->kind = KIND_NSH;
+        }
+        return;
+    }
+    char buf[384];
+    ssize_t nr = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (nr <= 0)
+        return;
+    buf[nr] = 0;
+    char* nl = strchr(buf, '\n');
+    if (nl != NULL) *nl = 0;
+
+    char* cols[3] = { buf, NULL, NULL };
+    char* t1 = strchr(buf, '\t');
+    if (t1 != NULL) {
+        *t1 = 0;
+        cols[1] = t1 + 1;
+        char* t2 = strchr(cols[1], '\t');
+        if (t2 != NULL) {
+            *t2 = 0;
+            cols[2] = t2 + 1;
+        }
+    }
+    if (cols[0][0] != 0) {
+        const char* short_name = strrchr(cols[0], '.');
+        short_name = (short_name != NULL && short_name[1] != 0) ? (short_name + 1) : cols[0];
+        snprintf(r->name, sizeof(r->name), "%.*s", (int)(sizeof(r->name) - 1), short_name);
+    }
+    if (cols[2] != NULL && cols[2][0] != 0)
+        snprintf(r->cmd, sizeof(r->cmd), "%.*s", (int)(sizeof(r->cmd) - 1), cols[2]);
+    r->kind = KIND_NSH;
+    if (r->pid != shell_pid && strcmp(r->name, "desktop") != 0 &&
+            strcmp(r->name, "desktop-mobile") != 0 &&
+            strstr(cols[0], ".shell.") == NULL) {
+        r->is_nsh_user_app = true;
+    }
 }
 
 /* ---- sorting --------------------------------------------------------------- */
@@ -515,7 +563,6 @@ static int cmp_rows(const void* pa, const void* pb) {
     switch (g_sort_app->sort_col) {
     case SORT_PID:
         d = (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0);
-        if (d == 0) d = (a->nsh_inst_id < b->nsh_inst_id) ? -1 : (a->nsh_inst_id > b->nsh_inst_id ? 1 : 0);
         break;
     case SORT_NAME:  d = strcmp(a->name, b->name); break;
     case SORT_KIND:  d = (int)a->kind - (int)b->kind; break;
@@ -647,6 +694,22 @@ static void sample_system(app_t* a) {
     memset(a->kinds, 0, sizeof(a->kinds));
 
     int out_n = 0;
+    int32_t zygote_pid = read_first_pid("/tmp/nsh.zygote.pid");
+    int32_t shell_pid  = read_first_pid("/tmp/nsh.shell.pid");
+
+    /* Locate nsh-zygote's shared read-only ELF size so COW-forked NSH children
+     * report their true private heap (USS) instead of double-counting the
+     * single physical ~25.8 MiB read-only segment across every child row. */
+    uint64_t zygote_ro_bytes = 0;
+    if (zygote_pid > 0) {
+        for (int i = 0; i < got; i++) {
+            if (raw[i].type == TASK_TYPE_PROC && raw[i].pid == zygote_pid) {
+                zygote_ro_bytes = (uint64_t)raw[i].heap_size;
+                break;
+            }
+        }
+    }
+
     for (int i = 0; i < got; i++) {
         const procinfo_t* p = &raw[i];
         if (p->state == RUNNING || p->state == READY) a->running_count++;
@@ -666,7 +729,15 @@ static void sample_system(app_t* a) {
         r->priority = p->priority;
         r->start_sec = p->start_sec;
         r->uptime_sec = (a->uptime_sec >= p->start_sec) ? (a->uptime_sec - p->start_sec) : 0u;
-        r->heap_bytes = (uint64_t)p->heap_size;
+        uint64_t raw_heap = (uint64_t)p->heap_size;
+        if (zygote_ro_bytes > 0 && p->pid != zygote_pid &&
+                strstr(p->cmd, "--zygote") != NULL) {
+            r->shared_ro_bytes = (raw_heap >= zygote_ro_bytes) ? zygote_ro_bytes : raw_heap;
+            r->heap_bytes = raw_heap - r->shared_ro_bytes;
+        } else {
+            r->shared_ro_bytes = 0;
+            r->heap_bytes = raw_heap;
+        }
         r->shm_bytes = p->shm_size;
         r->total_bytes = r->heap_bytes + r->shm_bytes;
 
@@ -701,148 +772,14 @@ static void sample_system(app_t* a) {
         }
         extract_basename(r->cmd, r->name, sizeof(r->name));
         r->kind = classify_proc(p, r->name);
+        if (r->kind == KIND_NSH || r->pid == zygote_pid || r->pid == shell_pid) {
+            enrich_nsh_proc_row(r, zygote_pid, shell_pid);
+        }
 
         a->kinds[r->kind].count++;
         a->kinds[r->kind].heap_bytes += r->heap_bytes;
         a->kinds[r->kind].shm_bytes += r->shm_bytes;
         a->kinds[r->kind].cpu_x10 += r->cpu_x10;
-    }
-
-    /* Append individual in-process NSH apps exported by /bin/nsh --daemon.
-     * Subtract their attributed Heap/SHM from the host `nsh` row so the table
-     * and C-vs-NSH totals stay 100% accurate with zero double counting. */
-    {
-        int fd = open("/tmp/nsh-apps.tsv", O_RDONLY);
-        if (fd >= 0) {
-            static char tsv[8192];
-            ssize_t nr = read(fd, tsv, sizeof(tsv) - 1);
-            close(fd);
-            if (nr > 0) {
-                tsv[nr] = 0;
-                uint32_t now = now_ms();
-                uint32_t dt_ms = (a->prev_nsh_ms > 0 && now > a->prev_nsh_ms)
-                        ? (now - a->prev_nsh_ms) : 1000u;
-                if (dt_ms < 100u) dt_ms = 100u;
-
-                nsh_cpu_prev_t next_prev[MAX_NSH_TRACK];
-                int next_prev_n = 0;
-                int first_app_idx = out_n;
-                int host_idx = -1;
-                uint64_t sum_app_heap = 0;
-                uint64_t sum_app_shm = 0;
-
-                char* p = tsv;
-                while (*p != 0 && out_n < MAX_ROWS) {
-                    char* nl = strchr(p, '\n');
-                    if (nl != NULL) *nl = 0;
-                    if (*p != 0) {
-                        /* Format: inst\thost_pid\tapp_id\ttitle\tpath\twin_id\tshm\theap\tsurfaces\tuptime\tcpu_us */
-                        char* cols[11];
-                        int nc = 0;
-                        char* q = p;
-                        while (nc < 11) {
-                            cols[nc++] = q;
-                            char* tab = strchr(q, '\t');
-                            if (tab == NULL) break;
-                            *tab = 0;
-                            q = tab + 1;
-                        }
-                        if (nc >= 11) {
-                            uint32_t inst_id = (uint32_t)strtoul(cols[0], NULL, 10);
-                            int32_t host_pid = (int32_t)strtol(cols[1], NULL, 10);
-                            int32_t win_id   = (int32_t)strtol(cols[5], NULL, 10);
-                            uint64_t shm_b   = (uint64_t)strtoull(cols[6], NULL, 10);
-                            uint64_t heap_b  = (uint64_t)strtoull(cols[7], NULL, 10);
-                            uint32_t surfs   = (uint32_t)strtoul(cols[8], NULL, 10);
-                            uint32_t up_s    = (uint32_t)strtoul(cols[9], NULL, 10);
-                            uint64_t cpu_us  = (uint64_t)strtoull(cols[10], NULL, 10);
-
-                            /* Locate the live OS host process row (skip stale TSV if daemon died). */
-                            int hidx = -1;
-                            for (int k = 0; k < first_app_idx; k++) {
-                                if (a->all_rows[k].pid == host_pid && !a->all_rows[k].is_nsh_app) {
-                                    hidx = k;
-                                    break;
-                                }
-                            }
-                            if (hidx >= 0) {
-                                host_idx = hidx;
-                                const row_t* hr = &a->all_rows[hidx];
-                                row_t* r = &a->all_rows[out_n++];
-                                memset(r, 0, sizeof(*r));
-                                r->pid = host_pid;
-                                r->ppid = host_pid;
-                                r->uid = hr->uid;
-                                r->state = RUNNING;
-                                r->core = hr->core;
-                                r->priority = hr->priority;
-                                r->uptime_sec = up_s;
-                                r->heap_bytes = heap_b;
-                                r->shm_bytes = shm_b;
-                                r->total_bytes = heap_b + shm_b;
-                                r->kind = KIND_NSH;
-                                r->is_nsh_app = true;
-                                r->nsh_inst_id = inst_id;
-                                r->desk_win_id = win_id;
-                                r->surfaces = surfs;
-                                snprintf(r->name, sizeof(r->name), "%s", cols[2]);
-                                snprintf(r->cmd, sizeof(r->cmd), "%s", cols[4]);
-
-                                /* Compute live per-app CPU% from cumulative active microseconds. */
-                                uint32_t app_cpu_x10 = 0;
-                                for (int k = 0; k < a->prev_nsh_count; k++) {
-                                    if (a->prev_nsh_cpu[k].inst_id == inst_id &&
-                                            cpu_us >= a->prev_nsh_cpu[k].cpu_us) {
-                                        uint64_t dus = cpu_us - a->prev_nsh_cpu[k].cpu_us;
-                                        app_cpu_x10 = (uint32_t)(dus / (uint64_t)dt_ms);
-                                        if (app_cpu_x10 > 1000u) app_cpu_x10 = 1000u;
-                                        break;
-                                    }
-                                }
-                                r->cpu_x10 = app_cpu_x10;
-                                if (next_prev_n < MAX_NSH_TRACK) {
-                                    next_prev[next_prev_n].inst_id = inst_id;
-                                    next_prev[next_prev_n].cpu_us = cpu_us;
-                                    next_prev_n++;
-                                }
-
-                                sum_app_heap += r->heap_bytes;
-                                sum_app_shm += r->shm_bytes;
-                                /* Count visible NSH rows (memory already accounted on host OS proc). */
-                                a->kinds[KIND_NSH].count++;
-                            }
-                        }
-                    }
-                    if (nl == NULL) break;
-                    p = nl + 1;
-                }
-
-                memcpy(a->prev_nsh_cpu, next_prev, sizeof(nsh_cpu_prev_t) * (size_t)next_prev_n);
-                a->prev_nsh_count = next_prev_n;
-                a->prev_nsh_ms = now;
-
-                if (host_idx >= 0 && out_n > first_app_idx) {
-                    row_t* hr = &a->all_rows[host_idx];
-                    snprintf(hr->name, sizeof(hr->name), "nsh (Runtime)");
-                    /* Keep host + individual apps summing to the exact OS /bin/nsh memory. */
-                    if (sum_app_heap > hr->heap_bytes && sum_app_heap > 0) {
-                        uint64_t avail = hr->heap_bytes;
-                        for (int k = first_app_idx; k < out_n; k++) {
-                            a->all_rows[k].heap_bytes =
-                                    (a->all_rows[k].heap_bytes * avail) / sum_app_heap;
-                            a->all_rows[k].total_bytes =
-                                    a->all_rows[k].heap_bytes + a->all_rows[k].shm_bytes;
-                        }
-                        hr->heap_bytes = 0;
-                    } else {
-                        hr->heap_bytes -= sum_app_heap;
-                    }
-                    hr->shm_bytes = (hr->shm_bytes > sum_app_shm)
-                            ? (hr->shm_bytes - sum_app_shm) : 0;
-                    hr->total_bytes = hr->heap_bytes + hr->shm_bytes;
-                }
-            }
-        }
     }
 
     a->all_count = out_n;
@@ -1418,23 +1355,18 @@ static void draw_app(app_t* a) {
         char cell[64];
         int32_t x0 = tbl_x + 2;
 
-        /* PID (NSH in-process apps show host_pid:inst_id) */
+        /* PID */
         if (col_w[SORT_PID] > 0) {
-            if (r->is_nsh_app)
-                snprintf(cell, sizeof(cell), "%d:%u", (int)r->pid, r->nsh_inst_id);
-            else
-                snprintf(cell, sizeof(cell), "%d", (int)r->pid);
+            snprintf(cell, sizeof(cell), "%d", (int)r->pid);
             draw_text_r(a, 20, x0 + S(4), ry, col_w[SORT_PID] - S(12), a->row_h, cell,
                     is_sel ? COL_TEXT : COL_TEXT_SEC, false);
             x0 += col_w[SORT_PID];
         }
 
-        /* Process name + thread/window badge */
+        /* Process name + thread badge */
         if (col_w[SORT_NAME] > 0) {
             dui_draw_circle_fill(g, x0 + S(14), ry + a->row_h / 2, dot_r, kind_color(r->kind));
-            if (r->is_nsh_app && r->surfaces > 1)
-                snprintf(cell, sizeof(cell), "%s [%uw]", r->name, r->surfaces);
-            else if (r->threads > 0)
+            if (r->threads > 0)
                 snprintf(cell, sizeof(cell), "%s [%ut]", r->name, r->threads);
             else
                 snprintf(cell, sizeof(cell), "%s", r->name);
@@ -1553,17 +1485,10 @@ static void draw_app(app_t* a) {
         draw_text_c(a, 18, pad + S(16), fy + S(12), badge_w, badge_h, kind_label(sel->kind),
                 kind_color(sel->kind), true);
 
-        if (sel->is_nsh_app) {
-            snprintf(line1, sizeof(line1),
-                    "%s  NSH #%u (Host PID %d) · %u win · C%u · %s · Up %s",
-                    sel->name, sel->nsh_inst_id, (int)sel->pid, sel->surfaces,
-                    sel->core, state_label(sel->state), rt);
-        } else {
-            snprintf(line1, sizeof(line1),
-                    "%s  PID %d · PPID %d · UID %d · C%u · %s · Up %s",
-                    sel->name, (int)sel->pid, (int)sel->ppid, (int)sel->uid,
-                    sel->core, state_label(sel->state), rt);
-        }
+        snprintf(line1, sizeof(line1),
+                "%s  PID %d · PPID %d · UID %d · C%u · %s · Up %s",
+                sel->name, (int)sel->pid, (int)sel->ppid, (int)sel->uid,
+                sel->core, state_label(sel->state), rt);
         draw_text_l(a, 21, pad + S(116), fy + S(12), W - 2 * pad - S(440), badge_h, line1, COL_TEXT, true);
 
         snprintf(line1, sizeof(line1), "Total %s (%u.%02u%%)",
@@ -1573,8 +1498,15 @@ static void draw_app(app_t* a) {
         snprintf(line2, sizeof(line2), "Path: %s", sel->cmd);
         draw_text_l(a, 19, pad + S(16), fy + S(52), W - 2 * pad - S(390), S(28), line2, COL_TEXT_SEC, false);
 
-        snprintf(line1, sizeof(line1), "Heap %s · SHM %s", hb, sb);
-        draw_text_r(a, 19, W - pad - S(368), fy + S(52), S(352), S(28), line1, COL_TEXT_SEC, false);
+        if (sel->shared_ro_bytes > 0) {
+            char sro[32];
+            fmt_bytes(sel->shared_ro_bytes, sro, sizeof(sro));
+            snprintf(line1, sizeof(line1), "Private %s · SHM %s · COW RO %s", hb, sb, sro);
+            draw_text_r(a, 19, W - pad - S(490), fy + S(52), S(474), S(28), line1, COL_TEXT_SEC, false);
+        } else {
+            snprintf(line1, sizeof(line1), "Heap %s · SHM %s", hb, sb);
+            draw_text_r(a, 19, W - pad - S(368), fy + S(52), S(352), S(28), line1, COL_TEXT_SEC, false);
+        }
     } else {
         draw_text_l(a, 20, pad + S(16), fy, W - 2 * pad - S(32), foot_h,
                 "Select a process to inspect its path, Heap/SHM breakdown, and controls.",
@@ -1592,7 +1524,7 @@ static void resize_surface(app_t* a, uint32_t nw, uint32_t nh) {
 
     desk_surface_t next;
     memset(&next, 0, sizeof(next));
-    if (desk_surface_create(a->conn, nw, nh, 0u, &next) != DESK_OK)
+    if (desk_surface_create(a->conn, nw, nh, DESK_SURFACE_FLAG_OPAQUE, &next) != DESK_OK)
         return;
     if (desk_win_set_surface(a->conn, a->win_id, next.id) == DESK_OK) {
         desk_surface_destroy(a->conn, &a->surf);
@@ -1683,24 +1615,6 @@ static void handle_click(app_t* a, int32_t lx, int32_t ly) {
         }
         char pname[48];
         snprintf(pname, sizeof(pname), "%s", sel->name);
-        if (sel->is_nsh_app) {
-            uint32_t inst_id = sel->nsh_inst_id;
-            int qfd = open("/tmp/nsh.queue", O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (qfd >= 0) {
-                char qcmd[48];
-                int qlen = snprintf(qcmd, sizeof(qcmd), "close\t%u\n", inst_id);
-                ssize_t nw = write(qfd, qcmd, (size_t)qlen);
-                close(qfd);
-                if (nw == qlen) {
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "Ended NSH app %s (#%u)", pname, inst_id);
-                    set_status(a, msg, COL_GREEN);
-                    return;
-                }
-            }
-            set_status(a, "Failed to close NSH app", COL_RED);
-            return;
-        }
         int32_t pid = sel->pid;
         if (kill(pid, SYS_SIG_KILL) == 0) {
             char msg[96];
@@ -1922,7 +1836,7 @@ int main(void) {
         init_h = (uint32_t)sh;
     }
 
-    int32_t st = desk_surface_create(a.conn, init_w, init_h, 0u, &a.surf);
+    int32_t st = desk_surface_create(a.conn, init_w, init_h, DESK_SURFACE_FLAG_OPAQUE, &a.surf);
     if (st != DESK_OK) {
         fprintf(stderr, "taskmgr: surface_create failed (%d)\n", (int)st);
         desk_disconnect(a.conn);

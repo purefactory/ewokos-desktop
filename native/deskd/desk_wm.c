@@ -9,6 +9,7 @@
 desk_rect_t g_damage[DAMAGE_MAX];
 int g_damage_n;
 bool g_damage_all = true;
+bool g_damage_non_hud = true;
 /* Composed, not yet flushed: a busy display retries them. */
 grect_t g_flush_rects[DAMAGE_MAX];
 uint32_t g_flush_n;
@@ -16,8 +17,39 @@ bool g_flush_all;
 /* A commit waits for its FRAME_DONE even when it damaged nothing visible. */
 bool g_frames_pending;
 
+/* Rolling 1-second frame timestamp ring for live desktop FPS reporting.
+ * Sized to 512 (> 4s at 125 Hz) so queries count exact frames presented
+ * in the last 1,000,000 us without disturbing g_perf counters. */
+#define DESK_FPS_RING_SIZE 512u
+static uint64_t g_fps_ts[DESK_FPS_RING_SIZE];
+static uint32_t g_fps_head = 0u;
+static uint32_t g_fps_count = 0u;
+
+void desk_fps_record_frame(uint64_t now_us) {
+    g_fps_ts[g_fps_head & (DESK_FPS_RING_SIZE - 1u)] = now_us;
+    g_fps_head++;
+    if (g_fps_count < DESK_FPS_RING_SIZE)
+        g_fps_count++;
+}
+
+uint32_t desk_fps_current(void) {
+    uint64_t now = perf_now_us();
+    uint32_t n = g_fps_count;
+    uint32_t fps = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t idx = (g_fps_head - 1u - i) & (DESK_FPS_RING_SIZE - 1u);
+        uint64_t ts = g_fps_ts[idx];
+        if (now >= ts && (now - ts) <= 1000000ull)
+            fps++;
+        else if (now > ts)
+            break;
+    }
+    return fps;
+}
+
 void damage_all(void) {
     g_damage_all = true;
+    g_damage_non_hud = true;
     wake_compositor_locked();
 }
 
@@ -32,7 +64,9 @@ static void rect_union(desk_rect_t* a, const desk_rect_t* b) {
     a->x = x0; a->y = y0; a->w = x1 - x0; a->h = y1 - y0;
 }
 
-void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
+static void damage_rect_impl(int32_t x, int32_t y, int32_t w, int32_t h, bool non_hud) {
+    if (non_hud)
+        g_damage_non_hud = true;
     if (g_damage_all) {
         wake_compositor_locked();
         return;
@@ -64,6 +98,14 @@ void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
     rect_union(&g_damage[0], &r);
     g_damage_n = 1;
     wake_compositor_locked();
+}
+
+void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
+    damage_rect_impl(x, y, w, h, true);
+}
+
+void damage_rect_hud(int32_t x, int32_t y, int32_t w, int32_t h) {
+    damage_rect_impl(x, y, w, h, false);
 }
 
 /* pointer / keyboard state */
@@ -313,6 +355,7 @@ bool conn_ensure_ring(conn_t* c) {
 }
 
 void conn_free_ring(conn_t* c) {
+    desk_ring_writer_destroy(&c->ring_writer);
     if (c->ring != NULL) {
         shmdt(c->ring);
         c->ring = NULL;
@@ -407,11 +450,53 @@ bool conn_can2(const conn_t* c, uint32_t cap2) {
     return (c->caps_hi & cap2) != 0;
 }
 
+/* True when `c` is the exact `/bin/nsh --zygote` child whose `(pid, uuid)` Zygote
+ * wrote to `path` before it let that child run. */
+static bool conn_matches_zygote_id(const conn_t* c, const procinfo_t* info, const char* path) {
+    if (strstr(info->cmd, "--zygote") == NULL)
+        return false;
+    FILE* fp = fopen(path, "r");
+    if (fp == NULL)
+        return false;
+    int32_t pid = 0;
+    unsigned uuid = 0u;
+    int n = fscanf(fp, "%d %u", &pid, &uuid);
+    fclose(fp);
+    return n == 2 && desk_perm_is_trusted_zygote_shell(
+            c->uid, info->cmd, c->main_pid, info->uuid, pid, (uint32_t)uuid);
+}
+
+/* An isolated app gets CAPTURE, and nothing else, when Zygote registered it: a
+ * system app under /apps/ whose nsh.json declares the capture capability. */
+bool conn_has_capture_grant(const conn_t* c) {
+    if (c == NULL || c->uid > 1 || c->main_pid <= 0)
+        return false;
+    procinfo_t info;
+    if (proc_info(c->main_pid, &info) != 0)
+        return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/nsh.capture.d/%d", (int)c->main_pid);
+    return conn_matches_zygote_id(c, &info, path);
+}
+
 bool conn_is_privileged(const conn_t* c) {
     if (c == NULL)
         return false;
-    /* root (0) or sys (1) are trusted system services on EwokOS. */
-    return c->uid <= 1;
+    if (c->uid == 0)
+        return true;
+    if (c->uid > 1 || c->main_pid <= 0)
+        return false;
+    procinfo_t info;
+    if (proc_info(c->main_pid, &info) != 0)
+        return false;
+    if (desk_perm_is_trusted_client(c->uid, info.cmd))
+        return true;
+
+    /* COW-forked `/bin/nsh --zygote` shell authentication: only the exact
+     * `(pid, uuid)` registered in `/tmp/nsh.shell.pid` by `--zygote` is
+     * granted shell privilege; isolated per-app child processes share the same
+     * cmdline but never match and remain strictly unprivileged. */
+    return conn_matches_zygote_id(c, &info, "/tmp/nsh.shell.pid");
 }
 
 void fill_win_info(const win_t* w, desk_win_info_t* info) {
@@ -559,6 +644,8 @@ bool win_is_fully_occluded(const win_t* w) {
         const win_t* o = &g_srv.wins[i];
         if (o == w || !o->used || !o->mapped || o->state == DESK_WIN_STATE_MINIMIZED)
             continue;
+        if (win_is_pending_anim(o))
+            continue;
         if (o->backdrop_style != DESK_BACKDROP_NONE)
             continue;
         if (!desk_anim_is_identity(&o->anim))
@@ -567,7 +654,9 @@ bool win_is_fully_occluded(const win_t* w) {
         if (ol < wl || (ol == wl && o->z <= w->z))
             continue;
         surface_t* os = find_surface(o->surface_id);
-        bool is_opaque = (os != NULL && (os->flags & DESK_SURFACE_FLAG_OPAQUE) != 0);
+        bool is_opaque = (os != NULL)
+            ? ((os->flags & DESK_SURFACE_FLAG_OPAQUE) != 0)
+            : o->detached_opaque;
         if (!is_opaque && o->opaque_count == 0u)
             continue;
         if (is_opaque) {
@@ -585,6 +674,17 @@ bool win_is_fully_occluded(const win_t* w) {
         }
     }
     return false;
+}
+
+/* True while no pixel of an already shown window can reach the screen: it is
+ * minimized, or an opaque window hides it completely. Unlike
+ * win_is_fully_occluded(), a window that is not mapped yet does not count. */
+bool win_is_covered(const win_t* w) {
+    if (w == NULL || !w->used || w->anim.active || win_is_pending_anim(w))
+        return false;
+    if (w->state == DESK_WIN_STATE_MINIMIZED)
+        return true;
+    return w->mapped && win_is_fully_occluded(w);
 }
 
 void update_window_lifecycles(uint32_t reason) {
@@ -861,6 +961,23 @@ void win_emit_state(win_t* w) {
 /* Core state transition. Idempotent (returns without any event when the
  * requested state is already in effect). Returns DESK_OK / DESK_ERR_INVAL. */
 
+void win_start_genie_restore(win_t* w) {
+    if (w == NULL)
+        return;
+    desk_rect_t g_src, g_dst;
+    if (is_decorated(w))
+        win_outer_rect(w, &g_src);
+    else {
+        g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+    }
+    if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
+        g_dst = w->anim.genie_dst;
+    else
+        find_dock_genie_target(w, &g_dst);
+    w->title_snap_key = 0;
+    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
+}
+
 int32_t win_change_state(win_t* w, uint32_t req) {
     if (w == NULL)
         return DESK_ERR_NOSUCH;
@@ -915,6 +1032,8 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         w->prev_state = old;
         w->state = DESK_WIN_STATE_MINIMIZED;
         w->mapped = false;          /* unmapped: no hit test / focus */
+        w->pending_open_anim = false;
+        w->pending_genie_in = false;
         w->epoch++;
         if (had_focus) {
             w->focused = false;
@@ -934,7 +1053,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         return DESK_OK;
     }
 
-    bool animate_zoom = !was_minimized && w->mapped &&
+    bool animate_zoom = !was_minimized && w->mapped && !win_is_pending_anim(w) &&
             (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG);
     desk_rect_t zoom_from = { 0, 0, 0, 0 };
     if (animate_zoom) {
@@ -991,19 +1110,21 @@ int32_t win_change_state(win_t* w, uint32_t req) {
             (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG))
         set_focus(w);
     if (was_minimized && (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_DIALOG)) {
-        desk_rect_t g_src, g_dst;
-        if (is_decorated(w))
-            win_outer_rect(w, &g_src);
-        else {
-            g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+        const surface_t* rs = find_surface(w->surface_id);
+        if (rs != NULL && rs->committed && surface_front_pixels(rs) != NULL) {
+            w->pending_open_anim = false;
+            w->pending_genie_in = false;
+            win_start_genie_restore(w);
+        } else {
+            /* Surface was reclaimed in background (w->surface_id == -1) or not
+             * yet committed: defer the 420 ms Genie timer until the restored
+             * pixels commit so the curve never plays invisibly. */
+            w->pending_open_anim = false;
+            w->pending_genie_in = true;
         }
-        if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
-            g_dst = w->anim.genie_dst;
-        else
-            find_dock_genie_target(w, &g_dst);
-        w->title_snap_key = 0;
-                    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
     }
+    if (was_minimized)
+        update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
     damage_all();
     return DESK_OK;
 }

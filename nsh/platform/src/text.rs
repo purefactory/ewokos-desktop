@@ -8,6 +8,7 @@
 //! size (`8..=128 px`).
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
@@ -98,16 +99,35 @@ struct AdvanceRange {
     advance_units: u16,
 }
 
+/// Build-time pre-generated font metrics stored in `.rodata` so `--zygote`
+/// child processes share one read-only copy via COW and skip per-process
+/// SFNT/skrifa parsing entirely.
+struct BuiltinFontMetrics {
+    sfnt_dir_len: u32,
+    sfnt_dir_hash: u64,
+    units_per_em: f32,
+    ascii_adv: [u16; 128],
+    ranges: &'static [AdvanceRange],
+    ascent_per_px: f32,
+    descent_per_px: f32,
+    leading_per_px: f32,
+    cap_height_per_px: Option<f32>,
+    x_height_per_px: Option<f32>,
+}
+
+include!(concat!(env!("OUT_DIR"), "/builtin_font_metrics.rs"));
+
 /// TrueType metrics handle shared across text measurements.
 ///
 /// Drops the raw TTF/OTF bytes (e.g. 24 MiB for `SarasaMonoSC-Regular.ttf`)
 /// immediately after extracting compact font-unit advances and vertical ratios,
 /// keeping steady-state footprint under ~50 KiB with O(1) ASCII and O(log N)
-/// Unicode lookups.
+/// Unicode lookups. When the target font matches the build-time bundled font,
+/// `ranges` points directly into `.rodata` with zero heap allocation.
 struct FontMetrics {
     units_per_em: f32,
     ascii_adv: [u16; 128],
-    ranges: Vec<AdvanceRange>,
+    ranges: Cow<'static, [AdvanceRange]>,
     ascent_per_px: f32,
     descent_per_px: f32,
     leading_per_px: f32,
@@ -246,7 +266,7 @@ impl FontMetrics {
         Some(Self {
             units_per_em: upem,
             ascii_adv,
-            ranges,
+            ranges: Cow::Owned(ranges),
             ascent_per_px: m_unscaled.ascent / upem,
             descent_per_px: m_unscaled.descent / upem,
             leading_per_px: m_unscaled.leading / upem,
@@ -256,7 +276,64 @@ impl FontMetrics {
         })
     }
 
+    /// Returns `.rodata`-backed pre-generated font metrics directly without
+    /// opening or reading the TTF file. Callers should only invoke this after
+    /// verifying that the on-disk font file matches the bundled font (e.g. via
+    /// a per-boot verified marker in `/tmp`).
+    fn from_builtin_static() -> Option<Self> {
+        let builtin = BUILTIN_FONT_METRICS.as_ref()?;
+        Some(Self {
+            units_per_em: builtin.units_per_em,
+            ascii_adv: builtin.ascii_adv,
+            ranges: Cow::Borrowed(builtin.ranges),
+            ascent_per_px: builtin.ascent_per_px,
+            descent_per_px: builtin.descent_per_px,
+            leading_per_px: builtin.leading_per_px,
+            cap_height_per_px: builtin.cap_height_per_px,
+            x_height_per_px: builtin.x_height_per_px,
+            vertical_cache: RefCell::new([None; 129]),
+        })
+    }
+
+    /// Zero-parse fast path: reads only the SFNT 12-byte header + table
+    /// directory (~332 B in one `read()`, zero `fstat()`), hashes all table
+    /// tags/checksums/offsets/lengths, and returns `.rodata`-backed metrics
+    /// immediately on match (< 0.1 ms, zero heap allocation).
+    fn from_builtin_path(path: &Path) -> Option<Self> {
+        let builtin = BUILTIN_FONT_METRICS.as_ref()?;
+        let expected_len = builtin.sfnt_dir_len as usize;
+        if expected_len < 28 || expected_len > 12 + 128 * 16 {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        let mut buf = [0u8; 12 + 128 * 16];
+        let slice = &mut buf[..expected_len];
+        file.read_exact(slice).ok()?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in slice.iter() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h != builtin.sfnt_dir_hash {
+            return None;
+        }
+        Some(Self {
+            units_per_em: builtin.units_per_em,
+            ascii_adv: builtin.ascii_adv,
+            ranges: Cow::Borrowed(builtin.ranges),
+            ascent_per_px: builtin.ascent_per_px,
+            descent_per_px: builtin.descent_per_px,
+            leading_per_px: builtin.leading_per_px,
+            cap_height_per_px: builtin.cap_height_per_px,
+            x_height_per_px: builtin.x_height_per_px,
+            vertical_cache: RefCell::new([None; 129]),
+        })
+    }
+
     fn from_path(path: &Path) -> Option<Self> {
+        if let Some(metrics) = Self::from_builtin_path(path) {
+            return Some(metrics);
+        }
         if let Some(mini) = read_sfnt_metrics_tables(path)
             && let Some(metrics) = Self::from_bytes(&mini)
         {
@@ -378,11 +455,27 @@ impl EwokTextEngine {
         Self { font }
     }
 
+    /// Creates a text engine directly from the compile-time `.rodata` font
+    /// metrics without touching the filesystem (zero I/O, zero heap allocation).
+    pub fn from_builtin() -> Option<Self> {
+        FontMetrics::from_builtin_static().map(|m| Self {
+            font: Some(Arc::new(m)),
+        })
+    }
+
     /// Creates a text engine from raw TTF/OTF bytes (useful in tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             font: FontMetrics::from_bytes(&bytes).map(Arc::new),
         }
+    }
+
+    /// Returns `true` when metrics are backed directly by `.rodata` pre-generated
+    /// static tables (zero heap allocation, COW-shared across Zygote children).
+    pub fn uses_builtin_metrics(&self) -> bool {
+        self.font
+            .as_ref()
+            .is_some_and(|f| matches!(f.ranges, Cow::Borrowed(_)))
     }
 
     fn discover_default_font() -> Option<PathBuf> {
@@ -909,5 +1002,40 @@ mod tests {
             "first_baseline {first_bl} should match laid line baseline {}",
             line.baseline
         );
+    }
+
+    #[test]
+    fn builtin_font_metrics_match_dynamic_sfnt_parse() {
+        let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/assets/fonts/SarasaMonoSC-Regular.ttf");
+        if !font_path.is_file() {
+            return;
+        }
+        let builtin = FontMetrics::from_builtin_path(&font_path)
+            .expect("bundled font must hit .rodata fast path");
+        assert!(matches!(builtin.ranges, Cow::Borrowed(_)));
+        let mini = read_sfnt_metrics_tables(&font_path).expect("SFNT metrics tables");
+        let dynamic = FontMetrics::from_bytes(&mini).expect("dynamic skrifa parse");
+
+        assert_eq!(builtin.units_per_em.to_bits(), dynamic.units_per_em.to_bits());
+        assert_eq!(builtin.ascii_adv, dynamic.ascii_adv);
+        assert_eq!(builtin.ranges.len(), dynamic.ranges.len());
+        for (a, b) in builtin.ranges.iter().zip(dynamic.ranges.iter()) {
+            assert_eq!((a.start, a.end, a.advance_units), (b.start, b.end, b.advance_units));
+        }
+        assert_eq!(builtin.ascent_per_px.to_bits(), dynamic.ascent_per_px.to_bits());
+        assert_eq!(builtin.descent_per_px.to_bits(), dynamic.descent_per_px.to_bits());
+        assert_eq!(builtin.leading_per_px.to_bits(), dynamic.leading_per_px.to_bits());
+        assert_eq!(
+            builtin.cap_height_per_px.map(f32::to_bits),
+            dynamic.cap_height_per_px.map(f32::to_bits)
+        );
+        assert_eq!(
+            builtin.x_height_per_px.map(f32::to_bits),
+            dynamic.x_height_per_px.map(f32::to_bits)
+        );
+        for ch in ['A', ' ', '0', '中', '文', '—', '★'] {
+            assert_eq!(builtin.advance(ch, 16.0), dynamic.advance(ch, 16.0));
+        }
     }
 }

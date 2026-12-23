@@ -2,10 +2,11 @@
 // Zero-latency reactive transport controls (permanently mounted controls + optimistic state)
 // over Desk Protocol v1.1 Subsurface Swapchain + /dev/audio mixer.
 
-import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
+import { effect, host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createResponsive } from "./shared/responsive";
+import { setBackgroundKeepAlive, setupAppState } from "./shared/state";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const svgUri = (body: string) =>
@@ -394,10 +395,46 @@ function App() {
     onChange: (tok) => ui.set(musicUiFromTokens(tok)),
   });
 
+  let restoredPaused = false;
+  setupAppState<{ currentIdx?: number; visMode?: number; volume?: number; playing?: boolean }>({
+    capture: () => ({
+      currentIdx: currentIdx(),
+      visMode: visMode(),
+      volume: volume(),
+      playing: playing(),
+    }),
+    restore: (st) => {
+      if (typeof st.currentIdx === "number" && st.currentIdx >= 0) {
+        currentIdx.set(Math.floor(st.currentIdx));
+      }
+      if (typeof st.visMode === "number" && st.visMode >= 0) {
+        visMode.set(Math.floor(st.visMode));
+      }
+      if (typeof st.volume === "number" && st.volume >= 0 && st.volume <= 100) {
+        volume.set(Math.round(st.volume));
+      }
+      if (st.playing === false) {
+        playing.set(false);
+        restoredPaused = true;
+      }
+    },
+  });
+
+  effect(() => {
+    setBackgroundKeepAlive(playing());
+  });
+
   setTimeout(() => {
     void (async () => {
       const firstPath = await loadLibrary();
-      await attachSubsurface(firstPath);
+      const list = tracks();
+      const idx = Math.min(Math.max(0, currentIdx()), Math.max(0, list.length - 1));
+      const initialPath = list[idx]?.path ?? firstPath;
+      currentIdx.set(idx);
+      await attachSubsurface(initialPath);
+      if (visMode() !== 0) sendCmd(`mode ${visMode()}`);
+      if (volume() !== 85) sendCmd(`vol ${volume()}`);
+      if (restoredPaused) sendCmd("pause");
       syncSubsurfaceRect(true);
     })();
     setInterval(() => {

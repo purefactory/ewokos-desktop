@@ -15,8 +15,10 @@ use nsh_platform_ewokos::services::ServiceRequest;
 use serde_json::{Value, json};
 
 use crate::desk_ffi::{
-    DeskConn, EwokDisplayInfo, SubCtlShm, gesture, spawn_detached, vfs_list, win_state, wm_policy,
+    DeskConn, EwokDisplayInfo, SubCtlShm, gesture, spawn_detached, vfs_list, win_state, win_type,
+    wm_policy,
 };
+use crate::hibernate;
 use crate::tsx_loader::{discover_apps_registry, load_session_shell};
 
 static NEXT_SUB_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -29,13 +31,6 @@ fn sub_ctl_map() -> &'static Mutex<HashMap<String, SubCtlShm>> {
 /// Actions requested by a service call that must be executed by `MultiAppRuntime`.
 #[derive(Debug, Clone)]
 pub enum RuntimeAction {
-    /// Launch an NSH app in-process inside the unified `/bin/nsh` runtime.
-    LaunchNshApp {
-        /// Directory or entry file path on EwokOS VFS (e.g. `/apps/finder`).
-        target: String,
-        /// Optional override app id.
-        app_id: Option<String>,
-    },
     /// Enable/disable `ewok.wm.windows` event pushes for the calling app.
     SetWmSubscribe {
         /// Whether subscription is enabled.
@@ -79,6 +74,27 @@ pub enum RuntimeAction {
         /// Canonical shell directory path.
         shell: String,
     },
+    /// Forward a privileged display/theme control command from an isolated
+    /// unprivileged app (e.g. System Settings) to the privileged `--shell` process.
+    ForwardShellCommand {
+        /// Structured JSON command executed by `--shell` on its privileged connection.
+        command: Value,
+    },
+    /// Persist serializable UI state in memory on the calling app (flushed to
+    /// ramfs if/when the app enters deep background hibernation).
+    SaveAppState {
+        /// Arbitrary JSON payload (capped at `hibernate::MAX_SNAPSHOT_BYTES`).
+        state: Value,
+    },
+    /// Mark the calling app as actively doing background work (e.g. playing
+    /// audio/video), blocking deep background process hibernation while `true`.
+    SetKeepAlive {
+        /// `true` prevents hibernation; `false` allows hibernation when idle.
+        active: bool,
+    },
+    /// Push an updated `ewok.wm.windows` snapshot to subscribed shell/clients
+    /// (used when a hibernated tombstone is resumed or discarded).
+    RefreshWmWindows,
 }
 
 /// Sends one command line to a Subsurface worker (preferring lock-free SHM).
@@ -114,11 +130,15 @@ pub struct ServiceOutcome {
 }
 
 /// Executes a single `ewok.*` service call locally on EwokOS.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_service(
     desk: &DeskConn,
     display: &EwokDisplayInfo,
     caller_win_id: i32,
     caller_instance_id: u32,
+    caller_is_shell: bool,
+    runtime_is_privileged_shell: bool,
+    caller_saved_state: Option<&Value>,
     req: &ServiceRequest,
 ) -> ServiceOutcome {
     let args = req.call.data();
@@ -186,8 +206,22 @@ pub fn dispatch_service(
                 tflags |= 1 << 2; // DESK_THEME_FLAG_ACCENT
                 accent = argb;
             }
-            if tflags != 0 {
+            if runtime_is_privileged_shell {
                 let _ = desk.set_theme(tflags, scheme, accent, theme_name);
+            } else {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": true, "delegated": true })),
+                    action: Some(RuntimeAction::ForwardShellCommand {
+                        command: json!({
+                            "op": "theme.set",
+                            "flags": tflags,
+                            "scheme": scheme,
+                            "accent": accent,
+                            "theme": theme_name.unwrap_or(""),
+                            "broadcast": args,
+                        }),
+                    }),
+                };
             }
             ServiceOutcome {
                 reply: Ok(json!({ "ok": true })),
@@ -237,6 +271,20 @@ pub fn dispatch_service(
                 tflags |= 1 << 2;
                 accent = argb;
             }
+            if !runtime_is_privileged_shell {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": true, "delegated": true })),
+                    action: Some(RuntimeAction::ForwardShellCommand {
+                        command: json!({
+                            "op": "theme.set",
+                            "flags": tflags,
+                            "scheme": scheme,
+                            "accent": accent,
+                            "theme": theme_name.unwrap_or(""),
+                        }),
+                    }),
+                };
+            }
             let rc = desk.set_theme(tflags, scheme, accent, theme_name);
             ServiceOutcome {
                 reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
@@ -274,6 +322,61 @@ pub fn dispatch_service(
                     action: None,
                 };
             }
+            if !runtime_is_privileged_shell {
+                // Persist /etc/display.json and delegate the privileged deskd
+                // mode change to `--shell` (deskd will broadcast DISPLAY_CHANGED).
+                let mut cfg = std::fs::read_to_string("/etc/display.json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                cfg.insert("width".to_string(), json!(w));
+                cfg.insert("height".to_string(), json!(h));
+                cfg.entry("depth".to_string()).or_insert_with(|| json!(32));
+                cfg.entry("rotate".to_string()).or_insert_with(|| json!(0));
+                let persisted = serde_json::to_string_pretty(&Value::Object(cfg))
+                    .ok()
+                    .and_then(|text| {
+                        let _ = std::fs::remove_file("/etc/display.json");
+                        std::fs::write("/etc/display.json", format!("{text}\n")).ok()
+                    })
+                    .is_some();
+                let (long_s, short_s) = if w > h { (w, h) } else { (h, w) };
+                let scale: f32 = if short_s > 0
+                    && short_s <= 1440
+                    && long_s >= 2200
+                    && (long_s as u64) * 100 >= (short_s as u64) * 185
+                {
+                    3.0
+                } else if long_s >= 2200 {
+                    2.0
+                } else if long_s >= 1600 {
+                    1.5
+                } else {
+                    1.0
+                };
+                let log_w = ((w as f32) / scale).round() as u32;
+                let log_h = ((h as f32) / scale).round() as u32;
+                return ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": true,
+                        "delegated": true,
+                        "persisted": persisted,
+                        "width": log_w,
+                        "height": log_h,
+                        "physicalWidth": w,
+                        "physicalHeight": h,
+                        "scale": scale,
+                    })),
+                    action: Some(RuntimeAction::ForwardShellCommand {
+                        command: json!({
+                            "op": "display.setMode",
+                            "width": w,
+                            "height": h,
+                        }),
+                    }),
+                };
+            }
             let rc = desk.set_display_mode(0, w, h);
             if rc != 0 {
                 return ServiceOutcome {
@@ -296,7 +399,10 @@ pub fn dispatch_service(
             cfg.entry("rotate".to_string()).or_insert_with(|| json!(0));
             let persisted = serde_json::to_string_pretty(&Value::Object(cfg))
                 .ok()
-                .and_then(|text| std::fs::write("/etc/display.json", format!("{text}\n")).ok())
+                .and_then(|text| {
+                    let _ = std::fs::remove_file("/etc/display.json");
+                    std::fs::write("/etc/display.json", format!("{text}\n")).ok()
+                })
                 .is_some();
 
             let updated = desk.display(0).unwrap_or(*display);
@@ -322,26 +428,17 @@ pub fn dispatch_service(
                 action: Some(RuntimeAction::SetWmSubscribe { enabled, filter }),
             }
         }
-        "wm.activate" => ServiceOutcome {
-            reply: svc_wm_win_op(args, |id| desk.activate_window(id)),
-            action: None,
-        },
-        "wm.minimize" => ServiceOutcome {
-            reply: svc_wm_win_op(args, |id| desk.set_state(id, win_state::MINIMIZED)),
-            action: None,
-        },
-        "wm.maximize" => ServiceOutcome {
-            reply: svc_wm_win_op(args, |id| desk.set_state(id, win_state::MAXIMIZED)),
-            action: None,
-        },
-        "wm.restore" => ServiceOutcome {
-            reply: svc_wm_win_op(args, |id| desk.set_state(id, win_state::NORMAL)),
-            action: None,
-        },
-        "wm.close" => ServiceOutcome {
-            reply: svc_wm_win_op(args, |id| desk.request_close(id)),
-            action: None,
-        },
+        "wm.activate" => svc_wm_hibernated_or(args, HibOp::Wake, |id| desk.activate_window(id)),
+        "wm.minimize" => svc_wm_hibernated_or(args, HibOp::Noop, |id| {
+            desk.set_state(id, win_state::MINIMIZED)
+        }),
+        "wm.maximize" => svc_wm_hibernated_or(args, HibOp::Wake, |id| {
+            desk.set_state(id, win_state::MAXIMIZED)
+        }),
+        "wm.restore" => svc_wm_hibernated_or(args, HibOp::Wake, |id| {
+            desk.set_state(id, win_state::NORMAL)
+        }),
+        "wm.close" => svc_wm_hibernated_or(args, HibOp::Close, |id| desk.request_close(id)),
         "wm.setGeometry" => {
             let Some(id) = args.get("id").and_then(Value::as_i64) else {
                 return ServiceOutcome {
@@ -361,6 +458,12 @@ pub fn dispatch_service(
             }
         }
         "wm.setPolicy" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: wm.setPolicy requires shell role".to_string()),
+                    action: None,
+                };
+            }
             let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("desktop") {
                 "mobile" => wm_policy::MOBILE,
                 "kiosk" => wm_policy::KIOSK,
@@ -414,6 +517,19 @@ pub fn dispatch_service(
                     (s * 1000.0).round() as u32
                 };
             }
+            if !runtime_is_privileged_shell && mask != 0 {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": true, "delegated": true })),
+                    action: Some(RuntimeAction::ForwardShellCommand {
+                        command: json!({
+                            "op": "display.setConfig",
+                            "mask": mask,
+                            "rotation": rot,
+                            "scale": scale,
+                        }),
+                    }),
+                };
+            }
             let rc = if mask != 0 {
                 desk.set_display_config(0, mask, rot, scale)
             } else {
@@ -429,6 +545,12 @@ pub fn dispatch_service(
             }
         }
         "display.setInsets" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: display.setInsets requires shell role".to_string()),
+                    action: None,
+                };
+            }
             let scale = display_scale(display);
             let mut flags = 0u32;
             let mut top = 0i32;
@@ -460,6 +582,12 @@ pub fn dispatch_service(
             }
         }
         "gesture.grab" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: gesture.grab requires shell role".to_string()),
+                    action: None,
+                };
+            }
             let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("") {
                 "edge_bottom" | "edgeSwipeBottom" => gesture::EDGE_SWIPE_BOTTOM,
                 "edge_top" | "edgeSwipeTop" => gesture::EDGE_SWIPE_TOP,
@@ -485,6 +613,12 @@ pub fn dispatch_service(
             }
         }
         "gesture.ungrab" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: gesture.ungrab requires shell role".to_string()),
+                    action: None,
+                };
+            }
             let gid = args.get("grabId").and_then(Value::as_u64).unwrap_or(0) as u32;
             let rc = desk.gesture_ungrab(gid);
             ServiceOutcome {
@@ -511,10 +645,9 @@ pub fn dispatch_service(
             reply: Ok(svc_window_set_backdrop(desk, caller_win_id, args, display_scale(display))),
             action: None,
         },
-        "window.setTransform" => ServiceOutcome {
-            reply: Ok(svc_window_set_transform(desk, caller_win_id, args, display_scale(display))),
-            action: None,
-        },
+        "window.setTransform" => {
+            svc_window_set_transform(desk, caller_win_id, args, display_scale(display))
+        }
         "window.setRegions" => ServiceOutcome {
             reply: Ok(svc_window_set_regions(desk, caller_win_id, args, display_scale(display))),
             action: None,
@@ -546,6 +679,12 @@ pub fn dispatch_service(
         }
         "window.setCapturePreview" => svc_window_set_capture_preview(args, display_scale(display)),
         "display.setPower" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: display.setPower requires shell role".to_string()),
+                    action: None,
+                };
+            }
             let state = match args.get("state").and_then(Value::as_str).unwrap_or("on") {
                 "off" => 2u32,
                 "dim" => 1u32,
@@ -582,6 +721,16 @@ pub fn dispatch_service(
         "sys.launch" => svc_sys_launch(args),
         "gpu.info" => ServiceOutcome {
             reply: Ok(svc_gpu_info(desk)),
+            action: None,
+        },
+        "runtime.info" => ServiceOutcome {
+            reply: Ok(json!({
+                "ok": true,
+                "abiVersion": 1,
+                "isolation": "per-app-process",
+                "zygoteActive": crate::app_host::zygote_is_active(),
+                "features": crate::compiled_features(),
+            })),
             action: None,
         },
         "session.info" => {
@@ -673,6 +822,30 @@ pub fn dispatch_service(
             action: None,
         },
         "subsurface.detach" => svc_subsurface_detach(args),
+        "state.save" => {
+            let state = args.get("state").cloned().unwrap_or(Value::Null);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": true })),
+                action: Some(RuntimeAction::SaveAppState { state }),
+            }
+        }
+        "state.load" => ServiceOutcome {
+            reply: Ok(match caller_saved_state {
+                Some(state) if !state.is_null() => json!({ "restored": true, "state": state }),
+                _ => json!({ "restored": false, "state": Value::Null }),
+            }),
+            action: None,
+        },
+        "lifecycle.setKeepAlive" => {
+            let active = args
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": true, "active": active })),
+                action: Some(RuntimeAction::SetKeepAlive { active }),
+            }
+        }
         other => ServiceOutcome {
             reply: Err(format!("unknown service: ewok.{other}")),
             action: None,
@@ -737,8 +910,10 @@ pub fn display_info_json(d: &EwokDisplayInfo) -> Value {
 pub fn build_wm_windows_json(desk: &DeskConn, filter: u32, scale: f32) -> Value {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let list = desk.win_list(filter);
+    let mut live_ids = std::collections::HashSet::with_capacity(list.len());
     let mut items = Vec::with_capacity(list.len());
     for w in list {
+        live_ids.insert(w.win_id);
         let title = desk.win_get_text(w.win_id, 0);
         let app = desk.win_get_text(w.win_id, 1);
         let state_str = match w.state {
@@ -754,6 +929,7 @@ pub fn build_wm_windows_json(desk: &DeskConn, filter: u32, scale: f32) -> Value 
             "state": state_str,
             "focused": w.focused != 0,
             "mapped": w.mapped != 0,
+            "hibernated": false,
             "x": (w.x as f32 / s).round() as i32,
             "y": (w.y as f32 / s).round() as i32,
             "w": (w.w as f32 / s).round() as i32,
@@ -761,24 +937,116 @@ pub fn build_wm_windows_json(desk: &DeskConn, filter: u32, scale: f32) -> Value 
             "type": w.kind,
         }));
     }
+    for snap in hibernate::list_snapshots() {
+        if live_ids.contains(&snap.orig_win_id) {
+            continue;
+        }
+        items.push(json!({
+            "id": snap.id,
+            "title": snap.title,
+            "app": snap.app_id,
+            "state": "minimized",
+            "focused": false,
+            "mapped": false,
+            "hibernated": true,
+            "x": (snap.bounds.x as f32 / s).round() as i32,
+            "y": (snap.bounds.y as f32 / s).round() as i32,
+            "w": (snap.bounds.w as f32 / s).round() as i32,
+            "h": (snap.bounds.h as f32 / s).round() as i32,
+            "type": win_type::NORMAL,
+        }));
+    }
     Value::Array(items)
 }
 
-fn svc_wm_win_op(args: &Value, f: impl FnOnce(i32) -> i32) -> Result<Value, String> {
-    let id = args
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| "missing window id".to_string())? as i32;
-    let rc = f(id);
-    if rc == 0 {
-        Ok(Value::Null)
-    } else {
-        Err(format!("desk error rc={rc}"))
+#[derive(Clone, Copy)]
+enum HibOp {
+    Wake,
+    Close,
+    Noop,
+}
+
+fn svc_wm_hibernated_or(
+    args: &Value,
+    hib_op: HibOp,
+    f: impl FnOnce(i32) -> i32,
+) -> ServiceOutcome {
+    let Some(id) = args.get("id").and_then(Value::as_i64).map(|v| v as i32) else {
+        return ServiceOutcome {
+            reply: Err("missing window id".to_string()),
+            action: None,
+        };
+    };
+    if hibernate::is_hibernated_win_id(id) {
+        return match hib_op {
+            HibOp::Noop => ServiceOutcome {
+                reply: Ok(Value::Null),
+                action: None,
+            },
+            HibOp::Close => {
+                let _ = hibernate::discard_snapshot(id);
+                ServiceOutcome {
+                    reply: Ok(Value::Null),
+                    action: Some(RuntimeAction::RefreshWmWindows),
+                }
+            }
+            HibOp::Wake => {
+                if let Some((source_path, resume_path)) = hibernate::prepare_resume(id) {
+                    let zargs = vec![
+                        "--restore".to_string(),
+                        resume_path,
+                        source_path.clone(),
+                    ];
+                    if !crate::app_host::try_spawn_via_zygote(&zargs) {
+                        let mut fallback = vec!["--no-zygote".to_string()];
+                        fallback.extend(zargs);
+                        let _ = spawn_detached("/bin/nsh", &fallback);
+                    }
+                    ServiceOutcome {
+                        reply: Ok(Value::Null),
+                        action: Some(RuntimeAction::RefreshWmWindows),
+                    }
+                } else {
+                    // Already claimed by a paired `restore` right before `activate`.
+                    ServiceOutcome {
+                        reply: Ok(Value::Null),
+                        action: None,
+                    }
+                }
+            }
+        };
     }
+    let rc = f(id);
+    ServiceOutcome {
+        reply: if rc == 0 {
+            Ok(Value::Null)
+        } else {
+            Err(format!("desk error rc={rc}"))
+        },
+        action: None,
+    }
+}
+
+fn is_safe_fs_read_path(path: &str) -> bool {
+    if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    // Block reading/listing raw character/block devices under /dev to prevent
+    // input/compositor snooping or blocking the single-threaded runtime.
+    if path == "/dev" || path.starts_with("/dev/") {
+        return false;
+    }
+    true
 }
 
 fn svc_fs_list(args: &Value) -> Value {
     let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
+    if !is_safe_fs_read_path(path) {
+        return json!({ "ok": false, "path": path, "error": "path not permitted" });
+    }
     match vfs_list(path) {
         Ok(entries) => {
             let arr: Vec<Value> = entries
@@ -802,6 +1070,9 @@ fn svc_fs_read(args: &Value) -> Value {
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return json!({ "ok": false, "path": "", "error": "missing path" });
     };
+    if !is_safe_fs_read_path(path) {
+        return json!({ "ok": false, "path": path, "error": "path not permitted" });
+    }
     let max_bytes = args
         .get("max")
         .and_then(Value::as_u64)
@@ -884,9 +1155,30 @@ fn svc_sys_launch(args: &Value) -> ServiceOutcome {
         .unwrap_or_default();
 
     if let Some((target, app_id)) = resolve_nsh_launch_target(program, &argv) {
+        let mut zargs = Vec::new();
+        if let Some(ref id) = app_id {
+            zargs.push("--app-id".to_string());
+            zargs.push(id.clone());
+        }
+        zargs.push(target.clone());
+        if crate::app_host::try_spawn_via_zygote(&zargs) {
+            return ServiceOutcome {
+                reply: Ok(json!({ "pid": 0, "isolated": true, "zygote": true })),
+                action: None,
+            };
+        }
+        let mut fallback_args = vec!["--no-zygote".to_string()];
+        fallback_args.extend(zargs);
+        let pid = spawn_detached("/bin/nsh", &fallback_args);
+        if pid > 0 {
+            return ServiceOutcome {
+                reply: Ok(json!({ "pid": pid, "isolated": true, "zygote": false })),
+                action: None,
+            };
+        }
         return ServiceOutcome {
-            reply: Ok(json!({ "pid": std::process::id(), "in_process": true })),
-            action: Some(RuntimeAction::LaunchNshApp { target, app_id }),
+            reply: Err(format!("failed to spawn isolated NSH app: {target}")),
+            action: None,
         };
     }
 
@@ -905,7 +1197,7 @@ fn svc_sys_launch(args: &Value) -> ServiceOutcome {
 }
 
 /// Detects whether a `sys.launch` request refers to an NSH app that should run
-/// directly inside the unified `/bin/nsh` daemon process.
+/// in its own isolated `/bin/nsh` process (via Zygote COW).
 pub fn resolve_nsh_launch_target(
     program: &str,
     argv: &[String],
@@ -924,7 +1216,7 @@ pub fn resolve_nsh_launch_target(
                     app_id = Some(argv[i + 1].clone());
                     i += 2;
                 }
-                "--daemon" | "--standalone" => i += 1,
+                "--standalone" | "-s" | "--no-zygote" => i += 1,
                 s if !s.starts_with('-') => {
                     target = Some(s.to_string());
                     i += 1;
@@ -984,6 +1276,7 @@ fn svc_gpu_info(desk: &DeskConn) -> Value {
             "transformSupported": (g.caps_hi & (1u32 << 8)) != 0,
             "maxSubsurfaces": g.max_subsurfaces,
             "activeSubsurfaces": g.active_subsurfaces,
+            "fps": g.compositor_fps,
         })
     } else {
         json!({
@@ -999,6 +1292,7 @@ fn svc_gpu_info(desk: &DeskConn) -> Value {
             "regionsSupported": false,
             "captureSupported": false,
             "transformSupported": false,
+            "fps": 0,
         })
     }
 }
@@ -1049,10 +1343,18 @@ fn svc_window_set_backdrop(desk: &DeskConn, caller_win_id: i32, args: &Value, sc
     json!({ "ok": rc == 0, "rc": rc, "winId": wid })
 }
 
-fn svc_window_set_transform(desk: &DeskConn, caller_win_id: i32, args: &Value, scale: f32) -> Value {
+fn svc_window_set_transform(
+    desk: &DeskConn,
+    caller_win_id: i32,
+    args: &Value,
+    scale: f32,
+) -> ServiceOutcome {
     let wid = resolve_win_id(args, caller_win_id);
     if wid <= 0 {
-        return json!({ "ok": false, "error": "window not mapped yet" });
+        return ServiceOutcome {
+            reply: Ok(json!({ "ok": false, "error": "window not mapped yet" })),
+            action: None,
+        };
     }
     let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
     let ease = match args.get("ease").and_then(Value::as_str).unwrap_or("out") {
@@ -1078,7 +1380,30 @@ fn svc_window_set_transform(desk: &DeskConn, caller_win_id: i32, args: &Value, s
         .unwrap_or(255u32);
     let duration_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0) as u32;
     let rc = desk.set_transform(wid, flags, tx, ty, sx, sy, opacity, duration_ms);
-    json!({ "ok": rc == 0, "rc": rc, "winId": wid })
+    // `deskd` lets an isolated app transform its own windows only; the shell
+    // does it for another app's (Mission Control).
+    if rc != 0 && wid != caller_win_id {
+        return ServiceOutcome {
+            reply: Ok(json!({ "ok": true, "delegated": true, "winId": wid })),
+            action: Some(RuntimeAction::ForwardShellCommand {
+                command: json!({
+                    "op": "window.setTransform",
+                    "winId": wid,
+                    "flags": flags,
+                    "tx": tx,
+                    "ty": ty,
+                    "scaleX": sx,
+                    "scaleY": sy,
+                    "opacity": opacity,
+                    "durationMs": duration_ms,
+                }),
+            }),
+        };
+    }
+    ServiceOutcome {
+        reply: Ok(json!({ "ok": rc == 0, "rc": rc, "winId": wid })),
+        action: None,
+    }
 }
 
 fn parse_rect_array(val: Option<&Value>, scale: f32) -> Vec<[i32; 4]> {
@@ -1431,5 +1756,23 @@ fn parse_hex_argb(s: &str) -> Option<u32> {
         6 => u32::from_str_radix(hex, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
         8 => u32::from_str_radix(hex, 16).ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_read_path_guard_blocks_traversal_and_dev_nodes() {
+        assert!(is_safe_fs_read_path("/"));
+        assert!(is_safe_fs_read_path("/etc/desk/settings.json"));
+        assert!(is_safe_fs_read_path("/usr/media/audio"));
+        assert!(!is_safe_fs_read_path(""));
+        assert!(!is_safe_fs_read_path("relative/path"));
+        assert!(!is_safe_fs_read_path("/etc/desk/../../etc/passwd"));
+        assert!(!is_safe_fs_read_path("/dev"));
+        assert!(!is_safe_fs_read_path("/dev/mouse0"));
+        assert!(!is_safe_fs_read_path("/dev/desk"));
     }
 }

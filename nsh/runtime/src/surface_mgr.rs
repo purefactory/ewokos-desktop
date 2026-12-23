@@ -10,7 +10,8 @@ use nsh_platform_ewokos::windows::{Role, Surface};
 use serde_json::Value;
 
 use crate::desk_ffi::{
-    DeskConn, EwokSurfaceInfo, EwokWinConf, lifecycle, surf_flag, win_flag, win_state, win_type,
+    DeskConn, EwokSurfaceInfo, EwokWinConf, klog_line, lifecycle, region_flag, surf_flag, time_us,
+    win_flag, win_state, win_type,
 };
 use crate::renderer::render_frame;
 
@@ -89,8 +90,15 @@ pub struct DeskSurfaceSlot {
     pub grabbed: bool,
     /// Whether a committed frame is waiting for `DESK_EVT_FRAME_DONE`.
     pub in_flight: bool,
+    /// Whether the view tree became dirty while `in_flight` was true so we
+    /// coalesce `paint_root` until `DESK_EVT_FRAME_DONE` arrives.
+    pub repaint_pending: bool,
     /// Latest Desk Protocol v1.3 window lifecycle (`ACTIVE`/`INACTIVE`/`BACKGROUND`/`SUSPENDED`).
     pub lifecycle: u32,
+    /// True after the SHM backing surface was detached & destroyed while backgrounded/minimized.
+    pub reclaimed: bool,
+    /// Monotonic timestamp (us) when this slot entered background/minimized (`0` when visible).
+    pub bg_since_us: u64,
     /// Whether new pixels should be rendered & committed when ready.
     pub dirty: bool,
     /// Active back-buffer index (`0` or `1`) mirroring `libdesk`'s `draw_idx`.
@@ -113,6 +121,10 @@ pub struct DeskSurfaceSlot {
     last_title: String,
     /// Last flags sent to `deskd`.
     last_flags: u32,
+    /// Whether this window was maximized prior to being minimized.
+    pub was_maximized: bool,
+    /// Last opaque culling rect reported to `deskd` for `<Window transparent>` apps.
+    reported_opaque: Option<[i32; 4]>,
 }
 
 fn surface_title(surface: &Surface) -> &str {
@@ -142,6 +154,7 @@ impl DeskSurfaceSlot {
         surface: &Surface,
         app_id: &str,
         ui_scale: f32,
+        genie_restore: bool,
     ) -> Option<Self> {
         let w = surface.size.0.max(1);
         let h = surface.size.1.max(1);
@@ -174,7 +187,10 @@ impl DeskSurfaceSlot {
             shown: false,
             grabbed: false,
             in_flight: false,
+            repaint_pending: false,
             lifecycle: lifecycle::ACTIVE,
+            reclaimed: false,
+            bg_since_us: 0,
             dirty: true,
             draw_idx: 0,
             buf_full_dirty: [true, true],
@@ -186,6 +202,8 @@ impl DeskSurfaceSlot {
             last_frame: None,
             last_title: title.to_string(),
             last_flags: wflags,
+            was_maximized: conf.state == win_state::MAXIMIZED,
+            reported_opaque: None,
         };
 
         // If deskd clamped an oversized window to fit the active work area
@@ -233,7 +251,7 @@ impl DeskSurfaceSlot {
         }
 
         if surface.visible {
-            slot.apply_visibility(desk, true);
+            slot.apply_visibility_mode(desk, true, genie_restore);
         }
         Some(slot)
     }
@@ -326,10 +344,11 @@ impl DeskSurfaceSlot {
         self.mark_full_dirty();
     }
 
-    /// Clears any bound wallpaper image.
+    /// Clears any bound wallpaper image and immediately releases cached wallpaper mappings.
     pub fn clear_background(&mut self) {
         if self.bg_spec.is_some() {
             self.bg_spec = None;
+            crate::desk_ffi::clear_wallpaper();
             self.mark_full_dirty();
         }
     }
@@ -339,6 +358,19 @@ impl DeskSurfaceSlot {
         let w = w.max(1);
         let h = h.max(1);
         if w == self.surf.width && h == self.surf.height {
+            return;
+        }
+        // Keep reclaimed background slots SHM-free; record the new logical
+        // bounds so `restore_surface` allocates directly at the new size.
+        if self.reclaimed {
+            self.surf.width = w;
+            self.surf.height = h;
+            self.conf.w = w as i32;
+            self.conf.h = h as i32;
+            if self.conf.epoch > 0 {
+                let _ = desk.ack_configure(self.conf.win_id, self.conf.epoch);
+            }
+            self.mark_full_dirty();
             return;
         }
         let sflags = surface_flags_for(self.role, self.alpha);
@@ -361,6 +393,148 @@ impl DeskSurfaceSlot {
         } else {
             desk.destroy_surface(&new_surf);
         }
+    }
+
+    /// Collects all [`ImageTable`] strip IDs referenced by this slot's cached
+    /// `last_frame`, used by background cache trimming to keep restore strips.
+    pub fn collect_image_ids(&self, out: &mut std::collections::HashSet<u32>) {
+        if let Some(ref frame) = self.last_frame {
+            frame.collect_image_ids(out);
+        }
+    }
+
+    /// Returns the last window title sent to `deskd`.
+    pub fn title(&self) -> &str {
+        &self.last_title
+    }
+
+    /// Returns `true` when this slot's SHM surface may be reclaimed in background.
+    ///
+    /// Keeps `Desktop` wallpaper, `Panel` status/menubar, `Popup`, and `Overlay`
+    /// surfaces permanently resident for instant home/panel rendering.
+    pub fn is_reclaimable(&self) -> bool {
+        matches!(self.role, Role::Normal | Role::Dialog | Role::Widget)
+            && self.capture_preview.is_none()
+    }
+
+    /// Starts the background reclaim grace timer if not already running.
+    pub fn note_background(&mut self, now_us: u64) {
+        if self.is_reclaimable() && !self.reclaimed && self.bg_since_us == 0 {
+            self.bg_since_us = now_us.max(1);
+        }
+    }
+
+    /// Cancels any pending background reclaim grace timer.
+    pub fn clear_background_timer(&mut self) {
+        self.bg_since_us = 0;
+    }
+
+    /// Detaches and destroys the SHM surface while keeping the `deskd` window
+    /// entry, geometry, z-order, and cached `PaintedFrame` intact.
+    pub fn reclaim_surface(&mut self, desk: &DeskConn) -> bool {
+        if !self.is_reclaimable()
+            || self.reclaimed
+            || self.surf.handle.is_null()
+            || self.surf.id <= 0
+        {
+            return false;
+        }
+        if desk.set_surface(self.conf.win_id, 0) != 0 {
+            return false;
+        }
+        let freed_kb = self.shm_bytes() / 1024;
+        let w = self.surf.width;
+        let h = self.surf.height;
+        desk.destroy_surface(&self.surf);
+        self.surf.handle = std::ptr::null_mut();
+        self.surf.id = -1;
+        self.surf.stride = 0;
+        self.surf.double_buffered = 0;
+        self.surf.pixels = std::ptr::null_mut();
+        self.conf.surface_id = -1;
+        self.reclaimed = true;
+        // Keep `bg_since_us` intact so deep background hibernation measures
+        // total continuous background duration since `note_background`.
+        self.in_flight = false;
+        self.mark_full_dirty();
+        klog_line(&format!(
+            "nsh: reclaimed background SHM win={} ({}x{}, freed {} KB)",
+            self.conf.win_id, w, h, freed_kb
+        ));
+        true
+    }
+
+    /// Reallocates SHM on foreground return, pre-painting `last_frame` into
+    /// buffer 0 BEFORE binding & committing so `deskd` never flashes black.
+    pub fn restore_surface(&mut self, desk: &DeskConn, images: &ImageTable) -> bool {
+        if !self.reclaimed {
+            return true;
+        }
+        let t0 = time_us();
+        let w = self.conf.w.max(1) as u32;
+        let h = self.conf.h.max(1) as u32;
+        let sflags = surface_flags_for(self.role, self.alpha);
+        let Some(mut new_surf) = desk.create_surface(w, h, sflags) else {
+            return false;
+        };
+
+        let (painted_cached, next_opaque) = if let Some(ref frame) = self.last_frame {
+            let bg_ref = self
+                .bg_spec
+                .as_ref()
+                .map(|(p, f)| (p.as_str(), f.as_str()));
+            render_frame(&new_surf, frame, images, bg_ref, None);
+            let opq = if self.alpha && matches!(self.role, Role::Normal | Role::Dialog) {
+                Some(frame.compute_opaque_rect(w as i32, h as i32))
+            } else {
+                None
+            };
+            (true, opq)
+        } else {
+            (false, None)
+        };
+
+        if desk.set_surface(self.conf.win_id, new_surf.id) != 0 {
+            desk.destroy_surface(&new_surf);
+            return false;
+        }
+
+        if let Some(next) = next_opaque {
+            self.apply_opaque_region(desk, next);
+        }
+
+        let mut committed = false;
+        if painted_cached {
+            committed = desk.commit_surface(&mut new_surf, &[]) == 0;
+        }
+
+        self.surf = new_surf;
+        self.conf.surface_id = self.surf.id;
+        self.reclaimed = false;
+        self.bg_since_us = 0;
+        if committed {
+            let dbl = self.surf.double_buffered != 0;
+            self.draw_idx = if dbl { 1 } else { 0 };
+            self.buf_full_dirty = if dbl { [false, true] } else { [false, false] };
+            self.buf_damage = [None, None];
+            self.commit_full_dirty = false;
+            self.commit_damage = None;
+            self.dirty = false;
+            self.in_flight = true;
+        } else {
+            self.draw_idx = 0;
+            self.in_flight = false;
+            self.mark_full_dirty();
+        }
+        klog_line(&format!(
+            "nsh: restored SHM win={} ({}x{}, cached={}, {} ms)",
+            self.conf.win_id,
+            w,
+            h,
+            painted_cached,
+            time_us().saturating_sub(t0) / 1000
+        ));
+        true
     }
 
     /// Updates cached `PaintedFrame` only when clear color or display ops changed.
@@ -410,11 +584,27 @@ impl DeskSurfaceSlot {
         self.mark_full_dirty();
     }
 
+    /// Reports the frame's actual guaranteed-opaque rectangle to `deskd` for
+    /// `<Window transparent>` application windows whenever it changes.
+    fn apply_opaque_region(&mut self, desk: &DeskConn, next: Option<[i32; 4]>) {
+        if next == self.reported_opaque {
+            return;
+        }
+        let rc = match next {
+            Some(r) => desk.set_regions(self.conf.win_id, region_flag::SET_OPAQUE, &[r], &[]),
+            None => desk.set_regions(self.conf.win_id, region_flag::SET_OPAQUE, &[], &[]),
+        };
+        if rc == 0 {
+            self.reported_opaque = next;
+        }
+    }
+
     /// Renders and commits the latest frame if dirty and not blocked on `FRAME_DONE`,
     /// minimized, or fully occluded (`lifecycle >= BACKGROUND`).
     pub fn flush(&mut self, desk: &DeskConn, images: &ImageTable) {
         if !self.dirty
             || !self.shown
+            || self.reclaimed
             || self.in_flight
             || self.conf.state == win_state::MINIMIZED
             || self.lifecycle >= lifecycle::BACKGROUND
@@ -441,6 +631,12 @@ impl DeskSurfaceSlot {
             .map(|(p, f)| (p.as_str(), f.as_str()));
         render_frame(&self.surf, frame, images, bg_ref, paint_clip);
 
+        let next_opaque = if self.alpha && matches!(self.role, Role::Normal | Role::Dialog) {
+            Some(frame.compute_opaque_rect(self.surf.width as i32, self.surf.height as i32))
+        } else {
+            None
+        };
+
         if let Some(ref cp) = self.capture_preview {
             let _ = desk.capture_blit(
                 &self.surf,
@@ -452,6 +648,10 @@ impl DeskSurfaceSlot {
                 cp.radius,
                 cp.include_cursor,
             );
+        }
+
+        if let Some(next) = next_opaque {
+            self.apply_opaque_region(desk, next);
         }
 
         let commit_rc = if has_capture || self.commit_full_dirty {
@@ -485,6 +685,10 @@ impl DeskSurfaceSlot {
 
     /// Applies visibility and popup pointer grab (`deskd` delivers click-outside to grabbed popup).
     pub fn apply_visibility(&mut self, desk: &DeskConn, show: bool) {
+        self.apply_visibility_mode(desk, show, false);
+    }
+
+    fn apply_visibility_mode(&mut self, desk: &DeskConn, show: bool, genie_restore: bool) {
         if show == self.shown {
             return;
         }
@@ -492,18 +696,28 @@ impl DeskSurfaceSlot {
             desk.pointer_grab(self.conf.win_id, false);
             self.grabbed = false;
         }
-        desk.show_window(self.conf.win_id, show);
+        if show && genie_restore {
+            desk.show_window_genie(self.conf.win_id);
+        } else {
+            desk.show_window(self.conf.win_id, show);
+        }
         self.shown = show;
         if show {
+            self.clear_background_timer();
             if matches!(self.role, Role::Popup) && desk.pointer_grab(self.conf.win_id, true) == 0 {
                 self.grabbed = true;
             }
             self.mark_full_dirty();
+        } else {
+            self.note_background(time_us());
         }
     }
 
     /// Exact shared-memory framebuffer footprint (`width * height * 4 * buffers`).
     pub fn shm_bytes(&self) -> u64 {
+        if self.reclaimed || self.surf.handle.is_null() {
+            return 0;
+        }
         let mult = if self.surf.double_buffered != 0 { 2 } else { 1 };
         (self.surf.width as u64) * (self.surf.height as u64) * 4 * mult
     }
@@ -520,7 +734,9 @@ impl DeskSurfaceSlot {
             self.grabbed = false;
         }
         desk.destroy_window(self.conf.win_id);
-        desk.destroy_surface(&self.surf);
+        if !self.reclaimed && !self.surf.handle.is_null() {
+            desk.destroy_surface(&self.surf);
+        }
     }
 }
 

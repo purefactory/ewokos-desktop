@@ -35,22 +35,31 @@ use serde_json::{Value, json};
 
 use crate::desk_ffi::{
     DeskConn, EwokDeskEvent, EwokDisplayInfo, conn_flag, evt, gesture, input, klog_line, lifecycle,
-    time_us, win_state,
+    time_us, win_state, win_type,
 };
+use crate::hibernate::{self, HibernateBounds, HibernateSnapshot};
 use crate::services::{
     RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json, display_scale,
 };
 use crate::surface_mgr::DeskSurfaceSlot;
-use crate::tsx_loader::{LoadedApp, load_app};
+use crate::tsx_loader::{LoadedApp, load_app, load_session_shell, shell_mode_for_path};
 
-/// Local IPC files used by CLI `/bin/nsh <app>` to delegate to the resident daemon.
-pub const DAEMON_PID_PATH: &str = "/tmp/nsh.pid";
-/// Append-only newline-delimited launch queue polled by `--daemon`.
-pub const DAEMON_QUEUE_PATH: &str = "/tmp/nsh.queue";
+/// PID file written by `/bin/nsh --zygote` (COW read-only page supervisor).
+pub const ZYGOTE_PID_PATH: &str = "/tmp/nsh.zygote.pid";
+/// Race-free per-request dropbox directory polled by `/bin/nsh --zygote`.
+pub const ZYGOTE_QUEUE_DIR: &str = "/tmp/nsh.zygote.d";
+/// Per-PID identity metadata directory read by `/bin/taskmgr` (`/tmp/nsh-procs/<pid>`).
+pub const NSH_PROCS_DIR: &str = "/tmp/nsh-procs";
 /// Atomic live shell-switch handoff file polled by `--shell`.
 pub const SHELL_SWITCH_PATH: &str = "/tmp/nsh.shell.switch";
-/// Live per-app telemetry snapshot read by Task Manager (`/bin/taskmgr`).
-pub const DAEMON_APPS_PATH: &str = "/tmp/nsh-apps.tsv";
+/// Privileged control command queue forwarded from isolated apps (e.g. Settings) to `--shell`.
+pub const SHELL_CTL_PATH: &str = "/tmp/nsh.shell.cmd";
+/// Shared live settings snapshot synced across isolated NSH processes.
+pub const DESK_SETTINGS_PATH: &str = "/tmp/desk-settings.json";
+/// How long decoded images and the full-screen wallpaper copy outlive their last use.
+const CACHE_IDLE_US: u64 = 4_000_000;
+/// Grace period before detaching & freeing SHM framebuffers of background/minimized windows.
+const BG_RECLAIM_DELAY_US: u64 = 1_500_000;
 
 fn points(size: (u32, u32)) -> Size<Points> {
     Size {
@@ -85,6 +94,10 @@ impl nsh_engine::Assets for DirectoryAssets {
         {
             return Err(format!("invalid asset path: {uri}"));
         }
+        if let Some(app_rel) = relative.strip_prefix("__apps__/") {
+            let path = Path::new("/apps").join(app_rel);
+            return fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
+        }
         let path = self.0.join(relative);
         fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -93,32 +106,22 @@ impl nsh_engine::Assets for DirectoryAssets {
 /// Process isolation mode for `/bin/nsh`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMode {
-    /// Standalone single-app process (no daemon queue).
-    Standalone,
-    /// Legacy combined `--daemon` hosting shell + apps in one process.
-    CombinedDaemon,
-    /// Privileged `--shell` process (requests `SHELL | CAPTURE | INPUT_INJECT | WANT_TOUCH`,
-    /// hosts the active shell from `/etc/desk/session.json`, delegates apps to `--app-daemon`).
+    /// Strictly isolated single-app OS process (`WANT_TOUCH` only; exits when its app exits).
+    App,
+    /// Privileged `--shell` OS process (`SHELL | CAPTURE | INPUT_INJECT | WANT_TOUCH`;
+    /// hosts ONLY the active session shell from `/etc/desk/session.json`).
     Shell,
-    /// Unprivileged `--app-daemon` process (requests `WANT_TOUCH` only; owns `/tmp/nsh.queue`
-    /// and hosts all user apps isolated from the privileged shell).
-    AppDaemon,
 }
 
 impl RuntimeMode {
-    /// Returns `true` for resident daemon modes that stay alive when empty.
+    /// Returns `true` for the resident `--shell` process (which stays alive across shell hot-swaps).
     pub fn is_resident(self) -> bool {
-        !matches!(self, RuntimeMode::Standalone)
+        matches!(self, RuntimeMode::Shell)
     }
 
     /// Returns `true` if this runtime should request privileged `DESK_CONN_FLAG_SHELL` roles.
     pub fn is_privileged_shell(self) -> bool {
-        matches!(self, RuntimeMode::Shell | RuntimeMode::CombinedDaemon)
-    }
-
-    /// Returns `true` if this runtime owns `/tmp/nsh.pid` and polls `/tmp/nsh.queue`.
-    pub fn owns_launch_queue(self) -> bool {
-        matches!(self, RuntimeMode::AppDaemon | RuntimeMode::CombinedDaemon)
+        matches!(self, RuntimeMode::Shell)
     }
 }
 
@@ -128,8 +131,18 @@ pub struct AppInstance {
     pub instance_id: u32,
     /// Logical app id (`nsh.json` `"id"`, passed to `deskd` as `app_id`).
     pub app_id: String,
+    /// Short alias (`nsh.json` `"shortId"`, e.g. `"finder"`).
+    pub short_id: String,
     /// Whether this app declares `"role": "shell"` in `nsh.json`.
     pub is_shell: bool,
+    /// Whether this app permits deep background hibernation (`nsh.json` `"hibernatable"`).
+    pub hibernatable: bool,
+    /// Whether the app currently declared active background work (`ewok.lifecycle.setKeepAlive`).
+    pub keep_alive: bool,
+    /// Latest serializable UI state (`ewok.state.save` or restored from snapshot).
+    pub saved_state: Option<Value>,
+    /// Physical window geometry to restore on Desktop when opening the main `<Window>`.
+    pub restore_bounds: Option<HibernateBounds>,
     /// Default window title for surfaces that omit one.
     pub title: String,
     /// Source path this app was loaded from (for logging/diagnostics).
@@ -172,17 +185,17 @@ pub struct AppInstance {
     viewport: (u32, u32),
     /// Logical window id currently being dragged via `ewok.window.startMove`.
     moving_win: Option<String>,
-    /// Monotonic microsecond timestamp when this app instance started.
-    started_us: u64,
     /// Cumulative active microseconds spent pumping/painting this app.
     cpu_us_total: u64,
 }
 
 impl AppInstance {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         instance_id: u32,
         source_path: &str,
         loaded: LoadedApp,
+        restore: Option<HibernateSnapshot>,
         text_engine: &EwokTextEngine,
         display: &EwokDisplayInfo,
         color_scheme: ColorScheme,
@@ -210,11 +223,7 @@ impl AppInstance {
         nsh_services::register(&host, &services_tx, &wake);
 
         let assets_dir = loaded.root_dir.join("assets");
-        let assets: Option<Arc<dyn nsh_engine::Assets>> = if assets_dir.is_dir() {
-            Some(Arc::new(DirectoryAssets(assets_dir)))
-        } else {
-            None
-        };
+        let assets: Option<Arc<dyn nsh_engine::Assets>> = Some(Arc::new(DirectoryAssets(assets_dir)));
 
         let data_dir = PathBuf::from(format!("/tmp/nsh-data/{}", loaded.app_id));
         let _ = fs::create_dir_all(&data_dir);
@@ -236,7 +245,7 @@ impl AppInstance {
             lifecycle: Lifecycle::Active,
         });
         cfg.header_heights = NO_NATIVE_HEADER;
-        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.ui_sets = vec![crate::base_registry()];
         cfg.cache = CacheOptions::off();
         cfg.data_dir = Some(data_dir);
         cfg.assets = assets.clone();
@@ -247,10 +256,23 @@ impl AppInstance {
         engine.set_wake(wake);
         let control = engine.control();
 
+        let (saved_state, restore_bounds) = match restore {
+            Some(snap) => (
+                snap.state,
+                (snap.bounds.w > 0 && snap.bounds.h > 0).then_some(snap.bounds),
+            ),
+            None => (None, None),
+        };
+
         let mut inst = Self {
             instance_id,
             app_id: loaded.app_id,
+            short_id: loaded.short_id,
             is_shell,
+            hibernatable: loaded.hibernatable,
+            keep_alive: false,
+            saved_state,
+            restore_bounds,
             title: loaded.title,
             source_path: source_path.to_string(),
             engine,
@@ -272,14 +294,22 @@ impl AppInstance {
             lifecycle: Lifecycle::Active,
             viewport,
             moving_win: None,
-            started_us: time_us(),
             cpu_us_total: 0,
         };
 
-        // Provide display geometry + emit `ewok.connected` after initial mount so
-        // `host.on("ewok.connected", ...)` handlers are already registered.
+        // Provide display geometry, deliver any hibernation snapshot before
+        // `ewok.connected` so initial mount hooks see restored state directly,
+        // then emit `ewok.connected`.
         inst.sync_display(display);
         let _ = inst.pump();
+        if let Some(ref st) = inst.saved_state
+            && !st.is_null()
+        {
+            let _ = inst
+                .host
+                .send("ewok.state.restored", json!({ "state": st }));
+            let _ = inst.pump();
+        }
         inst.emit_connected(display);
         let _ = inst.pump();
         Ok(inst)
@@ -453,8 +483,28 @@ impl AppInstance {
             background: self.backgrounds.get("main").cloned(),
             last_frame: None,
         };
-        if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id, 1.0) {
+        let mut genie_restore = false;
+        let mut restore_maximized = false;
+        if let Some(rb) = self.restore_bounds.take() {
+            genie_restore = true;
+            if shell_mode_for_path(&load_session_shell()) != "mobile" {
+                surface.size = ((rb.w as u32).max(240), (rb.h as u32).max(180));
+                surface.position = Some((rb.x, rb.y));
+                restore_maximized = rb.was_maximized;
+            }
+        }
+        if let Some(mut slot) = DeskSurfaceSlot::create(
+            desk,
+            &surface,
+            &self.app_id,
+            1.0,
+            genie_restore,
+        ) {
             let win_id = slot.conf.win_id;
+            if restore_maximized {
+                let _ = desk.set_state(win_id, win_state::MAXIMIZED);
+                slot.was_maximized = true;
+            }
             let actual = (slot.conf.w.max(1) as u32, slot.conf.h.max(1) as u32);
             if actual != self.viewport {
                 self.viewport = actual;
@@ -521,11 +571,25 @@ impl AppInstance {
                         (ly as f32 * scale).round() as i32,
                     ));
                 }
+                let mut restore_maximized = false;
+                let mut genie_restore = false;
                 if main {
                     if !surface.centered && role != Role::Widget {
                         surface.position = None;
                     }
                     surface.default_title = self.title.clone();
+                    if role == Role::Normal
+                        && let Some(rb) = self.restore_bounds.take()
+                    {
+                        genie_restore = true;
+                        if shell_mode_for_path(&load_session_shell()) != "mobile" {
+                            let rw = (rb.w as u32).clamp(240, display.width.max(240));
+                            let rh = (rb.h as u32).clamp(180, display.height.max(180));
+                            surface.size = (rw, rh);
+                            surface.position = Some((rb.x, rb.y));
+                            restore_maximized = rb.was_maximized;
+                        }
+                    }
                 }
                 surface.background = self.backgrounds.get(&surface.id).cloned();
 
@@ -535,8 +599,18 @@ impl AppInstance {
                     self.surfaces.remove(ROOT_ID);
                 }
 
-                if let Some(slot) = DeskSurfaceSlot::create(desk, &surface, &self.app_id, scale) {
+                if let Some(mut slot) = DeskSurfaceSlot::create(
+                    desk,
+                    &surface,
+                    &self.app_id,
+                    scale,
+                    genie_restore,
+                ) {
                     let win_id = slot.conf.win_id;
+                    if restore_maximized {
+                        let _ = desk.set_state(win_id, win_state::MAXIMIZED);
+                        slot.was_maximized = true;
+                    }
                     let w = slot.conf.w.max(1) as u32;
                     let h = slot.conf.h.max(1) as u32;
                     if (w, h) != surface.size {
@@ -787,8 +861,15 @@ impl AppInstance {
             }
         }
 
-        let any_unpainted = self.slots.values().any(|s| s.shown && !s.has_frame());
-        if dirty_all || !dirty_roots.is_empty() || any_unpainted {
+        let any_unpainted = self
+            .slots
+            .values()
+            .any(|s| s.shown && (!s.has_frame() || (!s.in_flight && s.repaint_pending)));
+        let painted_any = dirty_all || !dirty_roots.is_empty() || any_unpainted;
+        if painted_any {
+            // Pin all strips touched or interned across every surface painted in
+            // this pass until after `slot.flush` has blitted them into SHM.
+            images.begin_frame();
             let t = self.tree.lock().unwrap();
             let assets = self.assets.as_deref();
             for surface in self.surfaces.iter_mut() {
@@ -798,9 +879,29 @@ impl AppInstance {
                 let Some(slot) = self.slots.get_mut(&surface.sid) else {
                     continue;
                 };
-                if !dirty_all && !dirty_roots.contains(&surface.root) && slot.has_frame() {
+                let needs_paint = dirty_all
+                    || dirty_roots.contains(&surface.root)
+                    || !slot.has_frame()
+                    || slot.repaint_pending;
+                if !needs_paint {
                     continue;
                 }
+                // Skip burning CPU on `paint_root` while a window is hidden,
+                // minimized, occluded, or has reclaimed SHM; defer until visible.
+                if slot.reclaimed
+                    || slot.conf.state == win_state::MINIMIZED
+                    || slot.lifecycle >= lifecycle::BACKGROUND
+                {
+                    slot.repaint_pending = true;
+                    continue;
+                }
+                // Coalesce rapid updates while a frame is already in flight to `deskd`
+                // so we never waste CPU painting intermediate frames before `FRAME_DONE`.
+                if slot.in_flight && slot.has_frame() {
+                    slot.repaint_pending = true;
+                    continue;
+                }
+                slot.repaint_pending = false;
                 let size = (surface.size.0 as f32, surface.size.1 as f32);
                 let frame = paint_root(
                     &t,
@@ -828,7 +929,17 @@ impl AppInstance {
         }
 
         for slot in self.slots.values_mut() {
+            if slot.reclaimed
+                && slot.shown
+                && slot.conf.state != win_state::MINIMIZED
+                && slot.lifecycle < lifecycle::BACKGROUND
+            {
+                slot.restore_surface(desk, images);
+            }
             slot.flush(desk, images);
+        }
+        if painted_any {
+            images.end_frame();
         }
     }
 
@@ -933,59 +1044,17 @@ impl AppInstance {
         }
         best.map(|(_, sid, lx, ly)| (sid, lx, ly))
     }
-
-    /// Formats one TSV telemetry record for `/tmp/nsh-apps.tsv` consumed by `/bin/taskmgr`.
-    fn telemetry_line(&self, host_pid: u32, now_us: u64) -> String {
-        let mut shm_bytes: u64 = 0;
-        let mut bg_bytes: u64 = 0;
-        let mut primary_win: i32 = 0;
-        let mut fallback_win: i32 = 0;
-        let mut surfaces: u32 = 0;
-        for slot in self.slots.values() {
-            surfaces += 1;
-            shm_bytes = shm_bytes.saturating_add(slot.shm_bytes());
-            bg_bytes = bg_bytes.saturating_add(slot.bg_bytes());
-            if fallback_win == 0 && slot.conf.win_id > 0 {
-                fallback_win = slot.conf.win_id;
-            }
-            if primary_win == 0
-                && slot.conf.win_id > 0
-                && matches!(slot.role, Role::Normal | Role::Dialog)
-            {
-                primary_win = slot.conf.win_id;
-            }
-        }
-        let win_id = if primary_win != 0 { primary_win } else { fallback_win };
-        // Per-instance isolated QuickJS VM + Taffy/ViewTree baseline (~1.5 MB) plus exact wallpaper/bg buffers.
-        let heap_bytes = bg_bytes.saturating_add(1_536_000);
-        let uptime_sec = now_us.saturating_sub(self.started_us) / 1_000_000;
-        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            self.instance_id,
-            host_pid,
-            clean(&self.app_id),
-            clean(&self.title),
-            clean(&self.source_path),
-            win_id,
-            shm_bytes,
-            heap_bytes,
-            surfaces,
-            uptime_sec,
-            self.cpu_us_total,
-        )
-    }
 }
 
-/// Unified pure-EwokOS multi-app NSH runtime owning one `/dev/desk` connection
-/// and one shared TrueType font engine.
+/// Pure-EwokOS isolated NSH runtime owning one `/dev/desk` connection and one
+/// loaded app (`RuntimeMode::App`) or session shell (`RuntimeMode::Shell`).
 pub struct MultiAppRuntime {
     desk: DeskConn,
     display: EwokDisplayInfo,
     text_engine: EwokTextEngine,
-    /// Shared bounded source-image decode cache across all in-process apps (12 MiB cap).
+    /// Bounded source-image decode cache (evicted after idle timeout).
     source_images: SourceImageCache,
-    /// Shared bounded ARGB strip & fitted-image cache across all in-process apps (10 MiB cap).
+    /// Bounded ARGB strip & fitted-image cache.
     images: ImageTable,
     apps: Vec<AppInstance>,
     /// Fast `deskd win_id -> (instance_id, sid)` lookup table.
@@ -998,23 +1067,28 @@ pub struct MultiAppRuntime {
     keyboard_height_px: i32,
     keyboard_duration_ms: u32,
     last_wm_push_us: u64,
-    last_telemetry_us: u64,
     wm_dirty: bool,
-    /// Most recent `ewok.settings.changed` payload replayed to newly launched
-    /// apps so windows opened after a live theme switch always match instantly.
+    last_trim_us: u64,
+    /// `SourceImageCache::activity` at the last trim check.
+    trim_image_activity: u64,
+    /// Most recent `ewok.settings.changed` payload synced via `/tmp/desk-settings.json`.
     last_settings: Option<Value>,
+    /// Active session shell mode (`"mobile"` or `"desktop"`).
+    session_mode: &'static str,
 }
 
 impl MultiAppRuntime {
     /// Connects to `/dev/desk`, queries primary display, and loads the shared font once.
     pub fn new(mode: RuntimeMode) -> Result<Self, String> {
+        let t_start = time_us();
         let flags = if mode.is_privileged_shell() {
             conn_flag::SHELL
                 | conn_flag::CAPTURE
                 | conn_flag::INPUT_INJECT
                 | conn_flag::WANT_TOUCH
         } else {
-            conn_flag::WANT_TOUCH
+            // `deskd` grants CAPTURE only to an app Zygote registered for it.
+            conn_flag::WANT_TOUCH | conn_flag::CAPTURE
         };
         let desk = DeskConn::connect_ex("/dev/desk", flags)
             .ok_or_else(|| "failed to connect to /dev/desk".to_string())?;
@@ -1043,10 +1117,12 @@ impl MultiAppRuntime {
             ),
             None => (ColorScheme::Dark, 0),
         };
+        let t_desk = time_us();
 
-        let text_engine = load_shared_font();
+        let (text_engine, font_src) = load_shared_font();
+        let t_font = time_us();
         klog_line(&format!(
-            "nsh: runtime ready ({}x{}@{:.2}x, safe={}x{}@{},{}, mode={:?})",
+            "nsh: runtime ready ({}x{}@{:.2}x, safe={}x{}@{},{}, mode={:?}, connect={:.1}ms font={:.1}ms/{font_src})",
             display.width,
             display.height,
             display_scale(&display),
@@ -1054,21 +1130,31 @@ impl MultiAppRuntime {
             display.safe_h,
             display.safe_x,
             display.safe_y,
-            mode
+            mode,
+            t_desk.saturating_sub(t_start) as f64 / 1000.0,
+            t_font.saturating_sub(t_desk) as f64 / 1000.0,
         ));
 
-        if mode.owns_launch_queue() {
-            let _ = fs::write(DAEMON_PID_PATH, format!("{}\n", std::process::id()));
-            let _ = fs::write(DAEMON_QUEUE_PATH, "");
-            let _ = fs::write(DAEMON_APPS_PATH, "");
+        if mode.is_privileged_shell() {
+            let _ = fs::write(SHELL_CTL_PATH, "");
         }
+
+        let (src_cap, src_bytes, strip_cap, strip_bytes) = match mode {
+            RuntimeMode::Shell => (12, 1024 * 1024, 192, 6 * 1024 * 1024),
+            RuntimeMode::App => (32, 8 * 1024 * 1024, 512, 16 * 1024 * 1024),
+        };
+
+        let last_settings = fs::read_to_string(DESK_SETTINGS_PATH)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let session_mode = shell_mode_for_path(&load_session_shell());
 
         Ok(Self {
             desk,
             display,
             text_engine,
-            source_images: SourceImageCache::with_limits(48, 12 * 1024 * 1024),
-            images: ImageTable::with_limits(384, 10 * 1024 * 1024),
+            source_images: SourceImageCache::with_limits(src_cap, src_bytes),
+            images: ImageTable::with_limits(strip_cap, strip_bytes),
             apps: Vec::new(),
             win_index: HashMap::new(),
             next_instance_id: 1,
@@ -1079,39 +1165,292 @@ impl MultiAppRuntime {
             keyboard_height_px: 0,
             keyboard_duration_ms: 0,
             last_wm_push_us: 0,
-            last_telemetry_us: 0,
             wm_dirty: false,
-            last_settings: None,
+            last_trim_us: 0,
+            trim_image_activity: 0,
+            last_settings,
+            session_mode,
         })
     }
 
-    /// Writes `/tmp/nsh-apps.tsv` so Task Manager can inspect every in-process NSH app.
-    fn write_apps_telemetry(&mut self) {
-        if !self.mode.owns_launch_queue() {
-            return;
-        }
-        let host_pid = std::process::id();
-        let now = time_us();
-        let mut out = String::with_capacity(self.apps.len() * 128);
-        for app in &self.apps {
-            out.push_str(&app.telemetry_line(host_pid, now));
-        }
-        let _ = fs::write(DAEMON_APPS_PATH, out);
-        self.last_telemetry_us = now;
+    /// Registers this process's logical app identity in `/tmp/nsh-procs/<pid>`
+    /// so `/bin/taskmgr` labels the real OS process with its app id & source path.
+    fn write_proc_identity(app_id: &str, title: &str, source_path: &str) {
+        let _ = fs::create_dir_all(NSH_PROCS_DIR);
+        let pid = std::process::id();
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let body = format!("{}\t{}\t{}\n", clean(app_id), clean(title), clean(source_path));
+        let _ = fs::write(format!("{NSH_PROCS_DIR}/{pid}"), body);
     }
 
-    /// Loads and starts an NSH app in-process inside this runtime.
+    /// Removes `/tmp/nsh-procs/<pid>` on clean exit.
+    fn remove_proc_identity() {
+        let pid = std::process::id();
+        let _ = fs::remove_file(format!("{NSH_PROCS_DIR}/{pid}"));
+    }
+
+    /// Reclaims SHM framebuffers of windows that have stayed occluded,
+    /// minimized, or hidden for at least `BG_RECLAIM_DELAY_US`.
+    fn reclaim_background_surfaces(&mut self, now: u64) {
+        let mut any_reclaimed = false;
+        let mut has_live_surface = false;
+        for app in &mut self.apps {
+            for slot in app.slots.values_mut() {
+                if !slot.reclaimed
+                    && slot.is_reclaimable()
+                    && (slot.lifecycle >= lifecycle::BACKGROUND
+                        || slot.conf.state == win_state::MINIMIZED
+                        || !slot.shown)
+                {
+                    if slot.bg_since_us == 0 {
+                        slot.note_background(now);
+                    } else if now.saturating_sub(slot.bg_since_us) >= BG_RECLAIM_DELAY_US
+                        && slot.reclaim_surface(&self.desk)
+                    {
+                        any_reclaimed = true;
+                    }
+                }
+                if !slot.reclaimed {
+                    has_live_surface = true;
+                }
+            }
+        }
+        // Keep strips referenced by `last_frame` so `restore_surface` paints
+        // pixel-identically with zero flash, while dropping decoded file caches
+        // and any historical bitmap strips no longer referenced by current frames.
+        if any_reclaimed && !has_live_surface {
+            self.source_images.clear();
+            crate::desk_ffi::trim_wallpaper(0);
+            let mut keep = std::collections::HashSet::new();
+            for app in &self.apps {
+                for slot in app.slots.values() {
+                    slot.collect_image_ids(&mut keep);
+                }
+            }
+            let freed = self.images.retain_ids(&keep);
+            if freed > 0 {
+                klog_line(&format!(
+                    "nsh: background cache trim freed {} KiB unused strips (kept {})",
+                    freed / 1024,
+                    keep.len()
+                ));
+            }
+        }
+    }
+
+    fn all_surfaces_reclaimed(&self) -> bool {
+        if self.mode.is_privileged_shell() || self.apps.is_empty() {
+            return false;
+        }
+        let mut saw_slot = false;
+        for app in &self.apps {
+            for slot in app.slots.values() {
+                saw_slot = true;
+                if !slot.reclaimed {
+                    return false;
+                }
+            }
+        }
+        saw_slot
+    }
+
+    /// Returns the timestamp when the sole isolated app became eligible for
+    /// deep background hibernation, or `None` if it must stay alive.
+    fn eligible_hibernate_since_us(&self) -> Option<u64> {
+        if self.mode != RuntimeMode::App || self.apps.len() != 1 {
+            return None;
+        }
+        let app = &self.apps[0];
+        if !app.hibernatable || app.keep_alive || !app.had_windows || app.ended {
+            return None;
+        }
+        let mut latest_bg_us = 0u64;
+        let mut has_normal = false;
+        for slot in app.slots.values() {
+            if slot.role != Role::Normal || !slot.reclaimed || slot.bg_since_us == 0 {
+                return None;
+            }
+            let bg_ok = if self.session_mode == "mobile" {
+                slot.lifecycle >= lifecycle::BACKGROUND
+                    || slot.conf.state == win_state::MINIMIZED
+                    || !slot.shown
+            } else {
+                slot.conf.state == win_state::MINIMIZED || !slot.shown
+            };
+            if !bg_ok {
+                return None;
+            }
+            has_normal = true;
+            latest_bg_us = latest_bg_us.max(slot.bg_since_us);
+        }
+        has_normal.then_some(latest_bg_us)
+    }
+
+    fn next_hibernate_wait_ms(&self, now: u64) -> Option<i32> {
+        let since = self.eligible_hibernate_since_us()?;
+        let delay = hibernate::effective_hibernate_delay_us()?;
+        let deadline = since.saturating_add(delay);
+        let rem_us = deadline.saturating_sub(now);
+        let rem_ms = (rem_us / 1000).min(i32::MAX as u64) as i32;
+        Some(rem_ms.max(50))
+    }
+
+    /// Snapshots and terminates an isolated app that has stayed in background
+    /// past `effective_hibernate_delay_us()`, freeing 100% of its private RAM.
+    fn maybe_hibernate_background_app(&mut self, now: u64) -> bool {
+        let Some(since) = self.eligible_hibernate_since_us() else {
+            return false;
+        };
+        let Some(delay) = hibernate::effective_hibernate_delay_us() else {
+            return false;
+        };
+        if now.saturating_sub(since) < delay {
+            return false;
+        }
+
+        // Notify the app synchronously so it can push its latest UI state via `ewok.state.save`.
+        let _ = self.apps[0]
+            .host
+            .send("ewok.lifecycle.willHibernate", json!({ "reason": "background_timeout" }));
+        for _ in 0..2 {
+            let _ = self.apps[0].pump();
+            self.serve_all_services();
+        }
+
+        // Re-check after `willHibernate` in case the app opted into keep-alive or exited.
+        if self.apps.is_empty() || self.apps[0].keep_alive || self.apps[0].ended {
+            return false;
+        }
+
+        let app = &self.apps[0];
+        let Some(primary) = app
+            .slots
+            .get(&0)
+            .or_else(|| app.slots.values().find(|s| s.role == Role::Normal))
+        else {
+            return false;
+        };
+        let orig_win_id = primary.conf.win_id;
+        if orig_win_id <= 0 {
+            return false;
+        }
+        let tid = hibernate::tombstone_id_for_win(orig_win_id);
+        let title = if !primary.title().is_empty() {
+            primary.title().to_string()
+        } else {
+            app.title.clone()
+        };
+        let snap = HibernateSnapshot {
+            id: tid,
+            orig_win_id,
+            app_id: app.app_id.clone(),
+            short_id: app.short_id.clone(),
+            title,
+            source_path: app.source_path.clone(),
+            hibernated_at_us: now,
+            bounds: HibernateBounds {
+                x: primary.conf.x,
+                y: primary.conf.y,
+                w: primary.conf.w,
+                h: primary.conf.h,
+                was_maximized: primary.was_maximized,
+            },
+            state: app.saved_state.clone(),
+        };
+
+        match hibernate::write_snapshot(&snap) {
+            Ok(bytes) => {
+                klog_line(&format!(
+                    "nsh: hibernated '{}' (pid={}, win={}, tombstone={}, snap={}B)",
+                    snap.app_id,
+                    std::process::id(),
+                    orig_win_id,
+                    tid,
+                    bytes
+                ));
+                true
+            }
+            Err(err) => {
+                klog_line(&format!(
+                    "nsh: hibernate snapshot failed for '{}': {err}",
+                    snap.app_id
+                ));
+                // Back off so a transient ramfs error never spins the event loop.
+                for slot in self.apps[0].slots.values_mut() {
+                    if slot.bg_since_us > 0 {
+                        slot.bg_since_us = now;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Gives back memory only an animation or a first paint needed.
+    fn trim_idle_caches(&mut self, now: u64) {
+        if now.saturating_sub(self.last_trim_us) < CACHE_IDLE_US {
+            return;
+        }
+        self.last_trim_us = now;
+        crate::desk_ffi::trim_wallpaper(CACHE_IDLE_US);
+        let activity = self.source_images.activity();
+        if activity == self.trim_image_activity && !self.source_images.is_empty() {
+            self.source_images.clear();
+        }
+        self.trim_image_activity = activity;
+    }
+
+    /// Logs what this process really holds (`ps` HEAP is only the break's high-water mark).
+    ///
+    /// Triggered by a `mem` line in `/tmp/nsh.shell.cmd`.
+    fn log_memory(&self) {
+        let [live, holes, used, hole_bytes, wallpaper] = crate::desk_ffi::mem_stat();
+        klog_line(&format!(
+            "nsh-mem: mode={:?} live={}K/{live} hole={}K/{holes} wallpaper={}K src_img={}K/{} strips={}K/{} apps={}",
+            self.mode,
+            used / 1024,
+            hole_bytes / 1024,
+            wallpaper / 1024,
+            self.source_images.total_bytes() / 1024,
+            self.source_images.len(),
+            self.images.total_bytes() / 1024,
+            self.images.len(),
+            self.apps.len(),
+        ));
+    }
+
+    /// Loads and starts an NSH app inside this isolated runtime process.
     pub fn launch_app(&mut self, target: &str, app_id: Option<&str>) -> Result<u32, String> {
+        self.launch_app_with_restore(target, app_id, None)
+    }
+
+    /// Loads and starts an NSH app, optionally restoring saved state & bounds
+    /// from a prior deep background hibernation snapshot.
+    pub fn launch_app_with_restore(
+        &mut self,
+        target: &str,
+        app_id: Option<&str>,
+        restore: Option<HibernateSnapshot>,
+    ) -> Result<u32, String> {
         let t0 = time_us();
+        let was_restored = restore.is_some();
+        let restored_state_bytes = restore
+            .as_ref()
+            .and_then(|s| s.state.as_ref())
+            .and_then(|v| serde_json::to_string(v).ok())
+            .map_or(0, |s| s.len());
         let loaded = load_app(target, app_id)?;
+        let t_load = time_us();
         let id = self.next_instance_id;
         self.next_instance_id += 1;
         let name = loaded.app_id.clone();
+        let title = loaded.title.clone();
 
         let mut inst = AppInstance::start(
             id,
             target,
             loaded,
+            restore,
             &self.text_engine,
             &self.display,
             self.color_scheme,
@@ -1126,6 +1465,7 @@ impl MultiAppRuntime {
             let _ = inst.pump();
             inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
         }
+        let t_engine = time_us();
         inst.paint_and_flush(
             &self.desk,
             &self.text_engine,
@@ -1133,26 +1473,42 @@ impl MultiAppRuntime {
             &mut self.images,
             &mut self.win_index,
         );
+        let t_paint = time_us();
 
-        let dt_us = time_us().saturating_sub(t0);
+        let dt_us = t_paint.saturating_sub(t0);
         inst.cpu_us_total = inst.cpu_us_total.saturating_add(dt_us);
         let dt_ms = dt_us / 1000;
-        klog_line(&format!(
-            "nsh: launched '{name}' from {target} in-process (inst={id}, {dt_ms} ms, active_apps={})",
-            self.apps.len() + 1
-        ));
         self.apps.push(inst);
-        self.write_apps_telemetry();
+        Self::write_proc_identity(&name, &title, target);
+        if was_restored {
+            klog_line(&format!(
+                "nsh: restored '{}' from hibernate snapshot (pid={}, {dt_ms} ms [load={:.1}ms engine={:.1}ms paint={:.1}ms], state={}B)",
+                name,
+                std::process::id(),
+                t_load.saturating_sub(t0) as f64 / 1000.0,
+                t_engine.saturating_sub(t_load) as f64 / 1000.0,
+                t_paint.saturating_sub(t_engine) as f64 / 1000.0,
+                restored_state_bytes,
+            ));
+        } else {
+            klog_line(&format!(
+                "nsh: launched '{name}' from {target} (pid={}, {dt_ms} ms [load={:.1}ms engine={:.1}ms paint={:.1}ms], mode={:?})",
+                std::process::id(),
+                t_load.saturating_sub(t0) as f64 / 1000.0,
+                t_engine.saturating_sub(t_load) as f64 / 1000.0,
+                t_paint.saturating_sub(t_engine) as f64 / 1000.0,
+                self.mode,
+            ));
+        }
         Ok(id)
     }
 
-    /// Runs the unified cooperative event loop until all apps exit (or forever in `--daemon` mode).
+    /// Runs the process event loop until the app exits (or forever in `--shell` mode).
     pub fn run(&mut self) {
-        let mut last_queue_check_us = time_us();
-        let mut last_shell_check_us = last_queue_check_us;
+        let mut last_shell_check_us = time_us();
 
         loop {
-            // 1. Drain pending `ewok.*` service calls across all apps.
+            // 1. Drain pending `ewok.*` service calls.
             self.serve_all_services();
 
             // 2. Pump engines, apply window commands, paint & flush dirty surfaces.
@@ -1214,28 +1570,18 @@ impl MultiAppRuntime {
                 }
             }
 
-            // 4. Reap ended apps cleanly to free their JS VM & shm memory.
-            let reaped = self.reap_ended_apps();
-            if reaped {
-                self.write_apps_telemetry();
-            }
+            // 4. Reap ended app and exit isolated process so the kernel reclaims 100% of RAM.
+            let _ = self.reap_ended_apps();
             if !self.mode.is_resident() && self.apps.is_empty() {
-                klog_line("nsh: all apps exited, shutting down");
+                klog_line(&format!(
+                    "nsh: app exited (pid={}), shutting down",
+                    std::process::id()
+                ));
                 break;
             }
 
-            // 5. Poll `/tmp/nsh.queue` (AppDaemon) and `/tmp/nsh.shell.switch` (Shell)
-            // using independent clocks so CombinedDaemon never starves either queue.
+            // 5. Poll privileged `--shell` control commands & shell hot-switch triggers.
             let now_poll = time_us();
-            if self.mode.owns_launch_queue() {
-                if now_poll.saturating_sub(last_queue_check_us) >= 120_000 {
-                    last_queue_check_us = now_poll;
-                    self.poll_launch_queue();
-                }
-                if now_poll.saturating_sub(self.last_telemetry_us) >= 1_000_000 {
-                    self.write_apps_telemetry();
-                }
-            }
             if self.mode.is_privileged_shell()
                 && now_poll.saturating_sub(last_shell_check_us) >= 200_000
             {
@@ -1243,14 +1589,26 @@ impl MultiAppRuntime {
                 self.poll_shell_switch();
             }
 
-            // 6. Wait for the next `deskd` event (bounded by timer wakeup or IPC poll).
+            self.reclaim_background_surfaces(now_poll);
+            if self.maybe_hibernate_background_app(now_poll) {
+                break;
+            }
+            self.trim_idle_caches(now_poll);
+
+            // 6. Wait for the next `deskd` event (bounded by timer wakeup or shell poll).
+            // When an isolated app has all surfaces reclaimed in the background,
+            // sleep up to 10 s (or until the deep-hibernate deadline) between idle
+            // housekeeping ticks (`desk_wait_event` still wakes in microseconds).
             let mut wait_ms = if self.wm_dirty {
                 50
-            } else if self.mode.owns_launch_queue() {
-                100
+            } else if self.all_surfaces_reclaimed() && capture_wait_ms.is_none() {
+                10_000
             } else {
                 250
             };
+            if let Some(h_ms) = self.next_hibernate_wait_ms(now_poll) {
+                wait_ms = wait_ms.min(h_ms);
+            }
             if let Some(c_ms) = capture_wait_ms {
                 wait_ms = wait_ms.min(c_ms);
             }
@@ -1278,9 +1636,7 @@ impl MultiAppRuntime {
         for app in &mut self.apps {
             app.destroy_all(&self.desk, &mut self.win_index);
         }
-        if self.mode.owns_launch_queue() {
-            let _ = fs::remove_file(DAEMON_PID_PATH);
-        }
+        Self::remove_proc_identity();
     }
 
     fn any_pending_wake(&self) -> bool {
@@ -1290,15 +1646,18 @@ impl MultiAppRuntime {
     }
 
     fn serve_all_services(&mut self) {
-        let mut pending_launches: Vec<(String, Option<String>)> = Vec::new();
         let mut pending_shell_switch: Option<String> = None;
+        let mut pending_shell_cmds: Vec<Value> = Vec::new();
         let mut bg_updates: Vec<(usize, String, Option<Value>)> = Vec::new();
         let mut broadcasts: Vec<(String, Value)> = Vec::new();
         let mut refresh_display = false;
+        let mut refresh_wm = false;
+        let runtime_is_privileged = self.mode.is_privileged_shell();
 
         for (idx, app) in self.apps.iter_mut().enumerate() {
             let caller_win_id = app.primary_desk_win_id();
             let caller_inst_id = app.instance_id;
+            let caller_is_shell = app.is_shell && runtime_is_privileged;
             while let Ok(req) = app.services_rx.try_recv() {
                 let target_win_id = match req.call.data().get("window").and_then(Value::as_str) {
                     Some(name) if !name.is_empty() => app.desk_win_id_for_name(name),
@@ -1309,6 +1668,9 @@ impl MultiAppRuntime {
                     &self.display,
                     target_win_id,
                     caller_inst_id,
+                    caller_is_shell,
+                    runtime_is_privileged,
+                    app.saved_state.as_ref(),
                     &req,
                 );
                 if matches!(req.name, "window.startMove" | "window.startResize")
@@ -1344,9 +1706,6 @@ impl MultiAppRuntime {
 
                 if let Some(action) = outcome.action {
                     match action {
-                        RuntimeAction::LaunchNshApp { target, app_id } => {
-                            pending_launches.push((target, app_id));
-                        }
                         RuntimeAction::SetWmSubscribe { enabled, filter } => {
                             app.wm_subscribed = enabled;
                             app.wm_filter = filter;
@@ -1381,27 +1740,33 @@ impl MultiAppRuntime {
                         RuntimeAction::SwitchShell { shell } => {
                             pending_shell_switch = Some(shell);
                         }
+                        RuntimeAction::ForwardShellCommand { command } => {
+                            pending_shell_cmds.push(command);
+                        }
+                        RuntimeAction::SaveAppState { state } => {
+                            app.saved_state = if state.is_null() { None } else { Some(state) };
+                        }
+                        RuntimeAction::SetKeepAlive { active } => {
+                            app.keep_alive = active;
+                        }
+                        RuntimeAction::RefreshWmWindows => {
+                            refresh_wm = true;
+                        }
                     }
                 }
             }
         }
 
+        if refresh_wm {
+            self.wm_dirty = true;
+        }
         if refresh_display {
             self.refresh_display();
         }
 
         for (name, payload) in broadcasts {
             if name == "ewok.settings.changed" {
-                match (&mut self.last_settings, &payload) {
-                    (Some(Value::Object(dst)), Value::Object(src)) => {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
-                        }
-                    }
-                    _ => {
-                        self.last_settings = Some(payload.clone());
-                    }
-                }
+                self.merge_and_persist_settings(&payload);
             }
             for app in &self.apps {
                 let _ = app.host.send(&name, payload.clone());
@@ -1414,17 +1779,31 @@ impl MultiAppRuntime {
             }
         }
 
-        for (target, app_id) in pending_launches {
-            // In separated `--shell` mode, hand off user apps to the unprivileged
-            // `--app-daemon` process so shell & apps stay isolated.
-            if self.mode == RuntimeMode::Shell
-                && try_delegate_to_daemon(&target, app_id.as_deref())
-            {
-                klog_line(&format!("nsh-shell: delegated '{target}' to app-daemon"));
-                continue;
-            }
-            if let Err(err) = self.launch_app(&target, app_id.as_deref()) {
-                klog_line(&format!("nsh: in-process launch '{target}' failed: {err}"));
+        if !pending_shell_cmds.is_empty() {
+            for cmd in pending_shell_cmds {
+                if self.mode.is_privileged_shell() {
+                    self.execute_shell_command(&cmd);
+                } else if let Ok(line) = serde_json::to_string(&cmd) {
+                    use std::io::Write as _;
+                    let payload = format!("{line}\n");
+                    let wrote = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(SHELL_CTL_PATH)
+                        .and_then(|mut f| f.write_all(payload.as_bytes()))
+                        .is_ok();
+                    if !wrote {
+                        let tmp = format!("{SHELL_CTL_PATH}.tmp");
+                        let ok = if fs::write(&tmp, &payload).is_ok() {
+                            fs::rename(&tmp, SHELL_CTL_PATH).is_ok()
+                        } else {
+                            fs::write(SHELL_CTL_PATH, &payload).is_ok()
+                        };
+                        if !ok {
+                            klog_line(&format!("nsh: failed to forward shell cmd: {line}"));
+                        }
+                    }
+                }
             }
         }
 
@@ -1432,7 +1811,7 @@ impl MultiAppRuntime {
             if self.mode.is_privileged_shell() {
                 self.switch_shell(&shell);
             } else {
-                // Unprivileged AppDaemon (e.g. System Settings): hand off to `--shell`
+                // Isolated unprivileged app (e.g. System Settings): hand off to `--shell`
                 // via atomic trigger file and notify local apps.
                 let tmp = format!("{SHELL_SWITCH_PATH}.tmp");
                 if fs::write(&tmp, format!("{shell}\n")).is_ok() {
@@ -1452,6 +1831,29 @@ impl MultiAppRuntime {
     }
 
     fn poll_shell_switch(&mut self) {
+        // Take the queue by renaming it: a command appended while this batch is
+        // read starts a new file instead of being wiped with the old one.
+        let taken = format!("{SHELL_CTL_PATH}.taken");
+        if fs::rename(SHELL_CTL_PATH, &taken).is_ok()
+            && let Ok(raw_cmds) = fs::read_to_string(&taken)
+        {
+            let _ = fs::remove_file(&taken);
+            for line in raw_cmds.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "mem" {
+                    self.log_memory();
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(cmd) => self.execute_shell_command(&cmd),
+                    Err(e) => klog_line(&format!("nsh-shell: invalid ctl cmd '{trimmed}': {e}")),
+                }
+            }
+        }
+
         let Ok(raw) = fs::read_to_string(SHELL_SWITCH_PATH) else {
             return;
         };
@@ -1459,6 +1861,88 @@ impl MultiAppRuntime {
         let target = raw.trim();
         if crate::tsx_loader::is_valid_shell_target(target) {
             self.switch_shell(target);
+        }
+    }
+
+    fn execute_shell_command(&mut self, cmd: &Value) {
+        let Some(op) = cmd.get("op").and_then(Value::as_str) else {
+            return;
+        };
+        match op {
+            "theme.set" => {
+                let flags = cmd.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let scheme = cmd.get("scheme").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let accent = cmd.get("accent").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let theme = cmd
+                    .get("theme")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let rc = self.desk.set_theme(flags, scheme, accent, theme);
+                if rc != 0 {
+                    klog_line(&format!("nsh-shell: delegated theme.set failed (rc={rc})"));
+                }
+                if let Some(bc) = cmd.get("broadcast") {
+                    self.merge_and_persist_settings(bc);
+                    for app in &self.apps {
+                        let _ = app.host.send("ewok.settings.changed", bc.clone());
+                    }
+                }
+            }
+            "window.setTransform" => {
+                let int = |k: &str| cmd.get(k).and_then(Value::as_i64).unwrap_or(0) as i32;
+                let win_id = int("winId");
+                // Apps may move each other's windows, never the shell's own surfaces.
+                let is_app_window = self.desk.win_list(0).iter().any(|w| {
+                    w.win_id == win_id && matches!(w.kind, win_type::NORMAL | win_type::DIALOG)
+                });
+                if is_app_window {
+                    let rc = self.desk.set_transform(
+                        win_id,
+                        int("flags") as u32,
+                        int("tx"),
+                        int("ty"),
+                        int("scaleX"),
+                        int("scaleY"),
+                        int("opacity") as u32,
+                        int("durationMs") as u32,
+                    );
+                    if rc != 0 {
+                        klog_line(&format!(
+                            "nsh-shell: delegated window.setTransform({win_id}) failed (rc={rc})"
+                        ));
+                    }
+                }
+            }
+            "display.setMode" => {
+                let w = cmd.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let h = cmd.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if w >= 640 && h >= 480 {
+                    let rc = self.desk.set_display_mode(0, w, h);
+                    if rc == 0 {
+                        self.refresh_display();
+                    } else {
+                        klog_line(&format!(
+                            "nsh-shell: delegated display.setMode({w}x{h}) failed (rc={rc})"
+                        ));
+                    }
+                }
+            }
+            "display.setConfig" => {
+                let mask = cmd.get("mask").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let rot = cmd.get("rotation").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let scale = cmd.get("scale").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if mask != 0 {
+                    let rc = self.desk.set_display_config(0, mask, rot, scale);
+                    if rc == 0 {
+                        self.refresh_display();
+                    } else {
+                        klog_line(&format!(
+                            "nsh-shell: delegated display.setConfig(mask={mask}) failed (rc={rc})"
+                        ));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1536,6 +2020,12 @@ impl MultiAppRuntime {
                 i += 1;
             }
         }
+        // Evict raster strips & decoded source icons owned by the previous shell
+        // so desktop <-> desktop-mobile switches do not accumulate stale strips.
+        self.source_images.clear();
+        self.images.clear();
+        self.last_trim_us = time_us();
+        self.trim_image_activity = self.source_images.activity();
 
         self.wm_dirty = true;
         let mode = crate::tsx_loader::shell_mode_for_path(target);
@@ -1591,48 +2081,28 @@ impl MultiAppRuntime {
         {
             crate::desk_ffi::release_capture_shm();
         }
+        if reaped && self.apps.is_empty() {
+            self.source_images.clear();
+            self.images.clear();
+        }
         reaped
     }
 
-    fn poll_launch_queue(&mut self) {
-        let Ok(content) = fs::read_to_string(DAEMON_QUEUE_PATH) else {
-            return;
-        };
-        if content.trim().is_empty() {
-            return;
-        }
-        let _ = fs::write(DAEMON_QUEUE_PATH, "");
-        let mut need_reap = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut parts = trimmed.splitn(2, '\t');
-            let target = parts.next().unwrap_or("");
-            let arg = parts.next().filter(|s| !s.is_empty());
-            if target == "close" {
-                if let Some(id_str) = arg
-                    && let Ok(inst_id) = id_str.trim().parse::<u32>()
-                {
-                    for app in &mut self.apps {
-                        if app.instance_id == inst_id && !app.is_shell {
-                            app.ended = true;
-                            need_reap = true;
-                        }
-                    }
+    fn merge_and_persist_settings(&mut self, patch: &Value) {
+        match (&mut self.last_settings, patch) {
+            (Some(Value::Object(dst)), Value::Object(src)) => {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
                 }
-                continue;
             }
-            if !target.is_empty()
-                && let Err(err) = self.launch_app(target, arg)
-            {
-                klog_line(&format!("nsh: queued launch '{target}' failed: {err}"));
+            _ => {
+                self.last_settings = Some(patch.clone());
             }
         }
-        if need_reap && self.reap_ended_apps() {
-            self.write_apps_telemetry();
-            self.wm_dirty = true;
+        if let Some(ref cur) = self.last_settings
+            && let Ok(text) = serde_json::to_string(cur)
+        {
+            let _ = fs::write(DESK_SETTINGS_PATH, text);
         }
     }
 
@@ -1819,8 +2289,19 @@ impl MultiAppRuntime {
 
         match ev.kind {
             evt::FRAME_DONE => {
+                let mut needs_repaint = false;
                 if let Some(slot) = app.slots.get_mut(&sid) {
                     slot.on_frame_done(&self.desk, &self.images);
+                    needs_repaint = slot.repaint_pending;
+                }
+                if needs_repaint {
+                    app.paint_and_flush(
+                        &self.desk,
+                        &self.text_engine,
+                        &mut self.source_images,
+                        &mut self.images,
+                        &mut self.win_index,
+                    );
                 }
             }
             evt::WIN_CONFIGURE => {
@@ -1837,11 +2318,22 @@ impl MultiAppRuntime {
                     slot.conf.w = ev.i2;
                     slot.conf.h = ev.i3;
                     slot.conf.state = ev.u0;
+                    if !is_min {
+                        slot.was_maximized = ev.u0 == win_state::MAXIMIZED;
+                    }
                     slot.conf.flags = ev.u1;
                     slot.conf.epoch = ev.u2;
                     if w != slot.surf.width || h != slot.surf.height {
                         slot.resize_surface(&self.desk, w, h);
                         slot.invalidate_frame();
+                    }
+                    if is_min {
+                        slot.note_background(time_us());
+                    } else if was_min {
+                        slot.clear_background_timer();
+                        if slot.reclaimed {
+                            slot.restore_surface(&self.desk, &self.images);
+                        }
                     }
                 }
                 if let Some(vis) = vis_changed {
@@ -2088,12 +2580,39 @@ impl MultiAppRuntime {
             }
             evt::WIN_LIFECYCLE => {
                 let new_state = ev.u0;
+                let mut need_repaint = false;
                 if let Some(slot) = app.slots.get_mut(&sid) {
                     let was_bg = slot.lifecycle >= lifecycle::BACKGROUND;
                     slot.lifecycle = new_state;
-                    if was_bg && new_state < lifecycle::BACKGROUND && slot.dirty {
-                        slot.flush(&self.desk, &self.images);
+                    if new_state >= lifecycle::BACKGROUND {
+                        slot.note_background(time_us());
+                    } else {
+                        slot.clear_background_timer();
+                        if slot.reclaimed {
+                            slot.restore_surface(&self.desk, &self.images);
+                            if !slot.has_frame() || slot.dirty || slot.repaint_pending {
+                                need_repaint = true;
+                            }
+                        } else if was_bg && (slot.dirty || slot.repaint_pending) {
+                            if slot.repaint_pending {
+                                need_repaint = true;
+                            } else {
+                                slot.flush(&self.desk, &self.images);
+                            }
+                        }
                     }
+                }
+                if need_repaint {
+                    if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root) {
+                        app.mark_root_dirty(root);
+                    }
+                    app.paint_and_flush(
+                        &self.desk,
+                        &self.text_engine,
+                        &mut self.source_images,
+                        &mut self.images,
+                        &mut self.win_index,
+                    );
                 }
                 let nsh_lc = match new_state {
                     lifecycle::ACTIVE => Lifecycle::Active,
@@ -2150,47 +2669,98 @@ impl MultiAppRuntime {
     }
 }
 
-/// Attempts to forward a CLI launch request to an already-running `--daemon`
-/// instance via `/tmp/nsh.queue`. Returns `true` if handed off cleanly.
-pub fn try_delegate_to_daemon(target: &str, app_id: Option<&str>) -> bool {
-    let Ok(pid_txt) = fs::read_to_string(DAEMON_PID_PATH) else {
-        return false;
-    };
-    let Ok(pid) = pid_txt.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid == 0 || pid == std::process::id() {
-        return false;
-    }
-    let line = match app_id {
-        Some(id) => format!("{target}\t{id}\n"),
-        None => format!("{target}\n"),
-    };
-    use std::io::Write as _;
-    let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(DAEMON_QUEUE_PATH)
-    else {
-        return false;
-    };
-    f.write_all(line.as_bytes()).is_ok()
+fn read_zygote_pid() -> Option<u32> {
+    let text = fs::read_to_string(ZYGOTE_PID_PATH).ok()?;
+    let pid = text.split_whitespace().next()?.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
 }
 
-fn load_shared_font() -> EwokTextEngine {
+/// Returns `true` when `/bin/nsh --zygote` has advertised a live PID.
+pub fn zygote_is_active() -> bool {
+    read_zygote_pid().is_some()
+}
+
+/// Requests `/bin/nsh --zygote` to COW-fork an isolated NSH app process (sharing
+/// `.text`/`.rodata`/`.data.rel.ro` physical pages) via an atomic per-request
+/// file inside `/tmp/nsh.zygote.d/` (zero concurrent overwrite races), then
+/// wakes Zygote immediately via `proc_wakeup_by` cross-core IPI.
+pub fn try_spawn_via_zygote(args: &[String]) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+
+    let Some(zpid) = read_zygote_pid() else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    if args.iter().any(|a| {
+        a.is_empty()
+            || a.contains('\n')
+            || a.contains('\r')
+            || a.contains(' ')
+            || a.contains('\t')
+            || matches!(
+                a.as_str(),
+                "--shell" | "--zygote" | "--daemon" | "--app-daemon" | "-d"
+            )
+    }) {
+        return false;
+    }
+    let _ = fs::create_dir_all(ZYGOTE_QUEUE_DIR);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let req_path = format!("{ZYGOTE_QUEUE_DIR}/r.{pid}.{seq}");
+    let line = format!("{}\n", args.join(" "));
+    if fs::write(&req_path, line.as_bytes()).is_err() {
+        return false;
+    }
+    crate::desk_ffi::zygote_wakeup(zpid as i32);
+    true
+}
+
+const FONT_RODATA_STAMP_PATH: &str = "/tmp/nsh.font.rodata";
+
+fn font_file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some((mtime, meta.len()))
+}
+
+fn load_shared_font() -> (EwokTextEngine, &'static str) {
+    let cached = fs::read_to_string(FONT_RODATA_STAMP_PATH).ok();
     for candidate in [
         "/usr/system/fonts/SarasaMonoSC-Regular.ttf",
         "/usr/system/fonts/system.ttf",
         "/usr/share/fonts/SarasaMonoSC-Regular.ttf",
     ] {
         let p = Path::new(candidate);
-        if p.is_file() {
-            klog_line(&format!("nsh: loading shared font {candidate}"));
-            return EwokTextEngine::new(Some(p));
+        let Some((mtime, len)) = font_file_stamp(p) else {
+            continue;
+        };
+        let expected_line = format!("{candidate}\t{mtime}\t{len}\n");
+        if cached.as_deref() == Some(expected_line.as_str())
+            && let Some(engine) = EwokTextEngine::from_builtin()
+        {
+            return (engine, "rodata-fast");
         }
+        klog_line(&format!("nsh: loading shared font {candidate}"));
+        let engine = EwokTextEngine::new(Some(p));
+        if engine.uses_builtin_metrics() {
+            let _ = fs::write(FONT_RODATA_STAMP_PATH, expected_line.as_bytes());
+            return (engine, "rodata");
+        }
+        return (engine, "parsed");
     }
     klog_line("nsh: warning: system TTF not found, using fallback metrics");
-    EwokTextEngine::new(None)
+    (EwokTextEngine::new(None), "fallback")
 }
 
 fn role_layer(role: Role) -> u8 {

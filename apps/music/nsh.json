@@ -29,7 +29,10 @@
       "ewok.subsurface.attach",
       "ewok.subsurface.cmd",
       "ewok.subsurface.status",
-      "ewok.subsurface.detach"
+      "ewok.subsurface.detach",
+      "ewok.state.save",
+      "ewok.state.load",
+      "ewok.lifecycle.setKeepAlive"
     ]
   }
 }

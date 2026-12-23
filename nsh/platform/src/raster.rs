@@ -90,6 +90,19 @@ impl SourceImageCache {
         self.total_bytes
     }
 
+    /// Lookup counter: unchanged between two reads means nothing used the cache.
+    pub fn activity(&self) -> u64 {
+        self.tick
+    }
+
+    /// Drops every decoded image. Fitted strips live in [`ImageTable`], so
+    /// what is on screen keeps painting; a new size decodes again.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
@@ -199,6 +212,24 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     let s = std::str::from_utf8(head).unwrap_or("");
     let trimmed = s.trim_start();
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && s.contains("<svg"))
+}
+
+/// Returns `true` when `source` is an inline `data:` URI or SVG whose decoded
+/// raster is sized directly for the target box and immediately interned in
+/// [`ImageTable::fitted`], so retaining a duplicate supersampled RGBA copy in
+/// [`SourceImageCache`] only inflates the process heap break.
+fn is_ephemeral_source(source: &ImageSource) -> bool {
+    let uri = source.uri.as_ref();
+    if uri.starts_with("data:") || uri.ends_with(".svg") || uri.ends_with(".SVG") {
+        return true;
+    }
+    #[cfg(feature = "svg")]
+    if let Some(data) = &source.data
+        && looks_like_svg(data.bytes())
+    {
+        return true;
+    }
+    false
 }
 
 /// Renders `src` into a `dst_w × dst_h` straight-alpha **A,R,G,B** buffer
@@ -552,6 +583,11 @@ pub struct ImageTable {
     max_strips: usize,
     max_bytes: usize,
     tick: Cell<u64>,
+    /// Non-zero tick marking the start of the active frame; strips with
+    /// `last_used >= frame_epoch` are pinned against intra-frame eviction so
+    /// high-image-density panes (e.g. Wallpaper grid at 2× Retina) can never
+    /// evict earlier icons/images emitted in the same display list.
+    frame_epoch: u64,
 }
 
 impl Default for ImageTable {
@@ -575,7 +611,24 @@ impl ImageTable {
             max_strips: max_strips.max(1),
             max_bytes: max_bytes.max(1),
             tick: Cell::new(0),
+            frame_epoch: 0,
         }
+    }
+
+    /// Marks the beginning of a frame paint/flush pass so strips touched or
+    /// interned during this frame cannot be evicted before rendering finishes.
+    pub fn begin_frame(&mut self) {
+        self.frame_epoch = self.next_tick();
+    }
+
+    /// Ends the current frame pin window, allowing normal LRU eviction on later frames.
+    pub fn end_frame(&mut self) {
+        self.frame_epoch = 0;
+    }
+
+    /// Returns the active frame epoch (`0` when no frame pin is active).
+    pub fn frame_epoch(&self) -> u64 {
+        self.frame_epoch
     }
 
     /// Number of currently interned bitmap strips.
@@ -586,6 +639,35 @@ impl ImageTable {
     /// Returns `true` when no strips are stored.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Drops all cached bitmap strips and fitted-image recipes.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.fitted.clear();
+        self.fitted.shrink_to_fit();
+        self.total_bytes = 0;
+        self.frame_epoch = 0;
+    }
+
+    /// Retains only bitmap strips whose IDs are in `keep` (e.g. strips
+    /// referenced by a backgrounded window's `last_frame` for zero-flash
+    /// restore), dropping historical strips from scrolled/previous views and
+    /// shrinking internal hash maps. Returns the number of ARGB bytes freed.
+    pub fn retain_ids(&mut self, keep: &std::collections::HashSet<u32>) -> usize {
+        let before = self.total_bytes;
+        self.entries.retain(|id, _| keep.contains(id));
+        self.fitted
+            .retain(|_, rec| rec.strips.iter().all(|(_, _, _, sid)| keep.contains(sid)));
+        self.total_bytes = self.entries.values().map(|s| s.data.len()).sum();
+        if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(16) {
+            self.entries.shrink_to_fit();
+        }
+        if self.fitted.capacity() > self.fitted.len().saturating_mul(2).saturating_add(16) {
+            self.fitted.shrink_to_fit();
+        }
+        before.saturating_sub(self.total_bytes)
     }
 
     /// Total ARGB bytes currently held across all stored strips.
@@ -639,6 +721,7 @@ impl ImageTable {
             let Some(&victim) = self
                 .entries
                 .iter()
+                .filter(|(_, s)| self.frame_epoch == 0 || s.last_used.get() < self.frame_epoch)
                 .min_by_key(|(_, s)| s.last_used.get())
                 .map(|(k, _)| k)
             else {
@@ -763,15 +846,29 @@ impl ImageTable {
 
         // Cache miss: decode/resolve source at supersampled resolution, fit once, intern strips.
         let side = w.max(h);
-        let target_px = if side <= 128 {
-            side.saturating_mul(4).clamp(128, 512)
+        let is_inline_or_svg = is_ephemeral_source(source);
+        let target_px = if is_inline_or_svg {
+            // 2× supersampling gives crisp area-box AA on Retina displays while
+            // avoiding 4× (up to 1 MiB/icon) transient heap spikes.
+            side.saturating_mul(2).clamp(64, 384)
         } else {
             side.saturating_mul(2).clamp(64, 2048)
         };
-        let Some(decoded) = source_images.resolve(source, assets, target_px) else {
-            return;
+        // Inline/SVG sources are already rasterized directly for `(w, h)` and
+        // immediately interned as fitted strips in `ImageTable::fitted`. Skipping
+        // `SourceImageCache` avoids retaining multi-MiB supersampled RGBA copies
+        // on the process `sbrk` heap (which permanently inflates the heap break).
+        let argb = if is_inline_or_svg {
+            let Some(decoded) = decode_source(source, assets, target_px) else {
+                return;
+            };
+            fit_to_argb(&decoded, w, h, resize_mode, position, tint, opacity)
+        } else {
+            let Some(decoded) = source_images.resolve(source, assets, target_px) else {
+                return;
+            };
+            fit_to_argb(&decoded, w, h, resize_mode, position, tint, opacity)
         };
-        let argb = fit_to_argb(&decoded, w, h, resize_mode, position, tint, opacity);
 
         let row_bytes = w as usize * 4;
         let rows_per_strip = (MAX_IMAGE_PIXELS / w).max(1);
@@ -792,6 +889,7 @@ impl ImageTable {
             && let Some(victim) = self
                 .fitted
                 .iter()
+                .filter(|(_, r)| self.frame_epoch == 0 || r.last_used < self.frame_epoch)
                 .min_by_key(|(_, r)| r.last_used)
                 .map(|(&k, _)| k)
         {
@@ -909,6 +1007,43 @@ mod tests {
     }
 
     #[test]
+    fn image_table_pins_current_frame_strips_against_intra_frame_eviction() {
+        // Tiny budget (32 bytes = 2 strips) simulating a high-DPI Wallpaper grid
+        // whose thumbnails exceed max_bytes after sidebar icons were emitted first.
+        let mut table = ImageTable::with_limits(2, 32);
+        let stale = vec![9u8; 16];
+        let id_stale = table.intern(2, 2, &stale);
+
+        table.begin_frame();
+        let icon1 = vec![1u8; 16];
+        let icon2 = vec![2u8; 16];
+        let wp1 = vec![3u8; 16];
+        let wp2 = vec![4u8; 16];
+
+        let id_icon1 = table.intern(2, 2, &icon1);
+        let id_icon2 = table.intern(2, 2, &icon2);
+        // Inserting wallpapers past the 32-byte cap must evict the stale previous-frame
+        // strip, NEVER the sidebar icons emitted earlier in this same frame.
+        let id_wp1 = table.intern(2, 2, &wp1);
+        let id_wp2 = table.intern(2, 2, &wp2);
+
+        assert!(table.get_strip(id_stale).is_none());
+        assert!(table.get_strip(id_icon1).is_some());
+        assert!(table.get_strip(id_icon2).is_some());
+        assert!(table.get_strip(id_wp1).is_some());
+        assert!(table.get_strip(id_wp2).is_some());
+        table.end_frame();
+
+        // On the next frame, unreferenced strips from the previous frame become evictable.
+        table.begin_frame();
+        let next = vec![5u8; 16];
+        let id_next = table.intern(2, 2, &next);
+        assert!(table.get_strip(id_next).is_some());
+        assert!(table.len() <= 2);
+        table.end_frame();
+    }
+
+    #[test]
     fn source_image_cache_evicts_lru_entries_under_budget() {
         let mut cache = SourceImageCache::with_limits(2, 1024);
         let src1 = ImageSource { uri: "nonexistent://one.png".into(), ..Default::default() };
@@ -953,5 +1088,37 @@ mod tests {
         assert_eq!(out.len(), 4);
         assert!((out[0] as i32 - 128).abs() <= 1, "expected ~50% alpha, got {}", out[0]);
         assert_eq!(&out[1..4], &[255, 255, 255], "expected pure white without dark fringe");
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn inline_svg_skips_source_image_cache_and_caches_fitted_strips() {
+        let mut src_cache = SourceImageCache::default();
+        let mut table = ImageTable::new();
+        let mut ops = Vec::new();
+        let svg_uri = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%230A84FF'/></svg>";
+        let src = ImageSource { uri: svg_uri.into(), ..Default::default() };
+
+        table.emit_fitted_image(
+            &src,
+            &mut src_cache,
+            None,
+            0,
+            0,
+            32,
+            32,
+            ResizeMode::Contain,
+            ObjectPosition::CENTER,
+            None,
+            1.0,
+            200,
+            200,
+            &mut ops,
+        );
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(table.len(), 1);
+        assert_eq!(src_cache.len(), 0);
+        assert_eq!(src_cache.total_bytes(), 0);
     }
 }

@@ -412,12 +412,16 @@ int32_t desk_win_destroy(desk_conn_t* c, int32_t win_id) {
     return desk_call(c, DESK_REQ_WIN_DESTROY, &req, sizeof(req), NULL, 0, NULL);
 }
 
-int32_t desk_win_show(desk_conn_t* c, int32_t win_id, bool show) {
+int32_t desk_win_show_ex(desk_conn_t* c, int32_t win_id, uint32_t mode) {
     desk_req_win_show_t req;
     memset(&req, 0, sizeof(req));
     req.win_id = win_id;
-    req.show = show ? 1u : 0u;
+    req.show = mode;
     return desk_call(c, DESK_REQ_WIN_SHOW, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_show(desk_conn_t* c, int32_t win_id, bool show) {
+    return desk_win_show_ex(c, win_id, show ? DESK_WIN_SHOW_NORMAL : DESK_WIN_SHOW_HIDE);
 }
 
 int32_t desk_win_set_title(desk_conn_t* c, int32_t win_id, const char* title) {

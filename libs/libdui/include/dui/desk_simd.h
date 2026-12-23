@@ -526,4 +526,128 @@ static inline void desk_simd_color_filter_duotone_row(uint32_t* dst,
     }
 }
 
+/* 8-pixel/iter ARM64 NEON BT.601 limited-range NV12 (Y + interleaved UV) to
+ * opaque ARGB8888 (0xFFRRGGBB). `src_x0` must be even when using the NEON fast
+ * path (caller aligns odd leading pixel via scalar fallback). */
+static inline uint32_t desk_nv12_px_scalar(int32_t y, int32_t u, int32_t v) {
+    int32_t c = y - 16;
+    int32_t d = u - 128;
+    int32_t e = v - 128;
+    int32_t r = (298 * c + 409 * e + 128) >> 8;
+    int32_t g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+    int32_t b = (298 * c + 516 * d + 128) >> 8;
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline void desk_simd_nv12_row_to_argb(uint32_t* restrict dst,
+                                              const uint8_t* restrict y_row,
+                                              const uint8_t* restrict uv_row,
+                                              size_t src_x0,
+                                              size_t count) {
+    size_t i = 0;
+    if (count == 0u) return;
+    if ((src_x0 & 1u) != 0u) {
+        size_t uvi = src_x0 & ~1u;
+        dst[0] = desk_nv12_px_scalar(y_row[src_x0], uv_row[uvi], uv_row[uvi + 1u]);
+        i = 1u;
+    }
+#if DESK_HAS_NEON
+    if (count - i >= 8u) {
+        int16x8_t v16  = vdupq_n_s16(16);
+        int16x8_t v128 = vdupq_n_s16(128);
+        uint8x8_t vff  = vdup_n_u8(255u);
+        for (; i + 8u <= count; i += 8u) {
+            size_t sx = src_x0 + i;
+            uint8x8_t vy  = vld1_u8(y_row + sx);
+            uint8x8_t vuv = vld1_u8(uv_row + sx);
+            uint8x8_t vu4 = vuzp1_u8(vuv, vuv);
+            uint8x8_t vv4 = vuzp2_u8(vuv, vuv);
+            uint8x8_t vu  = vzip1_u8(vu4, vu4);
+            uint8x8_t vv  = vzip1_u8(vv4, vv4);
+
+            int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vy)), v16);
+            int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vu)), v128);
+            int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vv)), v128);
+
+            int16x4_t c_lo = vget_low_s16(c),  c_hi = vget_high_s16(c);
+            int16x4_t d_lo = vget_low_s16(d),  d_hi = vget_high_s16(d);
+            int16x4_t e_lo = vget_low_s16(e),  e_hi = vget_high_s16(e);
+
+            int32x4_t y_lo = vmull_n_s16(c_lo, 298);
+            int32x4_t y_hi = vmull_n_s16(c_hi, 298);
+
+            int32x4_t r_lo = vmlal_n_s16(y_lo, e_lo, 409);
+            int32x4_t r_hi = vmlal_n_s16(y_hi, e_hi, 409);
+            int32x4_t g_lo = vmlal_n_s16(vmlal_n_s16(y_lo, d_lo, -100), e_lo, -208);
+            int32x4_t g_hi = vmlal_n_s16(vmlal_n_s16(y_hi, d_hi, -100), e_hi, -208);
+            int32x4_t b_lo = vmlal_n_s16(y_lo, d_lo, 516);
+            int32x4_t b_hi = vmlal_n_s16(y_hi, d_hi, 516);
+
+            uint8x8x4_t out;
+            out.val[0] = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(b_lo, 8), vqrshrun_n_s32(b_hi, 8)));
+            out.val[1] = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(g_lo, 8), vqrshrun_n_s32(g_hi, 8)));
+            out.val[2] = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(r_lo, 8), vqrshrun_n_s32(r_hi, 8)));
+            out.val[3] = vff;
+            vst4_u8((uint8_t*)(dst + i), out);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        size_t sx = src_x0 + i;
+        size_t uvi = sx & ~1u;
+        dst[i] = desk_nv12_px_scalar(y_row[sx], uv_row[uvi], uv_row[uvi + 1u]);
+    }
+}
+
+/* 8-pixel/iter ARM64 NEON straight-alpha source-over with uniform opacity
+ * modulation (`opacity` in 0..255) over opaque destination (`da == 255`). */
+static inline void desk_simd_blend_over_opaque_fade(uint32_t* restrict dst,
+                                                    const uint32_t* restrict src,
+                                                    size_t count,
+                                                    bool src_has_alpha,
+                                                    uint32_t opacity) {
+    if (opacity == 0u || count == 0u) return;
+    size_t i = 0;
+#if DESK_HAS_NEON
+    if (count >= 8u) {
+        uint8x8_t vff = vdup_n_u8(255u);
+        uint8x8_t vop = vdup_n_u8((uint8_t)opacity);
+        uint8x8_t vinv_const = vdup_n_u8((uint8_t)(255u - opacity));
+        for (; i + 8u <= count; i += 8u) {
+            uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i));
+            uint8x8_t sa = src_has_alpha
+                ? desk_neon_div255_u16(vmull_u8(s.val[3], vop))
+                : vop;
+            if (src_has_alpha && vmaxv_u8(sa) == 0u)
+                continue;
+            uint8x8x4_t d = vld4_u8((const uint8_t*)(dst + i));
+            uint8x8_t inv = src_has_alpha ? vsub_u8(vff, sa) : vinv_const;
+            uint8x8x4_t out;
+            out.val[0] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[0], sa), d.val[0], inv));
+            out.val[1] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[1], sa), d.val[1], inv));
+            out.val[2] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[2], sa), d.val[2], inv));
+            out.val[3] = vff;
+            vst4_u8((uint8_t*)(dst + i), out);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t sp = src[i];
+        uint32_t sa = src_has_alpha ? (sp >> 24) : 255u;
+        if (sa == 0u) continue;
+        sa = desk_div255_u32(sa * opacity);
+        if (sa == 0u) continue;
+        if (sa == 255u) { dst[i] = sp | 0xFF000000u; continue; }
+        uint32_t dp = dst[i];
+        uint32_t inv = 255u - sa;
+        uint32_t r = desk_div255_u32(((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * inv);
+        uint32_t g = desk_div255_u32(((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * inv);
+        uint32_t b = desk_div255_u32((sp & 0xFFu) * sa + (dp & 0xFFu) * inv);
+        dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+}
+
 #endif /* DESK_SIMD_H */

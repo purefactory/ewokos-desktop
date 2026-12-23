@@ -29,7 +29,9 @@ extern "C" {
 
 typedef struct {
     desk_evt_ring_hdr_t* ring;
-    desk_event_t         overflow[DESK_RING_OVERFLOW_CAP];
+    /* Lazily allocated on first actual SHM ring backpressure (saves 16 KiB per
+     * idle connection = ~1.0 MiB static .bss across MAX_CONNS=64). */
+    desk_event_t*        overflow;
     uint32_t             ov_head; /* next write slot (monotonic) */
     uint32_t             ov_tail; /* next read slot (monotonic) */
     bool                 need_resync;
@@ -44,6 +46,9 @@ typedef struct {
 
 /* Initialize writer bound to an already-initialized SHM ring header. */
 void desk_ring_writer_init(desk_ring_writer_t* w, desk_evt_ring_hdr_t* ring);
+
+/* Release any lazily-allocated overflow queue memory. */
+void desk_ring_writer_destroy(desk_ring_writer_t* w);
 
 /* True when an event type is high-frequency and safe to coalesce/evict under
  * severe backpressure (pointer motion, touch motion, gesture UPDATE). */

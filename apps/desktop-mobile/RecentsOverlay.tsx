@@ -14,7 +14,16 @@
 import { effect, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { AppIconTile } from "./shared/AppIcon";
-import { type AppEntry, shellApps, shellTokens, shellWindows, shellWm, type WinInfo } from "./shared/shell";
+import {
+  type AppEntry,
+  displayWindowTitle,
+  findAppForWindow,
+  shellApps,
+  shellTokens,
+  shellWindows,
+  shellWm,
+  type WinInfo,
+} from "./shared/shell";
 import { STATUS_BAR_H } from "./StatusBar";
 
 export interface RecentsOverlayProps {
@@ -68,16 +77,7 @@ function readEventPoint(ev?: PointerCoordsEvent): { x: number; y: number } | nul
 }
 
 function resolveWindowApp(w: WinInfo): AppEntry | undefined {
-  const appLow = (w.app || "").toLowerCase();
-  const titleLow = (w.title || "").toLowerCase();
-  return shellApps().find(
-    (a) =>
-      a.id.toLowerCase() === appLow ||
-      a.shortId.toLowerCase() === appLow ||
-      a.icon.toLowerCase() === appLow ||
-      a.name.toLowerCase() === titleLow ||
-      a.shortId.toLowerCase() === titleLow,
-  );
+  return findAppForWindow(w, shellApps());
 }
 
 // Per-app subtle preview tint so each card feels like a distinct miniature window.
@@ -490,6 +490,7 @@ export function RecentsOverlay(props: RecentsOverlayProps) {
         if (!open) props.onClose();
       }}
     >
+      <If when={props.open()}>
       <View
         accessible={true}
         accessibilityLabel="App Switcher"
@@ -589,7 +590,7 @@ export function RecentsOverlay(props: RecentsOverlayProps) {
                           color: "#f8fafc",
                         }}
                       >
-                        {w().title}
+                        {displayWindowTitle(w(), resolveWindowApp(w()))}
                       </Text>
                       <If when={w().focused}>
                         <View
@@ -712,7 +713,7 @@ export function RecentsOverlay(props: RecentsOverlayProps) {
                               color: cardInnerFg(),
                             }}
                           >
-                            {w().title}
+                            {displayWindowTitle(w(), resolveWindowApp(w()))}
                           </Text>
                           <Text
                             style={{
@@ -776,6 +777,7 @@ export function RecentsOverlay(props: RecentsOverlayProps) {
           </Text>
         </View>
       </View>
+      </If>
     </Window>
   );
 }

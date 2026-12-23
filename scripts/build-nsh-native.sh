@@ -52,9 +52,18 @@ OUT_DIR="$ROOT/build/ewokos/aarch64"
 OBJ_DIR="$OUT_DIR/obj/nsh/runtime/ewok_abi"
 mkdir -p "$OBJ_DIR"
 
-FEATURES="${NSH_RUNTIME_FEATURES:-tsx}"
+FEATURES="${NSH_RUNTIME_FEATURES:-${NSH_FEATURES:-profile-slim}}"
 RUST_LIB="$ROOT/target/aarch64-unknown-linux-musl/release/libnsh_ewokos_runtime.a"
 NSH_BIN="$OUT_DIR/nsh"
+FEATURES_STAMP="$OUT_DIR/.nsh-features"
+
+prev_features=""
+if [ -f "$FEATURES_STAMP" ]; then
+    prev_features="$(cat "$FEATURES_STAMP" 2>/dev/null || true)"
+fi
+if [ "$prev_features" != "$FEATURES" ]; then
+    FORCE_NSH=1
+fi
 
 echo "[nsh-native] cargo build --release --target aarch64-unknown-linux-musl (features: $FEATURES)"
 CC_aarch64_unknown_linux_musl="$EWOK_CC" \
@@ -84,7 +93,7 @@ if [ "${FORCE_NSH:-0}" != "1" ] && [ -x "$NSH_BIN" ]; then
         fi
     done
     if [ "$up_to_date" = "1" ]; then
-        echo "[nsh-native] $NSH_BIN is up to date — skipping objcopy/link/objdump"
+        echo "[nsh-native] $NSH_BIN is up to date (features: $FEATURES) — skipping objcopy/link/objdump"
         ls -lh "$NSH_BIN"
         exit 0
     fi
@@ -138,4 +147,5 @@ fi
 
 cp "$OUT_DIR/nsh.unstripped" "$OUT_DIR/nsh"
 "$EWOK_STRIP" --strip-all "$OUT_DIR/nsh"
+printf '%s' "$FEATURES" > "$FEATURES_STAMP"
 ls -lh "$OUT_DIR/nsh"

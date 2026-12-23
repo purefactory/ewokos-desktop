@@ -7,6 +7,7 @@
  * to `__musl_*` via `objcopy --redefine-syms musl_redefine.syms` and resolved
  * here against EwokOS's real syscalls and libc.
  */
+#include <ewoksys/trunkmem.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1029,9 +1030,14 @@ int __xpg_strerror_r(int errnum, char* buf, size_t buflen) {
     return __musl_strerror_r(errnum, buf, buflen);
 }
 
+/* QuickJS sizes its heap, GC threshold and memory limit from this; returning 0
+ * made it count 8 bytes per allocation and almost never collect. The libc heap
+ * keeps a mem_block_t right in front of each malloc() payload; anything else
+ * (aligned allocations) fails the self-check and reports 0, "unknown". */
 size_t malloc_usable_size(void* ptr) {
-    (void)ptr;
-    return 0;
+    if (ptr == NULL) return 0;
+    const mem_block_t* b = (const mem_block_t*)((const char*)ptr - sizeof(mem_block_t));
+    return (b->mem == (const char*)ptr && b->used) ? (size_t)b->size : 0;
 }
 
 int unlinkat(int dirfd, const char* pathname, int flags) {

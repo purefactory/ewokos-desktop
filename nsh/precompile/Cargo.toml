@@ -1,0 +1,19 @@
+[package]
+name = "nsh-precompile"
+version = "0.1.0"
+edition = "2024"
+description = "Build-time TSX -> QuickJS bytecode pack (.nshb) compiler for EwokOS NSH apps"
+publish = false
+
+[[bin]]
+name = "nsh-precompile"
+path = "src/main.rs"
+
+[dependencies]
+nsh-core.workspace = true
+nsh-base = { workspace = true, default-features = false }
+nsh-bundler = { workspace = true, default-features = false }
+nsh-js = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

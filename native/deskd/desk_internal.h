@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/shm.h>
 #include <sys/time.h>
@@ -32,6 +33,7 @@
 
 #include "desk.h"
 #include "gfx.h"
+#include "desk_bigbuf.h"
 #include "desk_cache.h"
 #include "desk_cursor.h"
 #include "desk_fx.h"
@@ -52,7 +54,7 @@
 #define MAX_SUBSURFACES  DESK_MAX_SUBSURFACES
 #define RING_SLOTS       256
 #define FRAME_US_ACTIVE  2000u   /* low-latency input/animation wakeup */
-#define FRAME_US_IDLE    10000u  /* 100 Hz idle pacing */
+#define FRAME_US_IDLE    250000u /* 4 Hz idle safety wakeup (events signal g_wake_cond immediately) */
 #define FRAME_PACE_US    8000u   /* 125 Hz presentation ceiling: coalesces concurrent app commits */
 /* Theme tokens (spec §5): cached once at startup from <dui/theme.h>
  * (compiled-in macos-light fallbacks live in include/desk/theme.h). Drawing
@@ -211,16 +213,24 @@ typedef struct {
     desk_anim_state_t anim;      /* v1.2: logical-vs-visual transform/animation */
     bool has_committed;          /* true after first SURFACE_COMMIT */
     bool pending_open_anim;      /* trigger macOS open animation on first commit */
+    bool pending_genie_in;       /* defer Genie-in restore until pixels are committed */
     uint32_t* title_snap;        /* persistent cached native titlebar pixels */
     int32_t title_snap_w;
     int32_t title_snap_h;
     uint64_t title_snap_key;     /* hash of width/focus/hover/press/theme/title */
-    uint32_t* resize_snap;       /* last committed frame kept until resized surface commits */
+    /* Last committed frame, shown until the resized surface commits. Borrowed
+     * from the old surface; owned only once that surface has been released. */
+    const uint32_t* resize_snap;
     uint32_t resize_snap_w;
     uint32_t resize_snap_h;
+    uint32_t resize_snap_stride;
+    int32_t resize_snap_shm_id;  /* valid when resize_snap_owned */
+    bool resize_snap_owned;
+    bool resize_snap_gpu_dma;
     bool resize_snap_alpha;
     uint32_t lifecycle;          /* v1.3: DESK_LIFECYCLE_* */
     bool auto_maximized;         /* true iff maximized automatically by mobile/kiosk WM policy */
+    bool detached_opaque;        /* remembers OPAQUE flag while surface is detached in background */
 } win_t;
 
 typedef struct {
@@ -370,6 +380,7 @@ extern bool g_flush_pending;
 extern desk_rect_t g_damage[DAMAGE_MAX];
 extern int g_damage_n;
 extern bool g_damage_all;
+extern bool g_damage_non_hud;
 extern grect_t g_flush_rects[DAMAGE_MAX];
 extern uint32_t g_flush_n;
 extern bool g_flush_all;
@@ -422,6 +433,7 @@ extern uint32_t g_clip_seq;
 extern const int k_tl_parts[3];
 extern uint32_t* g_halo_save;
 extern uint64_t  g_halo_save_last_us;
+extern uint64_t  g_live_blur_last_us;
 extern bool g_wm_button_down;
 
 /* ---- cross-module internal functions -------------------------------------- */
@@ -432,6 +444,9 @@ void init_fb_buffers(void);
 void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 void damage_all(void);
 void damage_rect(int32_t x, int32_t y, int32_t w, int32_t h);
+void damage_rect_hud(int32_t x, int32_t y, int32_t w, int32_t h);
+void desk_fps_record_frame(uint64_t now_us);
+uint32_t desk_fps_current(void);
 void copy_field(char* dst, size_t cap, const char* src);
 bool is_decorated(const win_t* w);
 uint32_t win_layer(const win_t* w);
@@ -466,6 +481,7 @@ void win_info_sync_vis(void);
 void win_info_removed(win_t* w);
 bool conn_is_shell(const conn_t* c);
 bool conn_can_capture(const conn_t* c);
+bool conn_has_capture_grant(const conn_t* c);
 bool conn_can_inject(const conn_t* c);
 void broadcast_insets_changed(void);
 bool win_is_fully_occluded(const win_t* w);
@@ -485,6 +501,7 @@ void apply_maximized_geom(win_t* w);
 void apply_fullscreen_geom(win_t* w);
 void refit_windows_to_work_area(bool force_all);
 void win_emit_state(win_t* w);
+void win_start_genie_restore(win_t* w);
 int32_t win_change_state(win_t* w, uint32_t req);
 bool can_border_resize(const win_t* w);
 void button_center(const win_t* w, int part, int32_t* cx, int32_t* cy);
@@ -509,6 +526,10 @@ void shape_spans_init(void);
 void win_free_title_snap(win_t* w);
 void win_free_resize_snap(win_t* w);
 void win_capture_resize_snap(win_t* w, const surface_t* old);
+void surface_buf_release(int32_t shm_id, uint32_t* px, bool gpu_dma);
+void surface_drop_snapshot(surface_t* s);
+bool win_is_covered(const win_t* w);
+void display_drop_shadow_buffer(void);
 void win_capture_title_snap(win_t* w);
 void comp_defer_or_shm_free(int32_t shm_id, void* p, bool gpu_dma);
 void find_dock_genie_target(const win_t* w, desk_rect_t* out);
@@ -548,6 +569,10 @@ static inline void wake_compositor_locked(void) {
     g_last_activity_us = perf_now_us();
     pthread_cond_signal(&g_wake_cond);
 }
+static inline bool win_is_pending_anim(const win_t* w) {
+    return w != NULL && (w->pending_open_anim || w->pending_genie_in);
+}
+
 static inline const uint32_t* surface_front_pixels(const surface_t* s) {
     if (s->double_buffered && s->back_px != NULL)
         return (s->front_idx == 1u) ? s->back_px : s->px;

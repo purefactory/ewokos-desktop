@@ -145,6 +145,7 @@ CARGO ?= cargo
 
 platform-test:
 	$(CARGO) test -p nsh-platform-ewokos
+	$(CARGO) test -p nsh-ewokos-runtime --lib
 
 # ---------------------------------------------------------------------------
 # EwokOS aarch64 cross build
@@ -239,14 +240,30 @@ $(EWOK_OUT)/desk-video: $(EWOK_OBJ)/native/media/desk_video.o $(EWOK_OUT)/libdes
 $(EWOK_OUT)/desk-3d: $(EWOK_OBJ)/native/media/desk_3d.o $(EWOK_OUT)/libdesk.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
+NSH_FEATURES ?= profile-slim
 NSH_SRCS := $(shell find nsh/runtime nsh/platform/src -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.ld' -o -name '*.syms' -o -name '*.sh' -o -name 'Cargo.toml' \) 2>/dev/null) \
-            scripts/build-nsh-native.sh
+            nsh/platform/build.rs nsh/platform/Cargo.toml deploy/assets/fonts/SarasaMonoSC-Regular.ttf \
+            Cargo.toml Cargo.lock scripts/build-nsh-native.sh
 
-$(EWOK_OUT)/nsh: $(NSH_SRCS) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
-	EWOKOS_SDK=$(EWOKOS_SDK) EWOK_TC=$(EWOK_TC) ./scripts/build-nsh-native.sh
+NSH_PRECOMPILE_BIN := target/release/nsh-precompile
+NSH_PRECOMPILE_SRCS := nsh/precompile/Cargo.toml nsh/precompile/src/main.rs Cargo.toml Cargo.lock
+
+$(NSH_PRECOMPILE_BIN): $(NSH_PRECOMPILE_SRCS)
+	cargo build --release -p nsh-precompile
+
+# Track requested NSH_FEATURES so switching e.g. `make deploy-image NSH_FEATURES=profile-full`
+# automatically triggers a rebuild of `/bin/nsh` without needing `FORCE_NSH=1`.
+$(EWOK_OUT)/.nsh-features.req: FORCE | $(EWOK_OUT)
+	@printf '%s' "$(NSH_FEATURES)" | cmp -s - $@ 2>/dev/null || printf '%s' "$(NSH_FEATURES)" > $@
+
+.PHONY: FORCE
+FORCE:
+
+$(EWOK_OUT)/nsh: $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+	NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK=$(EWOKOS_SDK) EWOK_TC=$(EWOK_TC) ./scripts/build-nsh-native.sh
 
 nsh-native: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
-	FORCE_NSH=1 EWOKOS_SDK=$(EWOKOS_SDK) EWOK_TC=$(EWOK_TC) ./scripts/build-nsh-native.sh
+	FORCE_NSH=1 NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK=$(EWOKOS_SDK) EWOK_TC=$(EWOK_TC) ./scripts/build-nsh-native.sh
 
 EWOK_BINS = fbdisplayd deskd xdeskd audiod nsh deskhold taskmgr desk-audio desk-video desk-3d
 ewokos: $(addprefix $(EWOK_OUT)/,$(EWOK_BINS))
@@ -269,7 +286,7 @@ $(BASE_ROOTFS)/.stamp: $(HOST_RF_IMG)
 	done
 	@touch $@
 
-deploy-rootfs: ewokos
+deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	rm -rf $(OVERLAY)
 	mkdir -p $(OVERLAY)/drivers/virt $(OVERLAY)/bin $(OVERLAY)/etc/desk/themes \
 		$(OVERLAY)/usr/system/fonts $(OVERLAY)/usr/system/wallpapers \
@@ -297,6 +314,7 @@ deploy-rootfs: ewokos
 		done; \
 		if [ -d "apps/$$app/assets" ]; then cp -R "apps/$$app/assets" "$(OVERLAY)/apps/$$app/"; fi; \
 	done
+	./$(NSH_PRECOMPILE_BIN) "$(OVERLAY)/apps"
 	cp deploy/init0.rd $(OVERLAY)/etc/init0.rd
 	cp deploy/desk.json deploy/display.json $(OVERLAY)/etc/
 	cp deploy/fonts.json deploy/shell.json deploy/theme.json deploy/session.json deploy/apps.json $(OVERLAY)/etc/desk/

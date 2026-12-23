@@ -42,6 +42,7 @@ export interface WinInfo {
   state: WinState;
   focused: boolean;
   mapped: boolean;
+  hibernated?: boolean;
 }
 
 export interface AppEntry {
@@ -210,6 +211,25 @@ export function mergeShellPrefs(raw: Partial<ShellPrefs> | null | undefined): Sh
   return next;
 }
 
+export function findAppForWindow(w: WinInfo, apps: AppEntry[] = shellApps()): AppEntry | undefined {
+  const appLow = (w.app || "").toLowerCase();
+  const titleLow = (w.title || "").toLowerCase();
+  return apps.find(
+    (a) =>
+      a.id.toLowerCase() === appLow ||
+      a.shortId.toLowerCase() === appLow ||
+      a.icon.toLowerCase() === appLow ||
+      a.name.toLowerCase() === titleLow ||
+      a.shortId.toLowerCase() === titleLow,
+  );
+}
+
+export function displayWindowTitle(w: WinInfo, reg?: AppEntry): string {
+  const entry = reg ?? findAppForWindow(w);
+  if (entry?.xapp) return entry.name;
+  return w.title || entry?.name || w.app;
+}
+
 export function refreshShellWindows(): Promise<WinInfo[]> {
   return call<{ windows: WinInfo[] }>("wm.subscribe").then(
     (r) => {
@@ -217,6 +237,14 @@ export function refreshShellWindows(): Promise<WinInfo[]> {
       return r.windows;
     },
     () => shellWindows(),
+  );
+}
+
+/** Queries the live compositor desktop frame rate (real frames presented in the last 1s). */
+export function queryDesktopFps(): Promise<number> {
+  return call<{ fps?: number }>("gpu.info").then(
+    (r) => (typeof r?.fps === "number" && Number.isFinite(r.fps) ? Math.max(0, Math.round(r.fps)) : 0),
+    () => 0,
   );
 }
 

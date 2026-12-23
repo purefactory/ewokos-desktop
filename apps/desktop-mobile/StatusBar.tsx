@@ -4,7 +4,7 @@
 import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { GLYPHS, GLYPHS_DARK } from "./shared/icons";
-import { shellPrefs, shellTokens, shellWindows } from "./shared/shell";
+import { displayWindowTitle, queryDesktopFps, shellPrefs, shellTokens, shellWindows } from "./shared/shell";
 
 export const STATUS_BAR_H = 34;
 
@@ -19,8 +19,35 @@ function formatTime(d: Date): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function useDesktopFps() {
+  const fps = signal(0);
+  let stopped = false;
+  let busy = false;
+  const poll = () => {
+    if (stopped || busy) return;
+    busy = true;
+    queryDesktopFps().then(
+      (n) => {
+        busy = false;
+        if (!stopped && n !== fps()) fps.set(n);
+      },
+      () => {
+        busy = false;
+      },
+    );
+  };
+  poll();
+  const timer = setInterval(poll, 500);
+  cleanup(() => {
+    stopped = true;
+    clearInterval(timer);
+  });
+  return fps;
+}
+
 export function StatusBar(props: StatusBarProps) {
   const clock = signal(formatTime(new Date()));
+  const fps = useDesktopFps();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
@@ -61,7 +88,7 @@ export function StatusBar(props: StatusBarProps) {
 
   const activeAppTitle = () => {
     const focused = shellWindows().find((w) => w.focused && w.state !== "minimized");
-    return focused ? focused.title : "";
+    return focused ? displayWindowTitle(focused) : "";
   };
 
   const isLightSurface = () => {
@@ -167,6 +194,7 @@ export function StatusBar(props: StatusBarProps) {
             }
           }}
         >
+          <Text style={{ fontSize: 12, fontWeight: "600", color: fg() }}>{`${fps()} fps`}</Text>
           <Image src={glyphs().wifi} style={{ width: 15, height: 15 }} />
           <Image src={glyphs().battery} style={{ width: 18, height: 14 }} />
           <Image src={glyphs().controls} style={{ width: 15, height: 15 }} />

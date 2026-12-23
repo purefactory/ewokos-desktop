@@ -10,7 +10,7 @@
 
 [workspace]
 resolver = "3"
-members = ["nsh/platform", "nsh/runtime"]
+members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]
 
 [workspace.package]
 version = "0.2.0"
@@ -28,6 +28,7 @@ private_interfaces = "deny"
 nsh-core = { path = "../ewokos-nsh/crates/nsh-core" }
 nsh-base = { path = "../ewokos-nsh/crates/nsh-base", default-features = false }
 nsh-engine = { path = "../ewokos-nsh/crates/nsh-engine", default-features = false }
+nsh-js = { path = "../ewokos-nsh/crates/nsh-js", default-features = false }
 nsh-bundler = { path = "../ewokos-nsh/crates/nsh-bundler", default-features = false }
 
 serde_json = "1"
@@ -76,3 +77,28 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# The whole image is loaded into memory by each of the two nsh processes, so
+# dependencies are built for size except the ones on the frame path.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.quickjs-jit-sys]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.nsh-platform-ewokos]
+opt-level = 3

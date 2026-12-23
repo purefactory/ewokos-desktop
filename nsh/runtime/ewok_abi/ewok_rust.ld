@@ -21,7 +21,6 @@ PHDRS
 {
   text PT_LOAD FLAGS(5); /* R | X */
   data PT_LOAD FLAGS(6); /* R | W */
-  tls  PT_TLS  FLAGS(4); /* R     */
 }
 
 SECTIONS
@@ -44,49 +43,37 @@ SECTIONS
     *(.rodata .rodata.* .gnu.linkonce.r.*)
   } :text
 
-  .eh_frame_hdr : { *(.eh_frame_hdr) } :text
-  .eh_frame     : ONLY_IF_RO { KEEP(*(.eh_frame)) } :text
-
-  /* Page-align the RW segment (64 KiB boundary matches standard aarch64 ld). */
-  . = ALIGN(0x10000) + (. & (0x10000 - 1));
-
-  /* Thread-local data template (64-byte aligned -> tprel starts at +64). */
-  .tdata : ALIGN(64) {
-    PROVIDE_HIDDEN(__ewok_tdata_start = .);
-    *(.tdata .tdata.* .gnu.linkonce.td.*)
-    PROVIDE_HIDDEN(__ewok_tdata_end = .);
-  } :data :tls
-
-  .tbss : ALIGN(64) {
-    *(.tbss .tbss.* .gnu.linkonce.tb.*)
-    *(.tcommon)
-    PROVIDE_HIDDEN(__ewok_tbss_end = .);
-  } :data :tls
-
+  /* Static non-PIE ET_EXEC has zero dynamic relocations, so init/fini arrays
+   * and `.data.rel.ro` (Rust vtables / static const pointer tables, ~1.7 MiB)
+   * are completely immutable at runtime and belong in the hardware read-only
+   * `:text` segment (shared COW across all Zygote-forked NSH processes). */
   .preinit_array : ALIGN(8) {
     PROVIDE_HIDDEN(__preinit_array_start = .);
     KEEP(*(.preinit_array))
     PROVIDE_HIDDEN(__preinit_array_end = .);
-  } :data
+  } :text
 
   .init_array : ALIGN(8) {
     PROVIDE_HIDDEN(__init_array_start = .);
     KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
     KEEP(*(.init_array .ctors))
     PROVIDE_HIDDEN(__init_array_end = .);
-  } :data
+  } :text
 
   .fini_array : ALIGN(8) {
     PROVIDE_HIDDEN(__fini_array_start = .);
     KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
     KEEP(*(.fini_array .dtors))
     PROVIDE_HIDDEN(__fini_array_end = .);
-  } :data
+  } :text
 
   .data.rel.ro : ALIGN(16) {
     *(.data.rel.ro.local* .gnu.linkonce.d.rel.ro.local.*)
     *(.data.rel.ro .data.rel.ro.* .gnu.linkonce.d.rel.ro.*)
-  } :data
+  } :text
+
+  /* Page-align the RW segment (64 KiB boundary matches standard aarch64 ld). */
+  . = ALIGN(0x10000) + (. & (0x10000 - 1));
 
   .got     : ALIGN(8) { *(.got) *(.igot) } :data
   .got.plt : ALIGN(8) { *(.got.plt) *(.igot.plt) } :data
@@ -96,8 +83,26 @@ SECTIONS
     *(.data .data.* .gnu.linkonce.d.*)
   } :data
 
+  /* Thread-local data template (64-byte aligned -> tprel starts at +64).
+   * Placed after `.data` and without a separate PT_TLS phdr because EwokOS's
+   * proc_load_elf loads every phdr as a memory span (a PT_TLS phdr earlier in
+   * `:data` would zero-fill its tbss tail over adjacent `.got`/`.data`).
+   * `musl_shim.c` reads `__ewok_tdata_start` / `__ewok_tdata_end` /
+   * `__ewok_tbss_end` directly to instantiate each thread's TPIDR_EL0 block. */
+  .tdata : ALIGN(64) {
+    PROVIDE_HIDDEN(__ewok_tdata_start = .);
+    *(.tdata .tdata.* .gnu.linkonce.td.*)
+    PROVIDE_HIDDEN(__ewok_tdata_end = .);
+  } :data
+
   _edata = .;
   PROVIDE(edata = .);
+
+  .tbss (NOLOAD) : ALIGN(64) {
+    *(.tbss .tbss.* .gnu.linkonce.tb.*)
+    *(.tcommon)
+    PROVIDE_HIDDEN(__ewok_tbss_end = .);
+  } :data
 
   .bss : ALIGN(16) {
     __bss_start = .;
@@ -114,7 +119,12 @@ SECTIONS
   __end__ = .;
   PROVIDE(end = .);
 
+  /* Built with panic=abort and no unwinder registration: the tables are never
+   * read, but EwokOS would load all 2.6 MB of them into every nsh process. */
   /DISCARD/ : {
+    *(.eh_frame_hdr)
+    *(.eh_frame .eh_frame.*)
+    *(.gcc_except_table .gcc_except_table.*)
     *(.note.GNU-stack)
     *(.gnu_debuglink)
   }

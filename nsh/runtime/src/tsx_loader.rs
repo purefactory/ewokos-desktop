@@ -30,6 +30,8 @@ pub struct LoadedApp {
     pub title: String,
     /// App root directory (used for `assets/` resolution).
     pub root_dir: PathBuf,
+    /// Whether this app may hibernate (snapshot + exit) after extended background idle.
+    pub hibernatable: bool,
     /// Ready-to-run `Bundle` (entry module + sibling chunks + policy).
     pub bundle: Bundle,
 }
@@ -170,36 +172,13 @@ fn format_x_app_name(dir_name: &str) -> String {
     }
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn load_icon_data_uri(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 256 * 1024 {
+fn discover_icon_file(path: &Path, dir_name: &str) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    if !meta.is_file() || len == 0 || len > 256 * 1024 {
         return None;
     }
-    Some(format!("data:image/png;base64,{}", encode_base64(&bytes)))
+    Some(format!("asset:/__apps__/{dir_name}/res/icon.png"))
 }
 
 /// Scans `/apps/*/nsh.json`, native EwokOS X applications (`/apps/<dir>/<dir>`),
@@ -274,7 +253,7 @@ pub fn discover_apps_in_root(
                 let dock_order = meta.as_ref().map(|m| m.dock_order).unwrap_or(160);
                 let accent = meta.as_ref().map(|m| m.accent).unwrap_or("#64748b");
                 let icon_png = p.join("res").join("icon.png");
-                let icon_file = load_icon_data_uri(&icon_png);
+                let icon_file = discover_icon_file(&icon_png, &dir_name);
                 let short_id = dir_name.to_ascii_lowercase();
                 let mut entry = json!({
                     "id": format!("org.ewokos.x.{short_id}"),
@@ -485,6 +464,12 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
         .unwrap_or(&dir_name)
         .to_string();
 
+    let hibernatable = manifest
+        .as_ref()
+        .and_then(|m| m.get("hibernatable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let mut bundle = load_bundle(&root_dir, explicit_file.as_deref())?;
     apply_manifest(&mut bundle, &app_id, manifest.as_ref())?;
 
@@ -494,6 +479,7 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
         role,
         title,
         root_dir,
+        hibernatable,
         bundle,
     })
 }
@@ -517,6 +503,9 @@ fn apply_manifest(
 ) -> Result<(), String> {
     bundle.app_id = Some(app_id.to_string());
     let mut policy = Policy::development();
+    // Default-deny: an app without an explicit `"capabilities"` block in
+    // `nsh.json` receives zero host capabilities instead of `Capabilities::all()`.
+    policy.declared = Some(Capabilities::default());
 
     if let Some(m) = manifest {
         if let Some(caps) = m.get("capabilities") {
@@ -531,6 +520,23 @@ fn apply_manifest(
         }
     }
 
+    // Built-in private lifecycle & state-preservation primitives are safe for
+    // every app (scoped strictly to the calling process's own snapshot/flag).
+    if let Some(ref mut caps) = policy.declared {
+        let has_wildcard = caps.host.iter().any(|h| h == "ewok.*" || h == "*");
+        if !has_wildcard {
+            for builtin in [
+                "ewok.state.save",
+                "ewok.state.load",
+                "ewok.lifecycle.setKeepAlive",
+            ] {
+                if !caps.host.iter().any(|h| h == builtin) {
+                    caps.host.push(builtin.to_string());
+                }
+            }
+        }
+    }
+
     bundle.policy = policy;
     Ok(())
 }
@@ -540,14 +546,31 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
         return load_single_entry(root, file);
     }
 
-    // Prefer native `.tsx` / `.ts` compilation when `tsx` feature is enabled
-    // and source files exist; fall back seamlessly to prebuilt `bundle.nshc` / `bundle.js`.
+    // Prefer precompiled `bundle.nshb` (QuickJS bytecode pack for entry + chunks)
+    // when it exists, matches this runtime's QuickJS `BYTECODE_VERSION`, and is
+    // at least as new as the app & shared `.tsx/.ts` source trees.
     let tsx_entry = find_tsx_entry(root);
+    let prebuilt_nshb = root.join("bundle.nshb");
     let prebuilt_nshc = root.join("bundle.nshc");
     let prebuilt_js = root.join("bundle.js");
 
-    // If a prebuilt bundle exists AND is at least as new as the source tree,
-    // use it directly for instant startup.
+    if prebuilt_nshb.is_file()
+        && !sources_newer_than(root, &prebuilt_nshb)
+        && !shared_sources_newer_than(root, &prebuilt_nshb)
+    {
+        match load_nshb(&prebuilt_nshb) {
+            Ok(bundle) => return Ok(bundle),
+            Err(err) => {
+                klog_line(&format!(
+                    "nsh: ignoring stale/incompatible {}: {err}",
+                    prebuilt_nshb.display()
+                ));
+            }
+        }
+    }
+
+    // If a single-file prebuilt bundle exists AND is at least as new as the
+    // source tree, use it directly for instant startup.
     if prebuilt_nshc.is_file() && !sources_newer_than(root, &prebuilt_nshc) {
         let bytes = fs::read(&prebuilt_nshc).map_err(|e| format!("read bundle.nshc: {e}"))?;
         return Ok(unsafe { Bundle::bytecode(bytes) });
@@ -561,6 +584,9 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
         return compile_tsx_project(root, &entry);
     }
 
+    if prebuilt_nshb.is_file() {
+        return load_nshb(&prebuilt_nshb);
+    }
     if prebuilt_js.is_file() {
         let code = fs::read_to_string(&prebuilt_js).map_err(|e| format!("read bundle.js: {e}"))?;
         return Ok(Bundle::source(code));
@@ -570,11 +596,95 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
         return Ok(unsafe { Bundle::bytecode(bytes) });
     }
 
-    Err(format!("no App.tsx, bundle.js, or bundle.nshc found in {}", root.display()))
+    Err(format!(
+        "no App.tsx, bundle.nshb, bundle.js, or bundle.nshc found in {}",
+        root.display()
+    ))
+}
+
+fn load_nshb(path: &Path) -> Result<Bundle, String> {
+    const MAGIC: &[u8; 4] = b"NSHB";
+    const FORMAT_VERSION: u32 = 1;
+
+    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut pos = 0usize;
+    let take_u32 = |pos: &mut usize| -> Result<u32, String> {
+        let end = pos.checked_add(4).ok_or_else(|| "nshb overflow".to_string())?;
+        let slice = raw
+            .get(*pos..end)
+            .ok_or_else(|| "truncated nshb header".to_string())?;
+        *pos = end;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let take_bytes = |pos: &mut usize, len: usize| -> Result<&[u8], String> {
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "nshb length overflow".to_string())?;
+        let slice = raw
+            .get(*pos..end)
+            .ok_or_else(|| "truncated nshb payload".to_string())?;
+        *pos = end;
+        Ok(slice)
+    };
+
+    if take_bytes(&mut pos, 4)? != MAGIC {
+        return Err("invalid nshb magic".to_string());
+    }
+    let fmt_ver = take_u32(&mut pos)?;
+    if fmt_ver != FORMAT_VERSION {
+        return Err(format!("unsupported nshb format v{fmt_ver}"));
+    }
+    let bc_ver_len = take_u32(&mut pos)? as usize;
+    let bc_ver_bytes = take_bytes(&mut pos, bc_ver_len)?;
+    let bc_ver = std::str::from_utf8(bc_ver_bytes)
+        .map_err(|_| "invalid utf-8 bytecode version in nshb".to_string())?;
+    if bc_ver != nsh_js::BYTECODE_VERSION {
+        return Err(format!(
+            "bytecode version mismatch (file '{bc_ver}' != runtime '{}')",
+            nsh_js::BYTECODE_VERSION
+        ));
+    }
+
+    let entry_len = take_u32(&mut pos)? as usize;
+    let entry_bytes = take_bytes(&mut pos, entry_len)?.to_vec();
+    let chunk_count = take_u32(&mut pos)? as usize;
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        let id_len = take_u32(&mut pos)? as usize;
+        let id_bytes = take_bytes(&mut pos, id_len)?;
+        let id = std::str::from_utf8(id_bytes)
+            .map_err(|_| "invalid utf-8 chunk id in nshb".to_string())?
+            .to_string();
+        let bc_len = take_u32(&mut pos)? as usize;
+        let bc = take_bytes(&mut pos, bc_len)?.to_vec();
+        // SAFETY: verified magic, format version, and exact `nsh_js::BYTECODE_VERSION`
+        // from our own build-time `nsh-precompile` binary.
+        chunks.push(unsafe { Chunk::bytecode(id, bc) });
+    }
+
+    // SAFETY: verified magic, format version, and exact `nsh_js::BYTECODE_VERSION`.
+    let mut bundle = unsafe { Bundle::bytecode(entry_bytes) };
+    if !chunks.is_empty() {
+        bundle.chunks = Arc::new(chunks);
+    }
+    Ok(bundle)
+}
+
+fn shared_sources_newer_than(root: &Path, artifact: &Path) -> bool {
+    let shared_dir = root
+        .parent()
+        .map(|p| p.join("shared"))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let p = PathBuf::from("/apps/shared");
+            p.is_dir().then_some(p)
+        });
+    shared_dir.is_some_and(|dir| sources_newer_than(&dir, artifact))
 }
 
 fn load_single_entry(root: &Path, file: &Path) -> Result<Bundle, String> {
     match file.extension().and_then(|e| e.to_str()) {
+        Some("nshb") => load_nshb(file),
         Some("nshc") => {
             let bytes = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
             Ok(unsafe { Bundle::bytecode(bytes) })
@@ -657,7 +767,7 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)
 
 #[cfg(feature = "tsx")]
 fn compile_tsx_project(root: &Path, entry: &Path) -> Result<Bundle, String> {
-    let ui_sets: Vec<SetDescription> = vec![nsh_base::registry().into()];
+    let ui_sets: Vec<SetDescription> = vec![crate::base_registry().into()];
     let module_root = entry.parent().unwrap_or(root);
     let entry_rel = entry
         .strip_prefix(module_root)
@@ -787,6 +897,7 @@ mod tests {
         fs::create_dir_all(tmp.join("empty_dir")).unwrap();
 
         let list = discover_apps_in_root(&tmp, None, Some("app"), Some("desktop"));
+
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(list.len(), 3);
@@ -798,11 +909,9 @@ mod tests {
         assert_eq!(list[1]["native"], true);
         assert_eq!(list[1]["xapp"], true);
         assert!(list[1]["path"].as_str().unwrap().ends_with("/xterm/xterm"));
-        assert!(
-            list[1]["iconFile"]
-                .as_str()
-                .unwrap()
-                .starts_with("data:image/png;base64,")
+        assert_eq!(
+            list[1]["iconFile"].as_str().unwrap(),
+            "asset:/__apps__/xterm/res/icon.png"
         );
 
         assert_eq!(list[2]["shortId"], "xeyes");

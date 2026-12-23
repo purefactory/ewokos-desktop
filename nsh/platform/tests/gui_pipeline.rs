@@ -737,7 +737,8 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
         let t = tree.lock().unwrap();
         paint_main(&t, &text_engine, &mut src_images, &mut img_table)
     };
-    let (init_x, init_y) = find_text_xy(&etc_frame, "init0.rd").expect("init0.rd entry in /etc");
+    let (init_x, init_y) = find_text_xy(&etc_frame, "init0.rd")
+        .unwrap_or_else(|| panic!("init0.rd entry in /etc; got texts={:?}", all_texts(&etc_frame)));
     let ix = init_x + 10;
     let iy = init_y + 8;
 
@@ -3201,10 +3202,12 @@ fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres
             settle(&tree, &control, &mut engine);
         }
 
-        // Verify HomeScreen has NO ScrollView and renders the iOS page dots pill ("Page 1 of 2").
-        let (has_scroll, has_page_1_of_2, has_dot2) = {
+        // Verify HomeScreen has NO ScrollView, renders a full-width edge-to-edge
+        // pager viewport (no mid-screen clip on iPad/iPhone), and shows the iOS page dots pill.
+        let (has_scroll, pager_width, has_page_1_of_2, has_dot2) = {
             let t = tree.lock().unwrap();
             let mut found_scroll = false;
+            let mut pager_w: f32 = 0.0;
             let mut found_pill = false;
             let mut found_dot2 = false;
             for n in t.nodes.values() {
@@ -3212,6 +3215,9 @@ fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres
                     found_scroll = true;
                 }
                 if let Some(lbl) = n.props.accessibility.label.as_deref() {
+                    if lbl == "Home Screen Pages" {
+                        pager_w = n.frame.size.width.0;
+                    }
                     if lbl == "Page 1 of 2" {
                         found_pill = true;
                     }
@@ -3220,12 +3226,16 @@ fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres
                     }
                 }
             }
-            (found_scroll, found_pill, found_dot2)
+            (found_scroll, pager_w, found_pill, found_dot2)
         };
 
         assert!(
             !has_scroll,
             "{label}: HomeScreen must not use ScrollView / scrollbars"
+        );
+        assert!(
+            (pager_width - w).abs() < 1.0,
+            "{label}: Home Screen Pages viewport width ({pager_width}) should match full screen width ({w}) to avoid mid-screen swipe clipping"
         );
         assert!(
             has_page_1_of_2,

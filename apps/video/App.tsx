@@ -2,10 +2,11 @@
 // Zero-latency reactive playback deck (permanently mounted controls + optimistic state)
 // over Desk Protocol v1.1 Subsurface Swapchain.
 
-import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
+import { effect, host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Button, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createResponsive } from "./shared/responsive";
+import { setBackgroundKeepAlive, setupAppState } from "./shared/state";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 const svgUri = (body: string) =>
@@ -410,10 +411,46 @@ function App() {
     onChange: (tok) => ui.set(videoUiFromTokens(tok)),
   });
 
+  let restoredPaused = false;
+  setupAppState<{ currentIdx?: number; volume?: number; muted?: boolean; playing?: boolean }>({
+    capture: () => ({
+      currentIdx: currentIdx(),
+      volume: volume(),
+      muted: muted(),
+      playing: playing(),
+    }),
+    restore: (st) => {
+      if (typeof st.currentIdx === "number" && st.currentIdx >= 0) {
+        currentIdx.set(Math.floor(st.currentIdx));
+      }
+      if (typeof st.volume === "number" && st.volume >= 0 && st.volume <= 100) {
+        volume.set(Math.round(st.volume));
+      }
+      if (typeof st.muted === "boolean") {
+        muted.set(st.muted);
+      }
+      if (st.playing === false) {
+        playing.set(false);
+        restoredPaused = true;
+      }
+    },
+  });
+
+  effect(() => {
+    setBackgroundKeepAlive(playing());
+  });
+
   setTimeout(() => {
     void (async () => {
       const firstPath = await loadLibrary();
-      await attachSubsurface(firstPath);
+      const list = clips();
+      const idx = Math.min(Math.max(0, currentIdx()), Math.max(0, list.length - 1));
+      const initialPath = list[idx]?.path ?? firstPath;
+      currentIdx.set(idx);
+      await attachSubsurface(initialPath);
+      if (muted()) sendCmd("mute 1");
+      if (volume() !== 85) sendCmd(`vol ${volume()}`);
+      if (restoredPaused) sendCmd("pause");
       syncSubsurfaceRect(true);
     })();
     setInterval(() => {

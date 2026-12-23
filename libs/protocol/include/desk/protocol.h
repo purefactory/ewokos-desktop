@@ -412,7 +412,7 @@ typedef struct {
     uint32_t caps_mask;        /* active v1.1 GPU/Subsurface caps */
     uint32_t max_subsurfaces;  /* server subsurface table capacity */
     uint32_t active_subsurfaces;
-    uint32_t reserved;
+    uint32_t compositor_fps;   /* live compositor frame rate (real frames in last 1s) */
 } desk_rep_query_gpu_t;
 DESK_STATIC_ASSERT(sizeof(desk_rep_query_gpu_t) == 32, desk_rep_query_gpu_size);
 
@@ -441,6 +441,10 @@ typedef struct {
 DESK_STATIC_ASSERT(sizeof(desk_req_win_destroy_t) == 8, desk_req_win_destroy_size);
 
 /* 0x0202 WIN_SHOW: map (show != 0) or unmap (show == 0). No reply payload. */
+#define DESK_WIN_SHOW_HIDE          0u
+#define DESK_WIN_SHOW_NORMAL        1u
+#define DESK_WIN_SHOW_GENIE_RESTORE 2u  /* map from Dock via Genie Effect (hibernate resume) */
+
 typedef struct {
     int32_t win_id;
     uint32_t show;

@@ -245,6 +245,15 @@ impl PaintedFrame {
         self.hash == other.hash && self.clear == other.clear && self.ops == other.ops
     }
 
+    /// Appends every [`ImageTable`] strip id referenced by this frame into `out`.
+    pub fn collect_image_ids(&self, out: &mut std::collections::HashSet<u32>) {
+        for cmd in &self.ops {
+            if let DrawCmd::Image { id, .. } = cmd {
+                out.insert(*id);
+            }
+        }
+    }
+
     /// Computes a conservative pixel dirty rectangle `[x, y, w, h]` covering
     /// every pixel whose visual output differs between `prev` and `self`.
     ///
@@ -401,6 +410,128 @@ impl PaintedFrame {
 
         dirty.map(|r| [r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
     }
+
+    /// Derives the largest guaranteed-opaque rectangle `[x, y, w, h]` in surface
+    /// coordinates from the actual display list.
+    ///
+    /// Used by `<Window transparent>` apps so `deskd` can accurately detect
+    /// full-window occlusion and reclaim background SHM under opaque themes
+    /// (Dark/Light/Midnight/Emerald/AR) while keeping translucent glass or
+    /// portal themes (`alpha < 0xFF`) non-occluding.
+    pub fn compute_opaque_rect(&self, viewport_w: i32, viewport_h: i32) -> Option<[i32; 4]> {
+        if viewport_w <= 0 || viewport_h <= 0 {
+            return None;
+        }
+        if (self.clear >> 24) == 0xFF {
+            return Some([0, 0, viewport_w, viewport_h]);
+        }
+
+        let full = RectI {
+            x0: 0,
+            y0: 0,
+            x1: viewport_w,
+            y1: viewport_h,
+        };
+        let min_area = ((viewport_w as i64) * (viewport_h as i64)) / 4;
+        let mut best: Option<(i64, [i32; 4])> = None;
+        let mut clip_stack: Vec<(RectI, bool)> = Vec::new();
+
+        for op in &self.ops {
+            match *op {
+                DrawCmd::ClipPush { x, y, w, h, radius } => {
+                    let prev = clip_stack.last().copied().unwrap_or((full, false));
+                    let next = prev.0.intersect(RectI {
+                        x0: x,
+                        y0: y,
+                        x1: x + w.max(0),
+                        y1: y + h.max(0),
+                    });
+                    clip_stack.push((next, prev.1 || radius > 0));
+                }
+                DrawCmd::ClipPop => {
+                    clip_stack.pop();
+                }
+                DrawCmd::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    fill,
+                    radius,
+                } if (fill >> 24) == 0xFF && w > 0 && h > 0 => {
+                    let (clip, has_rclip) = clip_stack.last().copied().unwrap_or((full, false));
+                    if has_rclip {
+                        continue;
+                    }
+                    let inset = if radius > 0 {
+                        radius.min(w / 2).min(h / 2)
+                    } else {
+                        0
+                    };
+                    let rect = RectI {
+                        x0: x,
+                        y0: y + inset,
+                        x1: x + w,
+                        y1: y + h - inset,
+                    }
+                    .intersect(clip);
+                    if rect.is_empty() {
+                        continue;
+                    }
+                    let rw = rect.x1 - rect.x0;
+                    let rh = rect.y1 - rect.y0;
+                    if rect.x0 == 0 && rect.y0 == 0 && rw == viewport_w && rh == viewport_h {
+                        return Some([0, 0, viewport_w, viewport_h]);
+                    }
+                    let area = (rw as i64) * (rh as i64);
+                    if area >= min_area && best.is_none_or(|(ba, _)| area > ba) {
+                        best = Some((area, [rect.x0, rect.y0, rw, rh]));
+                    }
+                }
+                DrawCmd::Gradient {
+                    x,
+                    y,
+                    w,
+                    h,
+                    c0,
+                    c1,
+                    radius,
+                    ..
+                } if (c0 >> 24) == 0xFF && (c1 >> 24) == 0xFF && w > 0 && h > 0 => {
+                    let (clip, has_rclip) = clip_stack.last().copied().unwrap_or((full, false));
+                    if has_rclip {
+                        continue;
+                    }
+                    let inset = if radius > 0 {
+                        radius.min(w / 2).min(h / 2)
+                    } else {
+                        0
+                    };
+                    let rect = RectI {
+                        x0: x,
+                        y0: y + inset,
+                        x1: x + w,
+                        y1: y + h - inset,
+                    }
+                    .intersect(clip);
+                    if rect.is_empty() {
+                        continue;
+                    }
+                    let rw = rect.x1 - rect.x0;
+                    let rh = rect.y1 - rect.y0;
+                    if rect.x0 == 0 && rect.y0 == 0 && rw == viewport_w && rh == viewport_h {
+                        return Some([0, 0, viewport_w, viewport_h]);
+                    }
+                    let area = (rw as i64) * (rh as i64);
+                    if area >= min_area && best.is_none_or(|(ba, _)| area > ba) {
+                        best = Some((area, [rect.x0, rect.y0, rw, rh]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        best.map(|(_, r)| r)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,6 +598,11 @@ pub fn paint_root(
     let viewport_w = size.0.round().max(1.0) as i32;
     let viewport_h = size.1.round().max(1.0) as i32;
 
+    let own_frame = images.frame_epoch() == 0;
+    if own_frame {
+        images.begin_frame();
+    }
+
     let clear = if transparent {
         TRANSPARENT_CLEAR_ARGB
     } else {
@@ -492,6 +628,9 @@ pub fn paint_root(
     };
 
     ctx.paint_node(root, 0.0, 0.0, 1.0, full_clip);
+    if own_frame {
+        ctx.images.end_frame();
+    }
 
     let mut hasher = Fnv64Hasher::default();
     clear.hash(&mut hasher);
@@ -1180,5 +1319,62 @@ mod tests {
             .expect("progress bar change must produce localized dirty rect");
         assert!(dirty[0] <= 100 && dirty[1] <= 700);
         assert!(dirty[2] <= 150 && dirty[3] <= 20, "expected tight rect, got {dirty:?}");
+    }
+
+    #[test]
+    fn opaque_rect_distinguishes_solid_from_translucent_glass_themes() {
+        let solid = make_frame(
+            TRANSPARENT_CLEAR_ARGB,
+            vec![DrawCmd::Rect {
+                x: 0,
+                y: 0,
+                w: 1200,
+                h: 800,
+                fill: 0xFF16_1619,
+                radius: 0,
+            }],
+        );
+        assert_eq!(solid.compute_opaque_rect(1200, 800), Some([0, 0, 1200, 800]));
+
+        // Glass theme (`#0B101B24` -> alpha 0x24) with small opaque accent pill must stay non-occluding.
+        let glass = make_frame(
+            TRANSPARENT_CLEAR_ARGB,
+            vec![
+                DrawCmd::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1200,
+                    h: 800,
+                    fill: 0x240B_101B,
+                    radius: 0,
+                },
+                DrawCmd::Rect {
+                    x: 20,
+                    y: 20,
+                    w: 140,
+                    h: 36,
+                    fill: 0xFF0A_84FF,
+                    radius: 8,
+                },
+            ],
+        );
+        assert_eq!(glass.compute_opaque_rect(1200, 800), None);
+
+        // Rounded solid sheet must inset vertically by corner radius.
+        let rounded = make_frame(
+            TRANSPARENT_CLEAR_ARGB,
+            vec![DrawCmd::Rect {
+                x: 0,
+                y: 0,
+                w: 1200,
+                h: 800,
+                fill: 0xFF16_1619,
+                radius: 16,
+            }],
+        );
+        assert_eq!(
+            rounded.compute_opaque_rect(1200, 800),
+            Some([0, 16, 1200, 768])
+        );
     }
 }

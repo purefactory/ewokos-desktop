@@ -17,7 +17,19 @@ extern "C" {
 
 /* ---- Strict Role & Permission Checks (v1.3) ------------------------------- */
 
-/* Mask requested HELLO connection flags based on process privilege (uid <= 1). */
+/* Verify whether a client process (uid + kernel-recorded cmdline) is trusted
+ * to claim privileged Desk Protocol roles. Under EwokOS cap.json, boot scripts
+ * run as uid 1 / -1 (sys), so sys uid alone NEVER grants shell privilege to
+ * user apps under /apps/ or isolated /bin/nsh app processes. */
+bool desk_perm_is_trusted_client(int32_t uid, const char* cmd);
+
+/* Verify whether a COW-forked `/bin/nsh --zygote` child matches the exact
+ * `(pid, uuid)` registered by Zygote for its single `--shell` instance. */
+bool desk_perm_is_trusted_zygote_shell(int32_t uid, const char* cmd,
+                                       int32_t pid, uint32_t uuid,
+                                       int32_t shell_pid, uint32_t shell_uuid);
+
+/* Mask requested HELLO connection flags based on process privilege. */
 uint32_t desk_perm_grant_hello_flags(bool is_privileged, uint32_t req_flags);
 
 /* Strict shell check: ONLY explicit DESK_CONN_FLAG_SHELL granted at HELLO.

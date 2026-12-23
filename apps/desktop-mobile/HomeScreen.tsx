@@ -168,10 +168,12 @@ export function HomeScreen(props: HomeScreenProps) {
     return 980;
   };
 
-  const pageWidth = () => Math.max(260, Math.min(props.width() - hPad() * 2, gridMaxW()));
+  const screenWidth = () => Math.max(260, props.width());
+
+  const gridWidth = () => Math.max(260, Math.min(screenWidth() - hPad() * 2, gridMaxW()));
 
   const cellWidth = () =>
-    Math.max(64, Math.floor((pageWidth() - (cols() - 1) * colGap()) / cols()));
+    Math.max(64, Math.floor((gridWidth() - (cols() - 1) * colGap()) / cols()));
 
   const dockApps = () => {
     const all = shellApps();
@@ -265,7 +267,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const goToPage = (idx: number, animate = true) => {
     const clamped = Math.max(0, Math.min(pageCount() - 1, idx));
     currentPage.set(clamped);
-    const target = -clamped * pageWidth();
+    const target = -clamped * screenWidth();
     if (animate) {
       animateTrackTo(target, 260);
     } else {
@@ -278,7 +280,7 @@ export function HomeScreen(props: HomeScreenProps) {
   let prevPageW = -1;
   let prevPageCount = -1;
   effect(() => {
-    const pw = pageWidth();
+    const pw = screenWidth();
     const cnt = pageCount();
     const clamped = Math.max(0, Math.min(cnt - 1, currentPage()));
     if (clamped !== currentPage()) {
@@ -294,7 +296,7 @@ export function HomeScreen(props: HomeScreenProps) {
     }
   });
 
-  const minTrackX = () => -Math.max(0, pageCount() - 1) * pageWidth();
+  const minTrackX = () => -Math.max(0, pageCount() - 1) * screenWidth();
 
   const applyRubberBand = (rawX: number): number => {
     const minX = minTrackX();
@@ -362,7 +364,7 @@ export function HomeScreen(props: HomeScreenProps) {
     pressedAppId.set(null);
 
     if (active.dragging) {
-      const pw = pageWidth();
+      const pw = screenWidth();
       const cur = currentPage();
       const dx = active.lastX - active.startX;
       let target = cur;
@@ -488,7 +490,6 @@ export function HomeScreen(props: HomeScreenProps) {
         backgroundImage: backdropGrad(),
         paddingTop: props.topInset + (isPhoneLandscape() ? 6 : isPhonePortrait() ? 18 : 16),
         paddingBottom: props.bottomInset + (isPhoneLandscape() ? 8 : isPhonePortrait() ? 20 : 18),
-        paddingHorizontal: hPad(),
         justifyContent: "space-between",
         alignItems: "center",
       }}
@@ -496,7 +497,7 @@ export function HomeScreen(props: HomeScreenProps) {
       {/* Hero clock & date header */}
       <View
         style={{
-          width: pageWidth(),
+          width: gridWidth(),
           alignItems: "center",
           paddingVertical: isPhoneLandscape() ? 4 : isPhonePortrait() ? 14 : 12,
           gap: isPhoneLandscape() ? 2 : 4,
@@ -522,12 +523,12 @@ export function HomeScreen(props: HomeScreenProps) {
         </Text>
       </View>
 
-      {/* Authentic iOS Horizontal Paged App Icon SpringBoard (zero scrollbars) */}
+      {/* Authentic iOS Horizontal Paged App Icon SpringBoard (full-bleed edge-to-edge swipe, zero scrollbars) */}
       <View
         accessible={true}
         accessibilityLabel="Home Screen Pages"
         style={{
-          width: pageWidth(),
+          width: screenWidth(),
           flex: 1,
           overflow: "hidden",
         }}
@@ -540,7 +541,7 @@ export function HomeScreen(props: HomeScreenProps) {
       >
         <View
           style={{
-            width: pageCount() * pageWidth(),
+            width: pageCount() * screenWidth(),
             height: "100%",
             flexDirection: "row",
             transform: [{ translateX: trackX() }],
@@ -550,64 +551,71 @@ export function HomeScreen(props: HomeScreenProps) {
             {(page) => (
               <View
                 style={{
-                  width: pageWidth(),
+                  width: screenWidth(),
                   height: "100%",
                   flexShrink: 0,
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  alignContent: "flex-start",
-                  justifyContent: "flex-start",
+                  alignItems: "center",
                   paddingTop: isPhoneLandscape() ? 8 : isPhonePortrait() ? 18 : 12,
-                  columnGap: colGap(),
-                  rowGap: rowGap(),
                 }}
               >
-                <Each of={page()}>
-                  {(app) => (
-                    <View
-                      accessible={true}
-                      role="button"
-                      accessibilityLabel={`Open ${app().name}`}
-                      style={{
-                        width: cellWidth(),
-                        alignItems: "center",
-                        gap: isPhonePortrait() && !isNarrowPhone() ? 7 : 5,
-                        paddingVertical: 2,
-                        opacity: pressedAppId() === app().id ? 0.72 : 1,
-                      }}
-                      onPressDown={(ev?: PointerCoordsEvent) => startDrag(app(), ev)}
-                      onPressUp={() => finishDrag(false)}
-                      onTouch={(ev?: PointerCoordsEvent) => handleTouch(app(), ev)}
-                    >
-                      <AppIconTile
-                        icon={app().icon}
-                        name={app().name}
-                        iconFile={app().iconFile}
-                        accent={app().accent}
-                        size={iconSize()}
-                        borderRadius={isPhonePortrait() && !isNarrowPhone() ? 18 : 16}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: isPhonePortrait() && !isNarrowPhone() ? 13 : 12,
-                          fontWeight: "600",
-                          color: labelColor(),
-                        }}
-                      >
-                        {app().name}
-                      </Text>
+                <View
+                  style={{
+                    width: gridWidth(),
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignContent: "flex-start",
+                    justifyContent: "flex-start",
+                    columnGap: colGap(),
+                    rowGap: rowGap(),
+                  }}
+                >
+                  <Each of={page()}>
+                    {(app) => (
                       <View
+                        accessible={true}
+                        role="button"
+                        accessibilityLabel={`Open ${app().name}`}
                         style={{
-                          width: 5,
-                          height: 5,
-                          borderRadius: 3,
-                          backgroundColor: isRunning(app()) ? heroColor() : "rgba(0,0,0,0)",
+                          width: cellWidth(),
+                          alignItems: "center",
+                          gap: isPhonePortrait() && !isNarrowPhone() ? 7 : 5,
+                          paddingVertical: 2,
+                          opacity: pressedAppId() === app().id ? 0.72 : 1,
                         }}
-                      />
-                    </View>
-                  )}
-                </Each>
+                        onPressDown={(ev?: PointerCoordsEvent) => startDrag(app(), ev)}
+                        onPressUp={() => finishDrag(false)}
+                        onTouch={(ev?: PointerCoordsEvent) => handleTouch(app(), ev)}
+                      >
+                        <AppIconTile
+                          icon={app().icon}
+                          name={app().name}
+                          iconFile={app().iconFile}
+                          accent={app().accent}
+                          size={iconSize()}
+                          borderRadius={isPhonePortrait() && !isNarrowPhone() ? 18 : 16}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: isPhonePortrait() && !isNarrowPhone() ? 13 : 12,
+                            fontWeight: "600",
+                            color: labelColor(),
+                          }}
+                        >
+                          {app().name}
+                        </Text>
+                        <View
+                          style={{
+                            width: 5,
+                            height: 5,
+                            borderRadius: 3,
+                            backgroundColor: isRunning(app()) ? heroColor() : "rgba(0,0,0,0)",
+                          }}
+                        />
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </View>
             )}
           </Each>

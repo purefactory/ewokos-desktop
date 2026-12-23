@@ -1011,14 +1011,17 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
     }
 }
 
-/* ---- input threads (multi-device + hotplug re-scan) ------------------------ */
+/* ---- input threads (multi-device + adaptive backoff + 4s hotplug scan) ----- */
 
 void* mouse_thread(void* arg) {
     (void)arg;
     int fds[4] = { -1, -1, -1, -1 };
-    uint32_t probe_tick = 0;
+    uint64_t last_probe_ms = 0;
+    uint32_t idle_loops = 0;
     for (;;) {
-        if ((probe_tick++ & 0xFFu) == 0u) {
+        uint64_t now_ms = kernel_tic_ms(0);
+        if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
+            last_probe_ms = now_ms;
             for (int i = 0; i < 4; i++) {
                 if (fds[i] >= 0) continue;
                 char path[32];
@@ -1033,6 +1036,7 @@ void* mouse_thread(void* arg) {
             int r = mouse_read(fds[i], &ev);
             if (r == 1) {
                 got = true;
+                idle_loops = 0;
                 pthread_mutex_lock(&g_lock);
                 if (g_power_state == DESK_POWER_OFF)
                     set_display_power(DESK_POWER_ON, 1);
@@ -1040,9 +1044,21 @@ void* mouse_thread(void* arg) {
                 pthread_mutex_unlock(&g_lock);
             }
         }
-        if (!got)
-            usleep(g_power_state == DESK_POWER_OFF ? 50000u :
-                    ((g_dragging || g_resizing) ? 500u : 1000u));
+        if (!got) {
+            if (g_power_state == DESK_POWER_OFF) {
+                usleep(50000u);
+            } else if (g_dragging || g_resizing) {
+                idle_loops = 0;
+                usleep(500u);
+            } else {
+                if (idle_loops < 600u) idle_loops++;
+                /* Instant 1000 Hz responsiveness for 250 ms after any pointer
+                 * event, smoothly backing off to 4 ms -> 12 ms when idle. */
+                uint32_t slp = (idle_loops < 250u) ? 1000u
+                             : (idle_loops < 400u) ? 4000u : 12000u;
+                usleep(slp);
+            }
+        }
     }
     return NULL;
 }
@@ -1050,35 +1066,67 @@ void* mouse_thread(void* arg) {
 void* kbd_thread(void* arg) {
     (void)arg;
     int fds[4] = { -1, -1, -1, -1 };
-    uint32_t probe_tick = 0;
+    uint64_t last_probe_ms = 0;
+    uint32_t idle_loops = 0;
+    bool held[256] = { false };
+    int n_held = 0;
     for (;;) {
-        if ((probe_tick++ & 0xFFu) == 0u) {
+        uint64_t now_ms = kernel_tic_ms(0);
+        if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
+            last_probe_ms = now_ms;
             for (int i = 0; i < 4; i++) {
                 if (fds[i] >= 0) continue;
                 char path[32];
                 snprintf(path, sizeof(path), "/dev/keyb%d", i);
-                fds[i] = open(path, O_RDONLY);
+                /* Non-blocking: libkeyb reports a release from a read that
+                 * finds the key gone. A blocking read parks there instead, so
+                 * the release waits for the next press, and a short second tap
+                 * of the same key is taken for the first one still held. */
+                fds[i] = open(path, O_RDONLY | O_NONBLOCK);
             }
         }
         bool got = false;
+        int kbd_fd = -1;
         for (int i = 0; i < 4; i++) {
             if (fds[i] < 0) continue;
+            kbd_fd = fds[i];
             keyb_evt_t evs[KEYB_EVT_MAX];
             int n = keyb_read(fds[i], evs, KEYB_EVT_MAX);
             if (n > 0) {
                 got = true;
+                idle_loops = 0;
                 pthread_mutex_lock(&g_lock);
                 if (g_power_state == DESK_POWER_OFF)
                     set_display_power(DESK_POWER_ON, 1);
                 for (int k = 0; k < n; k++)
                     handle_key_event(&evs[k]);
                 pthread_mutex_unlock(&g_lock);
+                for (int k = 0; k < n; k++) {
+                    bool down = (evs[k].state == KEYB_STATE_PRESS);
+                    if (held[evs[k].key] != down) {
+                        held[evs[k].key] = down;
+                        n_held += down ? 1 : -1;
+                    }
+                }
             }
             /* libkeyb keeps global key state; poll primary open keyboard only */
             break;
         }
-        if (!got)
-            usleep(g_power_state == DESK_POWER_OFF ? 50000u : 2000u);
+        if (!got) {
+            if (n_held == 0 && kbd_fd >= 0) {
+                /* Nothing down: sleep in the driver until the next press. The
+                 * timeout covers a wakeup that lands between read and poll. */
+                struct pollfd pfd = { .fd = kbd_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&pfd, 1, 100) < 0)
+                    usleep(16000u);
+            } else if (g_power_state == DESK_POWER_OFF) {
+                usleep(50000u);
+            } else {
+                if (idle_loops < 300u) idle_loops++;
+                uint32_t slp = (idle_loops < 125u) ? 2000u : 16000u;
+                usleep(slp);
+            }
+        }
     }
     return NULL;
 }
@@ -1086,9 +1134,12 @@ void* kbd_thread(void* arg) {
 void* touch_thread(void* arg) {
     (void)arg;
     int fds[2] = { -1, -1 };
-    uint32_t probe_tick = 0;
+    uint64_t last_probe_ms = 0;
+    uint32_t idle_loops = 0;
     for (;;) {
-        if ((probe_tick++ & 0x7Fu) == 0u) {
+        uint64_t now_ms = kernel_tic_ms(0);
+        if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
+            last_probe_ms = now_ms;
             for (int i = 0; i < 2; i++) {
                 if (fds[i] >= 0) continue;
                 char path[32];
@@ -1101,13 +1152,16 @@ void* touch_thread(void* arg) {
                 }
             }
         }
+        bool any_open = false;
         bool got = false;
         for (int i = 0; i < 2; i++) {
             if (fds[i] < 0) continue;
+            any_open = true;
             touch_mt_evt_t frame;
             int r = read(fds[i], &frame, sizeof(frame));
             if (r == (int)sizeof(frame)) {
                 got = true;
+                idle_loops = 0;
                 pthread_mutex_lock(&g_lock);
                 if (g_power_state == DESK_POWER_OFF)
                     set_display_power(DESK_POWER_ON, 1);
@@ -1118,8 +1172,15 @@ void* touch_thread(void* arg) {
                 fds[i] = -1;
             }
         }
-        if (!got)
-            usleep(g_power_state == DESK_POWER_OFF ? 50000u : 4000u);
+        if (!got) {
+            if (g_power_state == DESK_POWER_OFF || !any_open) {
+                usleep(100000u);
+            } else {
+                if (idle_loops < 200u) idle_loops++;
+                uint32_t slp = (idle_loops < 75u) ? 4000u : 16000u;
+                usleep(slp);
+            }
+        }
     }
     return NULL;
 }

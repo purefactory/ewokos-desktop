@@ -97,13 +97,8 @@ void release_surface_locked(surface_t* s, bool emit_damage) {
     subsurface_t* ss = find_subsurface(s->bound_subsurf);
     if (ss != NULL)
         destroy_subsurface(ss);
-    if (s->gpu_dma) {
-        comp_defer_or_shm_free(s->shm_id, s->px, true);
-        comp_defer_or_shm_free(s->back_shm_id, s->back_px, true);
-    } else {
-        comp_defer_or_shm_free(s->shm_id, s->px, false);
-        comp_defer_or_shm_free(s->back_shm_id, s->back_px, false);
-    }
+    surface_buf_release(s->shm_id, s->px, s->gpu_dma);
+    surface_buf_release(s->back_shm_id, s->back_px, s->gpu_dma);
     s->px = NULL;
     s->shm_id = -1;
     s->back_px = NULL;
@@ -113,15 +108,22 @@ void release_surface_locked(surface_t* s, bool emit_damage) {
     s->gpu_dma = false;
     s->pending_frame = false;
     s->pending_frame_id = 0;
-    comp_defer_or_shm_free(s->snap_shm_id, s->snap, false);
-    s->snap = NULL;
-    s->snap_shm_id = -1;
-    s->snap_valid = false;
+    surface_drop_snapshot(s);
     s->bound_win = -1;
     s->bound_subsurf = -1;
     s->used = false;
     if (emit_damage)
         damage_all();
+}
+
+/* Drop deskd's private copy of the last committed frame; readers fall back to
+ * the client's own buffer until the next visible commit. */
+void surface_drop_snapshot(surface_t* s) {
+    if (s->snap != NULL)
+        surface_buf_release(s->snap_shm_id, s->snap, false);
+    s->snap = NULL;
+    s->snap_shm_id = -1;
+    s->snap_valid = false;
 }
 
 static void destroy_surface(surface_t* s) {
@@ -416,8 +418,9 @@ static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
     }
 
     g_disp_graph = g;
-    g_phys_w = g->w;
-    g_phys_h = g->h;
+    display_drop_shadow_buffer();
+    g_phys_w = g_disp_graph->w;
+    g_phys_h = g_disp_graph->h;
     if (g_rotation == DESK_ROTATE_90 || g_rotation == DESK_ROTATE_270) {
         g_w = g_phys_h;
         g_h = g_phys_w;
@@ -533,6 +536,33 @@ int32_t handle_request(conn_t* c, uint16_t type,
         c->version = desk_version_negotiate(DESK_VERSION, r->client_version);
         bool priv = conn_is_privileged(c);
         c->conn_flags = desk_perm_grant_hello_flags(priv, r->conn_flags);
+        if (!priv && (r->conn_flags & DESK_CONN_FLAG_CAPTURE) != 0u && conn_has_capture_grant(c))
+            c->conn_flags |= DESK_CONN_FLAG_CAPTURE;
+        /* Enforce a single active userland SHELL owner so a second process cannot
+         * hijack shell privileges while an existing shell is connected. System
+         * bridge drivers under /drivers/ (e.g. xdeskd) may coexist with the shell. */
+        if ((c->conn_flags & DESK_CONN_FLAG_SHELL) != 0u) {
+            procinfo_t self_info;
+            bool self_is_driver = (c->main_pid > 0 &&
+                proc_info(c->main_pid, &self_info) == 0 &&
+                strncmp(self_info.cmd, "/drivers/", 9) == 0);
+            if (!self_is_driver) {
+                for (int i = 0; i < MAX_CONNS; i++) {
+                    conn_t* other = &g_srv.conns[i];
+                    if (!other->used || other == c || !other->hello_ok ||
+                            (other->conn_flags & DESK_CONN_FLAG_SHELL) == 0u)
+                        continue;
+                    procinfo_t oinfo;
+                    bool other_is_driver = (other->main_pid > 0 &&
+                        proc_info(other->main_pid, &oinfo) == 0 &&
+                        strncmp(oinfo.cmd, "/drivers/", 9) == 0);
+                    if (!other_is_driver) {
+                        c->conn_flags &= ~DESK_CONN_FLAG_SHELL;
+                        break;
+                    }
+                }
+            }
+        }
         if ((c->conn_flags & DESK_CONN_FLAG_IME) != 0)
             g_ime_conn = c;
         c->caps = SERVER_CAPS_V11;
@@ -812,6 +842,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
         return DESK_OK;
     }
     case DESK_REQ_SET_DISPLAY_MODE: {
+        if (!conn_is_shell(c) && !conn_is_privileged(c))
+            return DESK_ERR_ACCESS;
         if (plen < sizeof(desk_req_set_display_mode_t))
             return DESK_ERR_INVAL;
         const desk_req_set_display_mode_t* r = (const desk_req_set_display_mode_t*)p;
@@ -848,7 +880,11 @@ int32_t handle_request(conn_t* c, uint16_t type,
             return DESK_ERR_LIMIT;
 
         bool want_dbl = (r->flags & DESK_SURFACE_FLAG_DOUBLE_BUFFER) != 0;
-        bool want_dma = (r->flags & DESK_SURFACE_FLAG_GPU_DMA) != 0 && g_g2d_available;
+        /* Only allocate uncached GPU DMA SHM when real hardware G2D blits are
+         * supported (g_gpu_version > 0); on CPU-composited targets (QEMU virt
+         * software g2dd), cached normal SHM is 5-10x faster for CPU reads. */
+        bool want_dma = (r->flags & DESK_SURFACE_FLAG_GPU_DMA) != 0 &&
+                g_g2d_available && g_g2d_blit_supported;
         int32_t shm_id = -1, back_shm_id = -1;
         void* map = NULL;
         void* back_map = NULL;
@@ -969,8 +1005,12 @@ int32_t handle_request(conn_t* c, uint16_t type,
             /* Zero-copy swapchain flip: client committed buffer 0 or 1. */
             s->front_idx = (r->reserved & 1u);
         } else if ((s->flags & DESK_SURFACE_FLAG_NO_SNAPSHOT) == 0u) {
-            /* Snapshot single-buffered surface before composing. */
-            surface_snapshot(s);
+            /* Snapshot single-buffered surface before composing. A covered
+             * window is not composed, so it keeps no snapshot (up to 22 MiB). */
+            if (win_is_covered(win_for_surface(s->id)))
+                surface_drop_snapshot(s);
+            else
+                surface_snapshot(s);
         }
         s->committed = true;
         s->pending_frame = true;
@@ -985,7 +1025,12 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 desk_fx_wp_invalidate();
             }
             w->has_committed = true;
-            if (w->mapped && w->pending_open_anim) {
+            if (w->mapped && w->pending_genie_in) {
+                w->pending_genie_in = false;
+                w->pending_open_anim = false;
+                win_start_genie_restore(w);
+                damage_win(w);
+            } else if (w->mapped && w->pending_open_anim) {
                 w->pending_open_anim = false;
                 w->title_snap_key = 0;
                 desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
@@ -994,12 +1039,23 @@ int32_t handle_request(conn_t* c, uint16_t type,
                     !win_is_fully_occluded(w)) {
                 if (!desk_anim_is_identity(&w->anim)) {
                     damage_win(w);
-                } else if (r->damage_count == 0) {
-                    damage_rect(w->x, w->y, w->w, w->h);
                 } else {
-                    for (uint32_t i = 0; i < r->damage_count; i++) {
-                        const desk_rect_t* d = &r->damage[i];
-                        damage_rect(w->x + d->x, w->y + d->y, d->w, d->h);
+                    bool is_hud = (w->type == DESK_WIN_TYPE_PANEL &&
+                            (strcmp(w->title, "menubar") == 0 ||
+                             strcmp(w->title, "mobile-statusbar") == 0));
+                    if (r->damage_count == 0) {
+                        if (is_hud)
+                            damage_rect_hud(w->x, w->y, w->w, w->h);
+                        else
+                            damage_rect(w->x, w->y, w->w, w->h);
+                    } else {
+                        for (uint32_t i = 0; i < r->damage_count; i++) {
+                            const desk_rect_t* d = &r->damage[i];
+                            if (is_hud)
+                                damage_rect_hud(w->x + d->x, w->y + d->y, d->w, d->h);
+                            else
+                                damage_rect(w->x + d->x, w->y + d->y, d->w, d->h);
+                        }
                     }
                 }
             }
@@ -1123,6 +1179,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
         out->caps_mask = c->caps;
         out->max_subsurfaces = MAX_SUBSURFACES;
         out->active_subsurfaces = count_active_subsurfaces();
+        out->compositor_fps = desk_fps_current();
         *rep_len = sizeof(*out);
         return DESK_OK;
     }
@@ -1192,7 +1249,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
         win_t* w = find_win(r->win_id);
         if (w == NULL || w->conn != c)
             return DESK_ERR_NOSUCH;
-        bool show = r->show != 0;
+        bool show = r->show != DESK_WIN_SHOW_HIDE;
+        bool genie_restore = (r->show == DESK_WIN_SHOW_GENIE_RESTORE);
         if (show && !w->mapped) {
             bool was_min = (w->state == DESK_WIN_STATE_MINIMIZED);
             w->mapped = true;
@@ -1210,19 +1268,17 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 win_raise(w);
                 if (g_focus_win == NULL || (w->flags & DESK_WIN_FLAG_TAKE_FOCUS) != 0)
                     set_focus(w);
-                if (was_min) {
-                    desk_rect_t g_src, g_dst;
-                    if (is_decorated(w))
-                        win_outer_rect(w, &g_src);
-                    else {
-                        g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
+                if (was_min || genie_restore) {
+                    const surface_t* rs = find_surface(w->surface_id);
+                    if (w->has_committed && rs != NULL && rs->committed &&
+                            surface_front_pixels(rs) != NULL) {
+                        w->pending_open_anim = false;
+                        w->pending_genie_in = false;
+                        win_start_genie_restore(w);
+                    } else {
+                        w->pending_open_anim = false;
+                        w->pending_genie_in = true;
                     }
-                    if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
-                        g_dst = w->anim.genie_dst;
-                    else
-                        find_dock_genie_target(w, &g_dst);
-                    w->title_snap_key = 0;
-                    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
                 } else if (w->has_committed) {
                     w->title_snap_key = 0;
                     desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
@@ -1230,6 +1286,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
                     w->pending_open_anim = true;
                 }
             }
+            if (was_min)
+                update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
             win_info_changed(w);
             if (w->type == DESK_WIN_TYPE_PANEL)
                 refit_windows_to_work_area(false);
@@ -1238,6 +1296,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             bool was_panel = (w->type == DESK_WIN_TYPE_PANEL);
             w->mapped = false;
             w->pending_open_anim = false;
+            w->pending_genie_in = false;
             if (!desk_anim_is_genie(&w->anim)) {
                 w->anim.active = false;
                 w->anim.mode = DESK_ANIM_NONE;
@@ -1659,6 +1718,22 @@ int32_t handle_request(conn_t* c, uint16_t type,
         win_t* w = find_win(r->win_id);
         if (w == NULL || w->conn != c)
             return DESK_ERR_NOSUCH;
+        /* Explicit detach (`surface_id == 0`): release the pixel backing while
+         * preserving window geometry, z-order, state, title, and WM list entry
+         * so background/minimized clients can reclaim large SHM framebuffers. */
+        if (r->surface_id == 0) {
+            surface_t* old = find_surface(w->surface_id);
+            win_free_resize_snap(w);
+            w->detached_opaque = (old != NULL && (old->flags & DESK_SURFACE_FLAG_OPAQUE) != 0);
+            if (old != NULL && old->bound_win == w->id)
+                old->bound_win = -1;
+            w->surface_id = -1;
+            if (w->mapped && w->state != DESK_WIN_STATE_MINIMIZED &&
+                    !win_is_fully_occluded(w)) {
+                damage_all();
+            }
+            return DESK_OK;
+        }
         surface_t* ns = find_surface(r->surface_id);
         if (ns == NULL || ns->conn != c)
             return DESK_ERR_NOSUCH;
@@ -1675,6 +1750,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             old->bound_win = -1;
         ns->bound_win = w->id;
         w->surface_id = ns->id;
+        w->detached_opaque = false;
         /* v0.1 §3.4: the client never dictates window geometry. Keep the
          * expected size unless it is still 0 (unconfigured); the next
          * configure re-states the expected geometry. */
@@ -1688,7 +1764,21 @@ int32_t handle_request(conn_t* c, uint16_t type,
             w->epoch++;
         }
         win_info_changed(w);
-        damage_all();
+        /* If a deferred Genie-in restore was waiting for a surface to re-attach
+         * and the newly bound surface already has committed pixels, launch the
+         * Genie animation immediately; otherwise SURFACE_COMMIT will launch it. */
+        if (w->mapped && w->pending_genie_in && ns->committed &&
+                surface_front_pixels(ns) != NULL) {
+            w->pending_genie_in = false;
+            w->pending_open_anim = false;
+            win_start_genie_restore(w);
+            damage_win(w);
+        } else if (ns->committed || old != NULL) {
+            /* Avoid flashing an uncommitted buffer when re-attaching after a
+             * background SHM reclaim; the immediately following SURFACE_COMMIT
+             * will damage the window once painted pixels are ready. */
+            damage_all();
+        }
         return DESK_OK;
     }
     case DESK_REQ_WIN_RAISE: {

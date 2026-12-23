@@ -23,7 +23,9 @@
     "windows": true,
     "host": [
       "ewok.fs.read",
-      "ewok.window.setBackdrop"
+      "ewok.window.setBackdrop",
+      "ewok.state.save",
+      "ewok.state.load"
     ]
   }
 }

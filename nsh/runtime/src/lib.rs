@@ -1,15 +1,19 @@
-//! Unified pure-EwokOS native NSH runtime (`/bin/nsh`).
+//! Pure-EwokOS native NSH runtime (`/bin/nsh`).
 //!
-//! Runs multiple NSH apps (`.tsx` / `.ts` / `bundle.js` / `bundle.nshc`) inside
-//! a single resident process directly on `/dev/desk`, sharing QuickJS/Taffy/oxc
-//! code pages, the `/dev/desk` connection, and the system TrueType font engine.
+//! Runs every NSH app (`.tsx` / `.ts` / `bundle.js` / `bundle.nshc`) in its own
+//! strictly isolated OS process directly on `/dev/desk`. `/bin/nsh --zygote`
+//! holds one physical copy of the read-only ELF segment (~26.8 MiB) and
+//! COW-forks both the privileged `--shell` and every unprivileged app process
+//! on demand.
 
 #![allow(unsafe_code)]
 
-/// Multi-app cooperative host loop (`MultiAppRuntime` + `AppInstance`).
+/// Single-process NSH app/shell host loop (`MultiAppRuntime` + `AppInstance`).
 pub mod app_host;
 /// Safe FFI bindings to `libdesk`, `libdui`, and EwokOS VFS (`desk_bridge.c`).
 pub mod desk_ffi;
+/// Deep background process hibernation (state snapshot + tombstone store).
+pub mod hibernate;
 /// Direct-to-shm `PaintedFrame` renderer via `libdui`.
 pub mod renderer;
 /// In-process `ewok.*` system services (`fs`, `wm`, `display`, `window`, `sys.launch`).
@@ -30,10 +34,85 @@ use nsh_platform_ewokos::{
     ewokos_environment_with_scale, paint_tree,
 };
 
-use crate::app_host::{MultiAppRuntime, RuntimeMode, try_delegate_to_daemon};
+use crate::app_host::{MultiAppRuntime, RuntimeMode, try_spawn_via_zygote};
 use crate::desk_ffi::{DeskConn, klog_line, sleep_ms, surf_flag, win_flag, win_type};
 use crate::renderer::render_frame;
 use crate::tsx_loader::load_session_shell;
+
+/// The `nsh/base` set this binary serves: every always-built part, plus the
+/// optional ones this crate's own features ask for.
+///
+/// `nsh_base::registry()` would link all of them: `nsh-bundler` depends on
+/// `nsh-base` with its default features, Cargo unifies the two, and the
+/// registry keeps every compiled part alive.
+pub fn base_registry() -> nsh_core::element::Registry {
+    use nsh_base::parts::{self, Part};
+    const PARTS: &[Part] = &[
+        parts::core,
+        parts::menu,
+        parts::overlays,
+        parts::select,
+        parts::command,
+        parts::combobox,
+        parts::toast,
+        parts::pickers,
+        parts::color_picker,
+        #[cfg(feature = "emoji-picker")]
+        parts::emoji_picker,
+        parts::carousel,
+        parts::tree,
+        parts::fields,
+        parts::text_view,
+        #[cfg(feature = "editor")]
+        parts::editor,
+        #[cfg(feature = "editor")]
+        parts::diff,
+        #[cfg(feature = "rich-editor")]
+        parts::rich_editor,
+        parts::data_table,
+        parts::table,
+        parts::dock,
+        parts::resizable,
+        #[cfg(feature = "plot")]
+        parts::plot,
+        #[cfg(feature = "term")]
+        parts::term,
+    ];
+    nsh_base::registry_of(PARTS.iter().copied())
+}
+
+/// Returns the list of optional NSH capabilities compiled into this `/bin/nsh` binary.
+///
+/// Exposed both on the CLI (`/bin/nsh --features`) and to apps via `ewok.runtime.info`,
+/// so enabling new NSH features via `NSH_FEATURES=...` is discoverable at runtime.
+pub fn compiled_features() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    #[cfg(feature = "tsx")]
+    out.push("tsx");
+    #[cfg(feature = "svg")]
+    out.push("svg");
+    #[cfg(feature = "editor")]
+    out.push("editor");
+    #[cfg(feature = "rich-editor")]
+    out.push("rich-editor");
+    #[cfg(feature = "term")]
+    out.push("term");
+    #[cfg(feature = "plot")]
+    out.push("plot");
+    #[cfg(feature = "highlight")]
+    out.push("highlight");
+    #[cfg(feature = "emoji-picker")]
+    out.push("emoji-picker");
+    #[cfg(feature = "math")]
+    out.push("math");
+    #[cfg(feature = "zlib")]
+    out.push("zlib");
+    #[cfg(feature = "crypto")]
+    out.push("crypto");
+    #[cfg(feature = "updater")]
+    out.push("updater");
+    out
+}
 
 const SELF_TEST_BUNDLE: &str = r##"
 import { mount, signal } from "nsh";
@@ -50,7 +129,7 @@ function App() {
   insert(title, () => text("EwokOS Native NSH Runtime OK"));
   const sub = element("Text");
   prop(sub, "style", { fontSize: 14, color: "#93c5fd" });
-  insert(sub, () => text("Unified pure-EwokOS QuickJS + Taffy + oxc (" + count() + ")"));
+  insert(sub, () => text("Isolated pure-EwokOS QuickJS + Taffy + oxc (" + count() + ")"));
   root.appendChild(title);
   root.appendChild(sub);
   return root;
@@ -73,37 +152,43 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
         }
     }
 
-    let mut mode = RuntimeMode::Standalone;
-    let mut standalone = false;
+    let mut mode = RuntimeMode::App;
+    let mut no_zygote = false;
     let mut self_test = false;
+    let mut show_features = false;
     let mut app_id_override: Option<String> = None;
+    let mut restore_path: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--daemon" | "-d" => {
-                mode = RuntimeMode::CombinedDaemon;
-                i += 1;
-            }
             "--shell" => {
                 mode = RuntimeMode::Shell;
                 i += 1;
             }
-            "--app-daemon" => {
-                mode = RuntimeMode::AppDaemon;
+            "--standalone" | "-s" => {
+                // Harmless alias: every NSH app runs in its own isolated OS process.
                 i += 1;
             }
-            "--standalone" | "-s" => {
-                standalone = true;
+            "--no-zygote" => {
+                no_zygote = true;
                 i += 1;
             }
             "--self-test" => {
                 self_test = true;
                 i += 1;
             }
+            "--features" => {
+                show_features = true;
+                i += 1;
+            }
             "--app-id" | "-a" if i + 1 < args.len() => {
                 app_id_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--restore" if i + 1 < args.len() => {
+                restore_path = Some(args[i + 1].clone());
                 i += 2;
             }
             "--help" | "-h" => {
@@ -118,36 +203,72 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
         }
     }
 
+    if show_features {
+        let feats = compiled_features().join(",");
+        println!("{feats}");
+        klog_line(&format!("nsh: features={feats}"));
+        return 0;
+    }
+
     if self_test {
         return run_self_test();
     }
 
     if targets.is_empty() {
         match mode {
-            RuntimeMode::CombinedDaemon | RuntimeMode::Shell => {
+            RuntimeMode::Shell => {
                 let shell_path = load_session_shell();
                 if std::path::Path::new(&shell_path).exists() {
                     targets.push(shell_path);
                 }
             }
-            RuntimeMode::AppDaemon => {
-                // Starts idle and serves apps queued via /tmp/nsh.queue.
-            }
-            RuntimeMode::Standalone => {
+            RuntimeMode::App => {
                 print_usage();
                 return 1;
             }
         }
     }
 
-    // If not resident and not `--standalone`, delegate to the resident app daemon
-    // when one is already running so we never duplicate a multi-MB runtime process!
-    if !mode.is_resident() && !standalone && targets.len() == 1 {
-        if try_delegate_to_daemon(&targets[0], app_id_override.as_deref()) {
-            klog_line(&format!("nsh: delegated '{}' to resident daemon", targets[0]));
+    // For CLI app launches, delegate to `/bin/nsh --zygote` when active so each
+    // app gets its own strictly isolated OS process via COW fork (0 MB extra
+    // read-only ELF pages) instead of loading a second ELF copy via exec.
+    if mode == RuntimeMode::App && !no_zygote && !targets.is_empty() {
+        let mut all_delegated = true;
+        for (idx, target) in targets.iter().enumerate() {
+            let mut zargs = Vec::new();
+            if idx == 0
+                && let Some(ref id) = app_id_override
+            {
+                zargs.push("--app-id".to_string());
+                zargs.push(id.clone());
+            }
+            if idx == 0
+                && let Some(ref rp) = restore_path
+            {
+                zargs.push("--restore".to_string());
+                zargs.push(rp.clone());
+            }
+            zargs.push(target.clone());
+            if try_spawn_via_zygote(&zargs) {
+                klog_line(&format!("nsh: delegated '{target}' to zygote (cow-ro)"));
+            } else {
+                all_delegated = false;
+                break;
+            }
+        }
+        if all_delegated {
             return 0;
         }
     }
+
+    // Strict 1:1 process isolation: one NSH process hosts at most one app.
+    let target = match targets.first() {
+        Some(t) => t.clone(),
+        None => {
+            print_usage();
+            return 1;
+        }
+    };
 
     let mut runtime = match MultiAppRuntime::new(mode) {
         Ok(rt) => rt,
@@ -157,17 +278,17 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
         }
     };
 
-    for (idx, target) in targets.iter().enumerate() {
-        let id = if idx == 0 {
-            app_id_override.as_deref()
-        } else {
-            None
-        };
-        if let Err(err) = runtime.launch_app(target, id) {
-            klog_line(&format!("nsh: failed to launch '{target}': {err}"));
-            if !mode.is_resident() {
-                return 1;
-            }
+    let restore_snap = restore_path
+        .as_deref()
+        .and_then(crate::hibernate::consume_resume_file);
+    if let Err(err) = runtime.launch_app_with_restore(
+        &target,
+        app_id_override.as_deref(),
+        restore_snap,
+    ) {
+        klog_line(&format!("nsh: failed to launch '{target}': {err}"));
+        if mode != RuntimeMode::Shell {
+            return 1;
         }
     }
 
@@ -176,8 +297,8 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
 }
 
 fn print_usage() {
-    klog_line("usage: /bin/nsh [--daemon|--shell|--app-daemon|--standalone] [--app-id <id>] <app-dir|file> [...]");
-    klog_line("       /bin/nsh --self-test");
+    klog_line("usage: /bin/nsh [--zygote|--shell|--no-zygote] [--app-id <id>] <app-dir|file>");
+    klog_line("       /bin/nsh --features | --self-test");
 }
 
 fn run_self_test() -> c_int {
@@ -201,7 +322,7 @@ fn run_self_test() -> c_int {
     cfg.environment =
         ewokos_environment_with_scale(w, h, ColorScheme::Dark, DEFAULT_FONT_SCALE);
     cfg.header_heights = NO_NATIVE_HEADER;
-    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.ui_sets = vec![base_registry()];
     cfg.cache = CacheOptions::off();
 
     let Some(mut engine) = LocalEngine::start(cfg, text_engine.clone(), sink) else {

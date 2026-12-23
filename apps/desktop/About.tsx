@@ -99,6 +99,7 @@ export function About(props: { open: boolean; onOpenChange: (open: boolean) => v
       maximizable={false}
       closeOnEscape
     >
+      <If when={props.open}>
       <View
         style={{
           flex: 1,
@@ -165,6 +166,7 @@ export function About(props: { open: boolean; onOpenChange: (open: boolean) => v
           </Text>
         </View>
       </View>
+      </If>
     </Window>
   );
 }

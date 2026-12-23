@@ -6,6 +6,72 @@ static int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
 
 /* ---- Strict Role & Permission Checks -------------------------------------- */
 
+bool desk_perm_is_trusted_client(int32_t uid, const char* cmd) {
+    if (uid == 0)
+        return true;
+    /* EwokOS system/init processes run as `sys` (uid == -1); service uid is 1.
+     * Both require explicit executable/role whitelisting so isolated NSH apps
+     * and native binaries launched under `sys` cannot escalate to shell privilege. */
+    if (uid > 1 || cmd == NULL || cmd[0] == '\0')
+        return false;
+
+    /* Extract first whitespace-delimited executable token, stripping optional
+     * surrounding quotes (EwokOS libc _execve quotes argv tokens in proc.cmd). */
+    const char* tok = cmd;
+    while (*tok == ' ' || *tok == '\t')
+        tok++;
+    size_t tok_len = 0;
+    while (tok[tok_len] != '\0' && tok[tok_len] != ' ' && tok[tok_len] != '\t')
+        tok_len++;
+    const char* args = tok + tok_len;
+    if (tok_len >= 2 && ((tok[0] == '"' && tok[tok_len - 1] == '"') ||
+                         (tok[0] == '\'' && tok[tok_len - 1] == '\''))) {
+        tok++;
+        tok_len -= 2;
+    }
+    if (tok_len == 0)
+        return false;
+
+    if ((tok_len >= 9 && strncmp(tok, "/drivers/", 9) == 0) ||
+        (tok_len >= 6 && strncmp(tok, "/sbin/", 6) == 0))
+        return true;
+
+    if (tok_len == 8 && strncmp(tok, "/bin/nsh", 8) == 0) {
+        if (strstr(args, "--zygote") != NULL ||
+            strstr(args, "--standalone") != NULL ||
+            strstr(args, "--no-zygote") != NULL)
+            return false;
+        if (strstr(args, "--shell") != NULL)
+            return true;
+        return false;
+    }
+
+    return false;
+}
+
+bool desk_perm_is_trusted_zygote_shell(int32_t uid, const char* cmd,
+                                       int32_t pid, uint32_t uuid,
+                                       int32_t shell_pid, uint32_t shell_uuid) {
+    if (uid > 1 || cmd == NULL || pid <= 0 || uuid == 0u ||
+        pid != shell_pid || uuid != shell_uuid)
+        return false;
+
+    const char* tok = cmd;
+    while (*tok == ' ' || *tok == '\t')
+        tok++;
+    size_t tok_len = 0;
+    while (tok[tok_len] != '\0' && tok[tok_len] != ' ' && tok[tok_len] != '\t')
+        tok_len++;
+    const char* args = tok + tok_len;
+    if (tok_len >= 2 && ((tok[0] == '"' && tok[tok_len - 1] == '"') ||
+                         (tok[0] == '\'' && tok[tok_len - 1] == '\''))) {
+        tok++;
+        tok_len -= 2;
+    }
+    return (tok_len == 8 && strncmp(tok, "/bin/nsh", 8) == 0 &&
+            strstr(args, "--zygote") != NULL);
+}
+
 uint32_t desk_perm_grant_hello_flags(bool is_privileged, uint32_t req_flags) {
     uint32_t granted = 0u;
     if ((req_flags & DESK_CONN_FLAG_WANT_TOUCH) != 0u)

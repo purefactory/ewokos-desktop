@@ -221,28 +221,37 @@ function MobileShell() {
   void shellGesture.grab("edge_top", 1);
   void shellGesture.grab("edge_left", 1);
 
-  // Load persisted appearance preferences (/tmp/desk-settings.json -> /etc/desk/settings.json).
-  void shellReadText("/tmp/desk-settings.json").then((r) => {
-    if (r.ok && r.text) {
-      try {
-        mergeShellPrefs(JSON.parse(r.text));
-        return;
-      } catch {}
-    }
-    void shellReadText("/etc/desk/settings.json").then((r2) => {
-      if (r2.ok && r2.text) {
+  // Load persisted appearance preferences (/tmp/desk-settings.json -> /etc/desk/settings.json)
+  // before binding the wallpaper so we never eagerly decode the default wallpaper when another
+  // photo preset or solid Studio backdrop is configured.
+  const prefsLoaded = signal(false);
+  void shellReadText("/tmp/desk-settings.json")
+    .catch(() => ({ ok: false as const }))
+    .then((r) => {
+      if (r.ok && r.text) {
         try {
-          mergeShellPrefs(JSON.parse(r2.text));
+          mergeShellPrefs(JSON.parse(r.text));
+          prefsLoaded.set(true);
+          return;
         } catch {}
       }
+      return shellReadText("/etc/desk/settings.json")
+        .catch(() => ({ ok: false as const }))
+        .then((r2) => {
+          if (r2.ok && r2.text) {
+            try {
+              mergeShellPrefs(JSON.parse(r2.text));
+            } catch {}
+          }
+          prefsLoaded.set(true);
+        });
     });
-  });
 
-  // Sync wallpaper preset to the mobile Desktop layer once mounted.
+  // Sync only the active wallpaper preset to the mobile Desktop layer once mounted & loaded.
   let lastBgKey: string | null = null;
   effect(() => {
     const d = shellDisplay();
-    if (!d) return;
+    if (!d || !prefsLoaded()) return;
     const p = shellPrefs();
     const wp = WALLPAPERS.find((w) => w.id === p.wallpaperPreset) ?? WALLPAPERS[0];
     const img = wp?.image ?? null;

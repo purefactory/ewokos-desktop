@@ -5,7 +5,7 @@
 //   Row 2: Orientation Lock + Dark/Light + Focus pill | Dual Vertical Sliders (Brightness & Volume)
 //   Row 3: 4 quick-action utility tiles (Rotate Display, Night Shift, Activity Monitor, Settings)
 
-import { cleanup, host, Image, signal, Text, View } from "nsh";
+import { cleanup, effect, host, Image, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import {
@@ -235,22 +235,27 @@ export function ControlShade(props: ControlShadeProps) {
   let lastVolSentAt = 0;
   let pendingVolTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Discover real MP3 tracks under /usr/media/audio (matching apps/music/App.tsx).
-  void (async () => {
-    try {
-      const res = (await host.call("ewok.fs.list", { path: "/usr/media/audio" })) as {
-        entries?: Array<{ name: string; kind: string }>;
-      };
-      const items = (res?.entries ?? [])
-        .filter((e) => e.kind === "file" && e.name.toLowerCase().endsWith(".mp3"))
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map((e) => prettyAudioTrack(e.name, `/usr/media/audio/${e.name}`));
-      if (items.length > 0) {
-        tracks.set(items);
-        if (trackIdx() >= items.length) trackIdx.set(0);
-      }
-    } catch {}
-  })();
+  // Lazily discover MP3 tracks under /usr/media/audio on first open.
+  let audioScanned = false;
+  effect(() => {
+    if (!props.open() || audioScanned) return;
+    audioScanned = true;
+    void (async () => {
+      try {
+        const res = (await host.call("ewok.fs.list", { path: "/usr/media/audio" })) as {
+          entries?: Array<{ name: string; kind: string }>;
+        };
+        const items = (res?.entries ?? [])
+          .filter((e) => e.kind === "file" && e.name.toLowerCase().endsWith(".mp3"))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((e) => prettyAudioTrack(e.name, `/usr/media/audio/${e.name}`));
+        if (items.length > 0) {
+          tracks.set(items);
+          if (trackIdx() >= items.length) trackIdx.set(0);
+        }
+      } catch {}
+    })();
+  });
 
   const sendAudioCmd = (cmd: string, idOverride?: string | null) => {
     const id = idOverride ?? audioSubId();
@@ -537,6 +542,7 @@ export function ControlShade(props: ControlShadeProps) {
         if (!open) props.onClose();
       }}
     >
+      <If when={props.open()}>
       <View
         accessible={true}
         accessibilityLabel="Control Center"
@@ -1002,6 +1008,7 @@ export function ControlShade(props: ControlShadeProps) {
           </View>
         </View>
       </View>
+      </If>
     </Window>
   );
 }

@@ -5,6 +5,7 @@ import { host, Image, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createResponsive } from "./shared/responsive";
+import { setupAppState } from "./shared/state";
 import { createThemeStore, resolveTokens, type ThemeTokens } from "./shared/theme";
 
 function svgUri(inner: string, viewBox = "0 0 24 24"): string {
@@ -775,6 +776,30 @@ function FinderApp() {
     inspectorUserToggled = true;
     showInspector.set(!showInspector());
   };
+
+  setupAppState<{
+    cwd?: string;
+    selectedName?: string | null;
+    searchQuery?: string;
+    sortAsc?: boolean;
+  }>({
+    capture: () => ({
+      cwd: currentPath(),
+      selectedName: selectedName(),
+      searchQuery: searchQuery(),
+      sortAsc: sortAsc(),
+    }),
+    restore: (st) => {
+      if (typeof st.sortAsc === "boolean") sortAsc.set(st.sortAsc);
+      if (typeof st.searchQuery === "string") searchQuery.set(st.searchQuery);
+      if (typeof st.cwd === "string" && st.cwd.startsWith("/")) {
+        loadDir(st.cwd, false);
+      }
+      if (typeof st.selectedName === "string") {
+        selectedName.set(st.selectedName);
+      }
+    },
+  });
 
   if (host.available()) {
     host.on("ewok.connected", () => {

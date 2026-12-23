@@ -68,6 +68,9 @@ pub const SERVICES: &[&str] = &[
     "subsurface.cmd",
     "subsurface.status",
     "subsurface.detach",
+    "state.save",
+    "state.load",
+    "lifecycle.setKeepAlive",
 ];
 
 /// A service call from the app, waiting for the runtime loop.

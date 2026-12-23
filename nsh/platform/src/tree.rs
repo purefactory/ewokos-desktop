@@ -364,8 +364,21 @@ impl ViewTree {
             return;
         }
         let mut touched_nodes: Vec<NodeId> = Vec::with_capacity(batch.items.len());
+        let detaches = batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { .. } | MountItem::Delete { .. }));
         for item in batch.items {
             self.apply_item(item, &mut touched_nodes);
+        }
+        // Removing an ancestor of the focused node leaves focus on a detached
+        // node, which would swallow the next key press. Checked after the whole
+        // batch so a subtree that is only moved keeps its focus.
+        if detaches && let Some(focused) = self.focused {
+            let root = self.owning_root(focused);
+            if root != ROOT_ID && !self.window_roots.contains(&root) {
+                self.focused = None;
+            }
         }
         self.dirty = true;
         for id in touched_nodes {
@@ -768,5 +781,30 @@ mod tests {
         assert!(!all);
         assert!(roots.contains(&win_a));
         assert!(!roots.contains(&win_b));
+    }
+
+    #[test]
+    fn removing_an_ancestor_clears_focus_but_moving_it_does_not() {
+        let mut tree = ViewTree::new(Size::new(Points(800.0), Points(600.0)));
+        let (row, button): (NodeId, NodeId) = (10, 11);
+        let insert_row = || MountItem::Insert { parent: ROOT_ID, child: row, before: None };
+        let mut init = MountBatch::default();
+        init.items.push(MountItem::Create { id: row, kind: ViewKind::View });
+        init.items.push(MountItem::Create { id: button, kind: ViewKind::View });
+        init.items.push(insert_row());
+        init.items.push(MountItem::Insert { parent: row, child: button, before: None });
+        tree.apply_batch(init);
+        tree.focused = Some(button);
+
+        let mut moved = MountBatch::default();
+        moved.items.push(MountItem::Remove { id: row });
+        moved.items.push(insert_row());
+        tree.apply_batch(moved);
+        assert_eq!(tree.focused, Some(button));
+
+        let mut removed = MountBatch::default();
+        removed.items.push(MountItem::Remove { id: row });
+        tree.apply_batch(removed);
+        assert_eq!(tree.focused, None);
     }
 }

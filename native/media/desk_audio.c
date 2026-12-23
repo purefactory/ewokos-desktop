@@ -52,6 +52,7 @@ static mp3_track_t  g_track;
 static ewok_pcm_t   g_pcm;
 
 static bool   g_playing = true;
+static bool   g_vis_dirty = true; /* true until paused decay settles to static frame */
 static int    g_volume = 85;
 static int    g_vis_mode = 0; /* 0 = spectrum, 1 = wave, 2 = aurora */
 static bool   g_quit = false;
@@ -274,7 +275,8 @@ static inline uint32_t blend_add(uint32_t dst, int r, int g, int b, int a) {
 }
 
 static void render_visualizer(uint32_t* px, int w, int h) {
-    g_phase += g_playing ? 0.055f : 0.012f;
+    if (g_playing)
+        g_phase += 0.055f;
 
     /* Deep studio obsidian gradient background with beat-reactive horizon glow */
     int glow_boost = (int)(g_energy * 48.0f);
@@ -361,7 +363,6 @@ static void render_visualizer(uint32_t* px, int w, int h) {
         for (int x = 0; x < w; x++) {
             int idx = (x * WAVE_PTS) / w;
             float s = g_wave[idx];
-            if (!g_playing) s = 0.08f * sinf((float)x * 0.05f + g_phase);
             int yy = mid_y - (int)(s * amp);
             if (yy < 6) yy = 6;
             if (yy >= h - 6) yy = h - 6;
@@ -419,18 +420,24 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, char* buf) {
             g_quit = true;
         } else if (strncmp(line, "play", 4) == 0) {
             g_playing = true;
+            g_vis_dirty = true;
         } else if (strncmp(line, "pause", 5) == 0) {
             g_playing = false;
+            g_vis_dirty = true;
         } else if (strncmp(line, "toggle", 6) == 0) {
             g_playing = !g_playing;
+            g_vis_dirty = true;
         } else if (strncmp(line, "load ", 5) == 0) {
             const char* p = line + 5;
             while (*p == ' ') p++;
-            if (track_load(&g_track, p))
+            if (track_load(&g_track, p)) {
                 g_playing = true;
+                g_vis_dirty = true;
+            }
         } else if (strncmp(line, "seek ", 5) == 0) {
             uint32_t ms = (uint32_t)strtoul(line + 5, NULL, 10);
             track_seek_ms(&g_track, ms);
+            g_vis_dirty = true;
         } else if (strncmp(line, "volume ", 7) == 0 || strncmp(line, "vol ", 4) == 0) {
             const char* vp = (line[3] == ' ') ? (line + 4) : (line + 7);
             g_volume = atoi(vp);
@@ -441,10 +448,12 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, char* buf) {
             if (strncmp(m, "wave", 4) == 0 || m[0] == '1') g_vis_mode = 1;
             else if (strncmp(m, "aurora", 6) == 0 || m[0] == '2') g_vis_mode = 2;
             else g_vis_mode = 0;
+            g_vis_dirty = true;
         } else if (strncmp(line, "visible ", 8) == 0) {
             bool vis = (atoi(line + 8) != 0);
             if (vis != g_visible) {
                 g_visible = vis;
+                if (g_visible) g_vis_dirty = true;
                 uint32_t flags = DESK_SUBSURF_FLAG_CLIP_PARENT | DESK_SUBSURF_FLAG_INPUT_PASS;
                 if (g_visible) flags |= DESK_SUBSURF_FLAG_VISIBLE;
                 desk_subsurface_set_rect(conn, sub_id, g_rx, g_ry, g_rw, g_rh, flags);
@@ -456,6 +465,7 @@ static void handle_cmd(desk_conn_t* conn, int32_t sub_id, char* buf) {
                 if (w > 16) g_rw = (uint32_t)w;
                 if (h > 16) g_rh = (uint32_t)h;
                 g_visible = (vis != 0);
+                if (g_visible) g_vis_dirty = true;
                 uint32_t flags = DESK_SUBSURF_FLAG_CLIP_PARENT | DESK_SUBSURF_FLAG_INPUT_PASS;
                 if (g_visible) flags |= DESK_SUBSURF_FLAG_VISIBLE;
                 desk_subsurface_set_rect(conn, sub_id, g_rx, g_ry, g_rw, g_rh, flags);
@@ -585,22 +595,37 @@ int main(int argc, char** argv) {
                     next_audio_ms = now + 10;
                 }
             }
-        } else if (g_visible) {
-            /* Gentle decay when paused and visible */
-            for (int b = 0; b < NUM_BARS; b++) {
-                g_bars[b] *= 0.90f;
-                g_peaks[b] *= 0.94f;
-            }
-            g_level_l *= 0.85f;
-            g_level_r *= 0.85f;
-            g_energy *= 0.85f;
         }
 
-        /* Render visualizer frame into swapchain back buffer only when visible & paced */
+        /* Render visualizer frame into swapchain back buffer only when visible,
+         * and stop committing completely (0 fps) once paused decay settles. */
+        bool need_frame = g_playing || g_vis_dirty;
         if (!g_visible) {
             frame_in_flight = false;
             next_frame_us = now_us;
-        } else if (!frame_in_flight && now_us >= next_frame_us) {
+        } else if (need_frame && !frame_in_flight && now_us >= next_frame_us) {
+            bool still_decaying = false;
+            if (!g_playing) {
+                for (int b = 0; b < NUM_BARS; b++) {
+                    g_bars[b] *= 0.82f;
+                    g_peaks[b] *= 0.86f;
+                    if (g_bars[b] < 0.002f) g_bars[b] = 0.0f;
+                    else still_decaying = true;
+                    if (g_peaks[b] < 0.002f) g_peaks[b] = 0.0f;
+                    else still_decaying = true;
+                }
+                for (int i = 0; i < WAVE_PTS; i++) {
+                    g_wave[i] *= 0.78f;
+                    if (fabsf(g_wave[i]) < 0.002f) g_wave[i] = 0.0f;
+                    else still_decaying = true;
+                }
+                g_level_l *= 0.80f;
+                g_level_r *= 0.80f;
+                g_energy  *= 0.80f;
+                if (g_level_l < 0.002f) g_level_l = 0.0f; else still_decaying = true;
+                if (g_level_r < 0.002f) g_level_r = 0.0f; else still_decaying = true;
+                if (g_energy  < 0.002f) g_energy  = 0.0f; else still_decaying = true;
+            }
             render_visualizer((uint32_t*)surf.pixels, VIS_W, VIS_H);
             int32_t cst = desk_surface_commit(conn, &surf, NULL, 0);
             if (cst == DESK_ERR_NOSUCH) {
@@ -611,6 +636,8 @@ int main(int argc, char** argv) {
                 frame_in_flight = true;
                 commit_us = ewok_now_us();
                 fps_frames++;
+                if (!g_playing)
+                    g_vis_dirty = still_decaying;
             }
             /* Fixed-phase microsecond pacing: 8100 us (~123 Hz) when playing */
             uint64_t period_us = g_playing ? 8100ull : 16667ull;
@@ -649,11 +676,13 @@ int main(int argc, char** argv) {
                     gpu.g2d_available ? "true" : "false",
                     sub_id, g_track.path);
             sub_write_status(status_path, json);
-            next_status_ms = now + (g_visible ? 180u : 500u);
+            next_status_ms = now + ((g_visible && (g_playing || g_vis_dirty)) ? 180u : 500u);
         }
 
         if (!g_visible) {
             usleep(g_playing ? 8000 : 24000);
+        } else if (!g_playing && !g_vis_dirty) {
+            usleep(25000);
         } else if (!g_playing) {
             usleep(8000);
         } else if (frame_in_flight) {

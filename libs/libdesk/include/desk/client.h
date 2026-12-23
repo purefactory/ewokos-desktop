@@ -84,6 +84,7 @@ int32_t desk_win_create(desk_conn_t* c, const desk_surface_t* s,
         desk_win_configure_t* out_conf);
 int32_t desk_win_destroy(desk_conn_t* c, int32_t win_id);
 int32_t desk_win_show(desk_conn_t* c, int32_t win_id, bool show);
+int32_t desk_win_show_ex(desk_conn_t* c, int32_t win_id, uint32_t mode);
 int32_t desk_win_set_title(desk_conn_t* c, int32_t win_id, const char* title);
 int32_t desk_win_set_flags(desk_conn_t* c, int32_t win_id, uint32_t flags);
 int32_t desk_win_set_state(desk_conn_t* c, int32_t win_id, uint32_t state);

@@ -10,15 +10,39 @@ name = "nsh_ewokos_runtime"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["tsx"]
+default = ["profile-slim"]
+# Curated runtime feature profiles (override via `make deploy-image NSH_FEATURES=...`).
+# Because `/bin/nsh --zygote` shares `.text`/`.rodata`/`.data.rel.ro` COW across
+# `--shell` and every isolated per-app child process, enabling extra features
+# costs only 1x physical RAM regardless of how many NSH processes run.
+profile-slim = ["tsx", "svg"]
+profile-dev = ["profile-slim", "editor", "highlight", "term", "plot"]
+profile-full = ["profile-dev", "rich-editor", "emoji-picker", "math", "zlib", "crypto"]
+
+# Individual composable NSH capabilities:
 # Pure-Rust oxc .tsx/.ts -> ES module compiler (zero rolldown/Node.js).
 tsx = ["dep:nsh-bundler"]
+# SVG rasterization for `<Image>` via `nsh-core`'s resvg pipeline.
+svg = ["nsh-platform-ewokos/svg"]
+# `nsh/base` optional components:
+editor = ["nsh-base/editor", "nsh-platform-ewokos/editor"]
+rich-editor = ["nsh-base/rich-editor", "nsh-platform-ewokos/rich-editor"]
+term = ["nsh-base/term", "nsh-platform-ewokos/term"]
+plot = ["nsh-base/plot", "nsh-platform-ewokos/plot"]
+highlight = ["nsh-base/highlight", "nsh-platform-ewokos/highlight"]
+emoji-picker = ["nsh-base/emoji-picker", "nsh-platform-ewokos/emoji-picker"]
+math = ["nsh-base/math", "nsh-platform-ewokos/math"]
+# `nsh-engine` / QuickJS standard library extensions:
+zlib = ["nsh-engine/zlib", "nsh-platform-ewokos/zlib"]
+crypto = ["nsh-engine/crypto", "nsh-platform-ewokos/crypto"]
+updater = ["nsh-engine/updater", "nsh-platform-ewokos/updater"]
 
 [dependencies]
-nsh-platform-ewokos = { path = "../platform", default-features = false, features = ["svg"] }
+nsh-platform-ewokos = { path = "../platform", default-features = false }
 nsh-core.workspace = true
-nsh-base = { workspace = true, default-features = true }
-nsh-engine = { workspace = true, default-features = true }
+nsh-base = { workspace = true, default-features = false }
+nsh-engine = { workspace = true, default-features = false, features = ["js-core"] }
+nsh-js = { workspace = true, default-features = false }
 nsh-bundler = { workspace = true, default-features = false, optional = true }
 crossbeam-channel.workspace = true
 serde_json.workspace = true

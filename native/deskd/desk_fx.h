@@ -42,4 +42,8 @@ void desk_fx_wp_invalidate(void);
  * when no mapped glass windows are present or theme switches away from glass). */
 void desk_fx_release_caches(void);
 
+/* Release temporary live-blur scratch buffers (up to ~2.8 MiB) while keeping
+ * the pre-blurred world-space wallpaper cache intact for 120 FPS glass. */
+void desk_fx_release_scratch(void);
+
 #endif

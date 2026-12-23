@@ -8,7 +8,7 @@ import { Window } from "nsh/desktop";
 import type { DockItem } from "./config";
 import { GLYPHS, GLYPHS_DARK, GLYPHS_GREEN } from "./icons";
 import { type MenuItem, type MenuSpec, menuSize, MenuWindow } from "./Menu";
-import { display, type Rect, prefs, setWindowBackdrop, type WinInfo, windows, wm } from "./system";
+import { desktopFps, display, type Rect, prefs, setWindowBackdrop, type WinInfo, windows, wm } from "./system";
 import { resolveMenuBarTheme, theme } from "./theme";
 
 const b = theme.menuBar;
@@ -39,6 +39,32 @@ function useClock() {
   return now;
 }
 
+function useDesktopFps() {
+  const fps = signal(0);
+  let stopped = false;
+  let busy = false;
+  const poll = () => {
+    if (stopped || busy) return;
+    busy = true;
+    desktopFps().then(
+      (n) => {
+        busy = false;
+        if (!stopped && n !== fps()) fps.set(n);
+      },
+      () => {
+        busy = false;
+      },
+    );
+  };
+  poll();
+  const timer = setInterval(poll, 500);
+  cleanup(() => {
+    stopped = true;
+    clearInterval(timer);
+  });
+  return fps;
+}
+
 export function MenuBar(props: {
   area: Rect;
   dock: DockItem[];
@@ -46,6 +72,7 @@ export function MenuBar(props: {
   onAbout: () => void;
 }) {
   const clock = useClock();
+  const fps = useDesktopFps();
   const opened = signal<string | null>(null);
   const hoveredId = signal<string | null>(null);
   // A press on the open menu's own title dismisses it first; that press
@@ -310,6 +337,7 @@ export function MenuBar(props: {
           <Each of={menus}>{(spec) => title(spec())}</Each>
           <View style={{ flex: 1 }} />
           <View style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingRight: b.titlePadX }}>
+            <Text style={{ fontSize: b.fontSize, color: barColors().text }}>{`${fps()} fps`}</Text>
             <Image
               src={barColors().isPixel ? GLYPHS_GREEN.battery : barColors().isLight ? GLYPHS_DARK.battery : GLYPHS.battery}
               style={{ width: b.glyph + 6, height: b.glyph + 6 }}

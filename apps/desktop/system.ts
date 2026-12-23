@@ -196,6 +196,14 @@ export function displayInfo(): Promise<Display> {
   return call<Display>("display.info");
 }
 
+/** Queries the live compositor desktop frame rate (frames presented in the last 1s). */
+export function desktopFps(): Promise<number> {
+  return call<{ fps?: number }>("gpu.info").then(
+    (r) => (typeof r?.fps === "number" && Number.isFinite(r.fps) ? Math.max(0, Math.round(r.fps)) : 0),
+    () => 0,
+  );
+}
+
 function wmCall(op: string, id: number): Promise<boolean> {
   return call<null>(`wm.${op}`, { id }).then(
     () => true,

@@ -10,6 +10,7 @@
  * the small 9-slice template (~1.5 ms once on cache miss, 0 ms on hits) and
  * quantized with 2x2 Bayer dithering so long gradients have zero 8-bit banding. */
 #include "desk_cache.h"
+#include "desk_bigbuf.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -229,16 +230,15 @@ static shadow_entry_t* get_or_build_shadow(int32_t r, int32_t blur, int32_t dy, 
 
     size_t npix = (size_t)tw * (size_t)th;
     uint8_t* mask = (uint8_t*)calloc(npix, 1u);
-    float* key_buf = (float*)malloc(npix * sizeof(float));
-    float* ao_buf  = (float*)malloc(npix * sizeof(float));
-    float* tmp_buf = (float*)malloc(npix * sizeof(float));
-    if (mask == NULL || key_buf == NULL || ao_buf == NULL || tmp_buf == NULL) {
+    size_t work_bytes = 3u * npix * sizeof(float);
+    float* key_buf = (float*)desk_big_alloc(work_bytes);
+    if (mask == NULL || key_buf == NULL) {
         free(mask);
-        free(key_buf);
-        free(ao_buf);
-        free(tmp_buf);
+        desk_big_free(key_buf, work_bytes);
         return NULL;
     }
+    float* ao_buf  = key_buf + npix;
+    float* tmp_buf = ao_buf + npix;
 
     float wx = (float)side_pad;
     float wy = (float)top_pad;
@@ -293,9 +293,7 @@ static shadow_entry_t* get_or_build_shadow(int32_t r, int32_t blur, int32_t dy, 
         }
     }
 
-    free(key_buf);
-    free(ao_buf);
-    free(tmp_buf);
+    desk_big_free(key_buf, work_bytes);
 
     shadow_entry_t* e = &g_shadow_cache[victim];
     if (e->mask != NULL)

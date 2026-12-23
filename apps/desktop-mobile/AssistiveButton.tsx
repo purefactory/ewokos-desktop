@@ -450,6 +450,7 @@ export function AssistiveMenu(props: AssistiveMenuProps) {
         if (!open) props.onClose();
       }}
     >
+      <If when={props.open()}>
       <View
         style={{
           width: "100%",
@@ -472,6 +473,7 @@ export function AssistiveMenu(props: AssistiveMenuProps) {
           {tile("Back", () => glyphs().back, props.onBack)}
         </View>
       </View>
+      </If>
     </Window>
   );
 }

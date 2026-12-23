@@ -28,7 +28,16 @@ fi
 
 CMDS="$(mktemp /tmp/desk_debugfs_sync.XXXXXX)"
 CHECK="$(mktemp /tmp/desk_debugfs_check.XXXXXX)"
-trap 'rm -f "$CMDS" "$CHECK"' EXIT
+NSHB_TMP="$(mktemp -d /tmp/desk_nshb.XXXXXX)"
+trap 'rm -rf "$CMDS" "$CHECK" "$NSHB_TMP"' EXIT
+
+PRECOMPILE_BIN="target/release/nsh-precompile"
+if [ ! -x "$PRECOMPILE_BIN" ]; then
+    cargo build --release -p nsh-precompile >/dev/null 2>&1 || true
+fi
+if [ -x "$PRECOMPILE_BIN" ]; then
+    "$PRECOMPILE_BIN" "apps" "$NSHB_TMP"
+fi
 
 # Discover apps via apps/*/nsh.json (or NSH_APPS override)
 if [ -n "${NSH_APPS:-}" ]; then
@@ -123,6 +132,10 @@ for app in $APPS; do
         emit_write "$f" "/apps/$app/$(basename "$f")"
         SYNC_COUNT=$((SYNC_COUNT + 1))
     done
+    if [ -f "$NSHB_TMP/$app/bundle.nshb" ]; then
+        emit_write "$NSHB_TMP/$app/bundle.nshb" "/apps/$app/bundle.nshb"
+        SYNC_COUNT=$((SYNC_COUNT + 1))
+    fi
     if [ -d "apps/$app/assets" ]; then
         find "apps/$app/assets" -type f | while IFS= read -r f; do
             rel="${f#apps/$app/assets/}"

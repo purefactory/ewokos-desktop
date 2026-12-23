@@ -211,6 +211,14 @@ pub mod surf_flag {
     pub const NO_SNAPSHOT: u32 = 1 << 4;
 }
 
+/// Window region update flags (`DESK_REGION_SET_*`, Desk Protocol v1.2).
+pub mod region_flag {
+    /// Update window-local opaque culling rectangles (`0` clears).
+    pub const SET_OPAQUE: u32 = 1 << 0;
+    /// Update window-local input hit-test rectangles (`0` clears).
+    pub const SET_INPUT: u32 = 1 << 1;
+}
+
 /// Desk input constants (`libs/protocol/include/desk/input.h`).
 pub mod input {
     /// Left pointer button bit.
@@ -440,12 +448,15 @@ pub struct EwokGpuInfo {
     pub server_version: u32,
     /// Active Desk Protocol v1.2 extended 64-bit capability word (`DESK_CAP2_*`).
     pub caps_hi: u32,
+    /// Live compositor frame rate (real frames presented in the last 1 second).
+    pub compositor_fps: u32,
 }
 
 unsafe extern "C" {
     fn ewok_klog_write(ptr: *const u8, len: usize);
     fn ewok_time_us() -> u64;
     fn ewok_sleep_ms(ms: u32);
+    fn ewok_zygote_wakeup(pid: i32);
 
     fn ewok_desk_connect(dev_path: *const c_char) -> *mut c_void;
     fn ewok_desk_connect_ex(dev_path: *const c_char, flags: u32) -> *mut c_void;
@@ -653,6 +664,9 @@ unsafe extern "C" {
         cw: i32,
         ch: i32,
     ) -> i32;
+    fn ewok_mem_stat(out: *mut u64);
+    fn ewok_bg_trim(idle_us: u64);
+    fn ewok_bg_clear();
     fn ewok_desk_capture_release();
     fn ewok_spawn_detached(argv: *const *const c_char, argc: i32) -> i32;
 
@@ -786,6 +800,25 @@ pub fn klog_line(msg: &str) {
     unsafe { ewok_klog_write(s.as_ptr(), s.len()) };
 }
 
+/// Drops the full-screen wallpaper copy once no large repaint has used it for `idle_us`.
+pub fn trim_wallpaper(idle_us: u64) {
+    unsafe { ewok_bg_trim(idle_us) };
+}
+
+/// Immediately releases all decoded/scaled wallpaper mappings (e.g. switching to a solid backdrop).
+pub fn clear_wallpaper() {
+    unsafe { ewok_bg_clear() };
+}
+
+/// Process heap shape: `[live blocks, free blocks, live bytes, hole bytes, wallpaper bytes]`.
+///
+/// Walks every heap block, so call it on demand only.
+pub fn mem_stat() -> [u64; 5] {
+    let mut out = [0u64; 5];
+    unsafe { ewok_mem_stat(out.as_mut_ptr()) };
+    out
+}
+
 /// Monotonic timestamp in microseconds from `deskd`.
 pub fn time_us() -> u64 {
     unsafe { ewok_time_us() }
@@ -794,6 +827,13 @@ pub fn time_us() -> u64 {
 /// Sleeps `ms` milliseconds.
 pub fn sleep_ms(ms: u32) {
     unsafe { ewok_sleep_ms(ms) }
+}
+
+/// Wakes `/bin/nsh --zygote` immediately via EwokOS `proc_wakeup_by` cross-core IPI.
+pub fn zygote_wakeup(pid: i32) {
+    if pid > 0 {
+        unsafe { ewok_zygote_wakeup(pid) };
+    }
 }
 
 /// Lists entries of an EwokOS VFS directory via `vfs_get_by_name` + `vfs_kids`.
@@ -1095,6 +1135,12 @@ impl DeskConn {
     /// Shows or hides a window.
     pub fn show_window(&self, win_id: i32, show: bool) -> i32 {
         unsafe { ewok_desk_win_show(self.raw, win_id, u8::from(show)) }
+    }
+
+    /// Maps a freshly created window from the Dock using the Genie restore
+    /// animation (used when resuming a deeply hibernated app).
+    pub fn show_window_genie(&self, win_id: i32) -> i32 {
+        unsafe { ewok_desk_win_show(self.raw, win_id, 2) }
     }
 
     /// Updates a window's title.

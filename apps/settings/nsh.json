@@ -42,7 +42,9 @@
       "ewok.window.setTransform",
       "ewok.window.setSizeHints",
       "ewok.window.startMove",
-      "ewok.window.startResize"
+      "ewok.window.startResize",
+      "ewok.state.save",
+      "ewok.state.load"
     ]
   }
 }

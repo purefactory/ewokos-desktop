@@ -195,8 +195,32 @@ static void map_x_style_to_desk(const xinfo_t* xi, uint32_t* out_type, uint32_t*
     *out_flags = flags;
 }
 
-static void extract_app_id(const xinfo_t* xi, char* out, size_t cap) {
-    const char* src = (xi->name[0] != 0) ? xi->name : xi->title;
+static void extract_app_id(const xinfo_t* xi, int32_t main_pid, char* out, size_t cap) {
+    char cmd_buf[PROC_INFO_MAX_CMD_LEN];
+    const char* src = (xi->name[0] != 0) ? xi->name : NULL;
+    if (src == NULL && main_pid > 0) {
+        procinfo_t info;
+        if (proc_info(main_pid, &info) == 0 && info.cmd[0] != 0) {
+            const char* p = info.cmd;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t i = 0;
+            while (i + 1 < sizeof(cmd_buf) && p[i] != 0 && p[i] != ' ' && p[i] != '\t') {
+                cmd_buf[i] = p[i];
+                i++;
+            }
+            cmd_buf[i] = 0;
+            /* Strip optional quotes added by EwokOS libc _execve. */
+            if (i >= 2 && ((cmd_buf[0] == '"' && cmd_buf[i - 1] == '"') ||
+                           (cmd_buf[0] == '\'' && cmd_buf[i - 1] == '\''))) {
+                cmd_buf[i - 1] = 0;
+                memmove(cmd_buf, cmd_buf + 1, i - 1);
+            }
+            if (cmd_buf[0] != 0)
+                src = cmd_buf;
+        }
+    }
+    if (src == NULL || src[0] == 0)
+        src = xi->title;
     if (src == NULL || src[0] == 0) {
         snprintf(out, cap, "xapp");
         return;
@@ -323,7 +347,7 @@ static int rebuild_win_surface(xbridge_t* b, xbridge_win_t* w) {
         }
 
         char app_id[64];
-        extract_app_id(xi, app_id, sizeof(app_id));
+        extract_app_id(xi, w->main_pid, app_id, sizeof(app_id));
         const char* title = (xi->title[0] != 0) ? xi->title : app_id;
 
         desk_win_configure_t conf;

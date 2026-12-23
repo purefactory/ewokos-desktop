@@ -150,18 +150,34 @@ int32_t g_w, g_h;
 uint32_t g_wp_gen = 1;
 
 desk_perf_t g_perf;
+size_t g_bigbuf_bytes = 0;
+
+/* libdisplay pairs the scan-out canvas `g` with a second full-screen SHM
+ * `cache_g` (22 MiB at 2752x2064) and copies between them on every flush
+ * through /dev/g2d, whose attach cache then maps both as well. That indirection
+ * hides half-drawn frames from a panel that reads `g` on its own. fbdisplayd
+ * never does: it copies `g` to its own DMA buffer inside the flush call, and
+ * deskd always waits for that call before composing again. Compose straight into
+ * `g` there. Real GPUs (g_gpu_version > 0) keep the libdisplay default. */
+void display_drop_shadow_buffer(void) {
+    if (g_gpu_version != 0 || g_display.g == NULL || g_display.cache_g == NULL)
+        return;
+    graph_free(g_display.cache_g);
+    g_display.cache_g = NULL;
+    g_disp_graph = g_display.g;
+}
 
 
 void init_fb_buffers(void) {
     /* On QEMU virt software ramfb (g_gpu_version == 0) with 0° rotation,
-     * fbdisplayd maps the display SHM as write-back cached RAM. Composing
-     * directly into g_disp_graph->buffer saves a 22.7 MiB shadow framebuffer
-     * and eliminates sync_cpu_fb_to_disp() completely. Keep g_cpu_fb for
-     * hardware GPUs (possible SHM_NOCACHE) or when software rotation is active. */
+     * g_disp_graph is fbdisplayd's own write-back cached canvas (see
+     * display_drop_shadow_buffer). Composing directly into it needs no shadow
+     * framebuffer and no sync_cpu_fb_to_disp(). Keep
+     * g_cpu_fb for real hardware GPUs (SHM_NOCACHE) or software rotation. */
     bool need_rot_buf = (g_rotation != DESK_ROTATE_0);
     if (!need_rot_buf && g_gpu_version == 0 && g_disp_graph != NULL && g_disp_graph->buffer != NULL) {
         if (g_cpu_fb != NULL) {
-            free(g_cpu_fb);
+            desk_big_free(g_cpu_fb, g_cpu_fb_cap * sizeof(uint32_t));
             g_cpu_fb = NULL;
             g_cpu_fb_cap = 0;
         }
@@ -172,11 +188,9 @@ void init_fb_buffers(void) {
 
     size_t npix = (size_t)g_w * (size_t)g_h;
     if (npix > g_cpu_fb_cap) {
-        uint32_t* nb = (uint32_t*)realloc(g_cpu_fb, npix * sizeof(uint32_t));
-        if (nb != NULL) {
-            g_cpu_fb = nb;
-            g_cpu_fb_cap = npix;
-        }
+        desk_big_free(g_cpu_fb, g_cpu_fb_cap * sizeof(uint32_t));
+        g_cpu_fb = (uint32_t*)desk_big_alloc(npix * sizeof(uint32_t));
+        g_cpu_fb_cap = (g_cpu_fb != NULL) ? npix : 0;
     }
     uint32_t* target = (g_cpu_fb != NULL) ? g_cpu_fb : g_disp_graph->buffer;
     gfx_init(&g_fb, target, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
@@ -501,7 +515,13 @@ static void maybe_reload_theme(uint64_t now_ms) {
     static uint32_t s_last_settings_hash = 0;
     static bool s_boot_polled = false;
     bool forced = g_theme_reload_requested;
-    if (!forced && now_ms - s_last_check_ms < 80u)
+    /* Once DESK_REQ_SET_THEME RPC is active, Settings & Shell broadcast all
+     * theme/wallpaper/glass updates directly via Desk Protocol RPC, so avoid
+     * periodic VFS file polling completely unless explicitly forced. Before
+     * the first RPC, fall back to a low-frequency 2 s check on ramfs only. */
+    if (!forced && g_theme_rpc_active)
+        return;
+    if (!forced && s_boot_polled && now_ms - s_last_check_ms < 2000u)
         return;
     g_theme_reload_requested = false;
     s_last_check_ms = now_ms;
@@ -523,14 +543,10 @@ static void maybe_reload_theme(uint64_t now_ms) {
         if (data != NULL) free(data);
     }
 
-    /* Always watch /tmp/desk-settings.json (live RAM mirror from settings.broadcast,
-     * falling back to /etc/desk/settings.json) even after DESK_REQ_SET_THEME RPCs,
-     * so cross-process wallpaper, dock, accent, and Prism Glass updates broadcast
-     * DESK_EVT_THEME_CHANGED immediately to the isolated --shell process. */
     bool settings_changed = false;
     int ssz = 0;
     uint8_t* sdata = vfs_readfile("/tmp/desk-settings.json", &ssz);
-    if (sdata == NULL || ssz <= 0) {
+    if (!s_boot_polled && (sdata == NULL || ssz <= 0)) {
         if (sdata != NULL) free(sdata);
         ssz = 0;
         sdata = vfs_readfile("/etc/desk/settings.json", &ssz);
@@ -573,6 +589,7 @@ static void maybe_reload_theme(uint64_t now_ms) {
 /* Reclaim idle compositor caches (off the hot 120 FPS path, runs once/sec):
  * - per-connection CAPTURE_FRAME SHM idle > 2s (up to 22.7 MiB each)
  * - g_halo_save scratch idle > 2s
+ * - private frame snapshots of covered single-buffered windows
  * - desk_fx blur caches when no mapped window uses backdrop blur */
 static void reclaim_idle_caches_locked(uint64_t now_us) {
     static uint64_t s_last_reclaim_us = 0;
@@ -593,9 +610,25 @@ static void reclaim_idle_caches_locked(uint64_t now_us) {
         }
     }
 
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const win_t* w = &g_srv.wins[i];
+        if (!win_is_covered(w))
+            continue;
+        surface_t* s = find_surface(w->surface_id);
+        if (s != NULL && s->snap != NULL)
+            surface_drop_snapshot(s);
+    }
+
     if (g_halo_save != NULL && now_us >= g_halo_save_last_us &&
             (now_us - g_halo_save_last_us) >= 2000000ull) {
         free_halo_save();
+    }
+
+    /* Release ~2.8 MiB live-blur scratch buffers after 2 s without a live blur
+     * even while wallpaper-only glass windows (Dock / AssistiveButton) stay mapped. */
+    if (now_us >= g_live_blur_last_us &&
+            (now_us - g_live_blur_last_us) >= 2000000ull) {
+        desk_fx_release_scratch();
     }
 
     bool any_backdrop = false;
@@ -662,7 +695,11 @@ static int desk_step(vdevice_t* dev, void* p) {
                     gouts[g].scale, gouts[g].rotation, gouts[g].fingers, fb);
         }
         flush_all_event_rings_locked();
-        update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
+        static uint64_t s_last_lifecycle_ms = 0;
+        if (t0 - s_last_lifecycle_ms >= 50u) {
+            s_last_lifecycle_ms = t0;
+            update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
+        }
     }
 
     for (int i = 0; i < MAX_WINDOWS; i++) {
@@ -697,6 +734,33 @@ static int desk_step(vdevice_t* dev, void* p) {
         ts.tv_nsec = (long)((abs_us % 1000000ull) * 1000ull);
         pthread_cond_timedwait(&g_wake_cond, &g_lock, &ts);
         t0_us = perf_now_us();
+    }
+
+    /* Fast idle exit: skip g_fb_lock & compose_damage() completely when there
+     * is no pending screen damage or display flush. */
+    has_damage = g_damage_all || g_damage_n > 0 || g_drag_dirty;
+    if (!has_damage && !g_flush_pending) {
+        if (g_frames_pending) {
+            g_frames_pending = false;
+            emit_frame_done();
+        }
+        uint64_t now_us = perf_now_us();
+        uint64_t dt_us = now_us - t0_us;
+        bool interactive = anim_running || g_dragging || g_resizing ||
+                (now_us >= g_last_activity_us && (now_us - g_last_activity_us) < 150000ull);
+        uint64_t target_us = interactive ? FRAME_US_ACTIVE : FRAME_US_IDLE;
+        if (dt_us < target_us) {
+            uint64_t wait_us = target_us - dt_us;
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            uint64_t abs_us = (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec + wait_us;
+            struct timespec ts;
+            ts.tv_sec  = (time_t)(abs_us / 1000000ull);
+            ts.tv_nsec = (long)((abs_us % 1000000ull) * 1000ull);
+            pthread_cond_timedwait(&g_wake_cond, &g_lock, &ts);
+        }
+        pthread_mutex_unlock(&g_lock);
+        return 0;
     }
 
     /* Acquire g_fb_lock outside g_lock around compose_damage() + display_flush()
@@ -764,6 +828,11 @@ static int desk_step(vdevice_t* dev, void* p) {
 }
 
 /* ---- dev.cmd runtime control & diagnostics --------------------------------- */
+
+/* EwokOS libgloss heap census (no public header). */
+extern void ewok_heap_stat(uint32_t* blocks, uint32_t* free_blocks,
+        uint32_t* used_bytes, uint32_t* free_bytes,
+        uint32_t* free_list_len, uint32_t* free_list_max);
 
 static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, void* p) {
     (void)dev; (void)from_pid; (void)p;
@@ -842,6 +911,17 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
                     s->w, s->h, s->format, s->shm_id, s->back_shm_id,
                     s->snap_shm_id, s->bound_win);
         }
+    } else if (strcmp(sub, "mem") == 0) {
+        /* Break vs. live bytes: a large gap means freed buffers are pinned
+         * below the sbrk break by a small live block. */
+        uint32_t blocks = 0, free_blocks = 0, used_b = 0, free_b = 0;
+        uint32_t list_len = 0, list_max = 0;
+        ewok_heap_stat(&blocks, &free_blocks, &used_b, &free_b, &list_len, &list_max);
+        snprintf(out, cap,
+                "heap: used_kb=%u free_kb=%u blocks=%u free_blocks=%u\n"
+                "scratch: mapped_kb=%u\n",
+                used_b / 1024u, free_b / 1024u, blocks, free_blocks,
+                (uint32_t)(g_bigbuf_bytes / 1024u));
     } else if (strcmp(sub, "perf") == 0) {
         if (argc >= 2 && strcmp(argv[1], "reset") == 0) {
             memset(&g_perf, 0, sizeof(g_perf));
@@ -866,7 +946,7 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
         }
     } else {
         snprintf(out, cap,
-                "deskd commands: help | stat | list | bufs | perf [reset] | sleep | wake | cursor <on|off>\n");
+                "deskd commands: help | stat | list | bufs | mem | perf [reset] | sleep | wake | cursor <on|off>\n");
     }
     pthread_mutex_unlock(&g_lock);
     return out;
@@ -1002,6 +1082,7 @@ int main(int argc, char** argv) {
         return -1;
     }
 
+    display_drop_shadow_buffer();
     g_phys_w = g_disp_graph->w;
     g_phys_h = g_disp_graph->h;
     g_w = g_phys_w;

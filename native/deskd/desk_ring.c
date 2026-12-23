@@ -1,5 +1,6 @@
-/* desk_ring.c — Safe SPSC event ring writer with overflow queue & coalescing. */
+/* desk_ring.c — Safe SPSC event ring writer with lazy overflow queue & coalescing. */
 #include "desk_ring.h"
+#include <stdlib.h>
 #include <string.h>
 
 void desk_ring_writer_init(desk_ring_writer_t* w, desk_evt_ring_hdr_t* ring) {
@@ -7,6 +8,18 @@ void desk_ring_writer_init(desk_ring_writer_t* w, desk_evt_ring_hdr_t* ring) {
         return;
     memset(w, 0, sizeof(*w));
     w->ring = ring;
+}
+
+void desk_ring_writer_destroy(desk_ring_writer_t* w) {
+    if (w == NULL)
+        return;
+    if (w->overflow != NULL) {
+        free(w->overflow);
+        w->overflow = NULL;
+    }
+    w->ov_head = 0u;
+    w->ov_tail = 0u;
+    w->ring = NULL;
 }
 
 bool desk_ring_event_is_motion(const desk_event_t* ev) {
@@ -90,7 +103,7 @@ static void build_event(desk_event_t* ev, uint16_t type,
 }
 
 static bool overflow_try_coalesce_tail(desk_ring_writer_t* w, const desk_event_t* ev) {
-    if (w->ov_head == w->ov_tail || !desk_ring_event_is_motion(ev))
+    if (w->overflow == NULL || w->ov_head == w->ov_tail || !desk_ring_event_is_motion(ev))
         return false;
     /* Scan backwards across trailing motion events (stops at first non-motion
      * event so ordering around clicks/keys/touches is strictly preserved). */
@@ -112,6 +125,8 @@ static bool overflow_try_coalesce_tail(desk_ring_writer_t* w, const desk_event_t
 /* Evict the oldest motion event in the overflow queue to make room for a
  * critical event. Returns true if one slot was freed. */
 static bool overflow_evict_one_motion(desk_ring_writer_t* w) {
+    if (w->overflow == NULL)
+        return false;
     uint32_t count = w->ov_head - w->ov_tail;
     for (uint32_t off = 0u; off < count; off++) {
         uint32_t idx = (w->ov_tail + off) % DESK_RING_OVERFLOW_CAP;
@@ -134,12 +149,19 @@ uint32_t desk_ring_writer_flush(desk_ring_writer_t* w) {
     if (w == NULL || w->ring == NULL)
         return 0u;
     uint32_t moved = 0u;
-    while (w->ov_tail != w->ov_head && ring_has_space(w->ring)) {
+    while (w->overflow != NULL && w->ov_tail != w->ov_head && ring_has_space(w->ring)) {
         uint32_t idx = w->ov_tail % DESK_RING_OVERFLOW_CAP;
         if (!ring_write_direct(w->ring, &w->overflow[idx]))
             break;
         w->ov_tail++;
         moved++;
+    }
+    /* Reclaim the 16 KiB overflow buffer once completely drained. */
+    if (w->overflow != NULL && w->ov_tail == w->ov_head) {
+        free(w->overflow);
+        w->overflow = NULL;
+        w->ov_head = 0u;
+        w->ov_tail = 0u;
     }
     if (w->need_resync && w->ov_tail == w->ov_head && ring_has_space(w->ring)) {
         desk_evt_win_info_t rev;
@@ -174,6 +196,19 @@ bool desk_ring_writer_push(desk_ring_writer_t* w, uint16_t type,
     /* Try in-place coalescing with trailing motion events in the overflow queue. */
     if (overflow_try_coalesce_tail(w, &ev)) {
         return flushed > 0u;
+    }
+
+    if (w->overflow == NULL) {
+        w->overflow = (desk_event_t*)calloc(DESK_RING_OVERFLOW_CAP, sizeof(desk_event_t));
+        if (w->overflow == NULL) {
+            if (desk_ring_event_is_motion(&ev)) {
+                w->dropped_motion++;
+            } else {
+                w->need_resync = true;
+                w->dropped_other++;
+            }
+            return flushed > 0u;
+        }
     }
 
     uint32_t ov_count = w->ov_head - w->ov_tail;

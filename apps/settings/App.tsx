@@ -31,6 +31,7 @@ import {
   wallpaperById,
 } from "./data";
 import { createResponsive } from "./shared/responsive";
+import { setupAppState } from "./shared/state";
 import { WIN_METRICS } from "./shared/theme";
 import { DisplayPane, GeneralPane } from "./SystemPanes";
 
@@ -62,6 +63,22 @@ function App() {
   // Compact iOS push navigation state: null = root Settings list, non-null = pushed detail screen.
   const compactDetail = signal<SectionId | null>(null);
   const slideProgress = signal<number>(0);
+
+  setupAppState<{ section?: string; compactDetail?: string | null }>({
+    capture: () => ({
+      section: section(),
+      compactDetail: compactDetail(),
+    }),
+    restore: (st) => {
+      if (typeof st.section === "string" && SECTIONS.some((s) => s.id === st.section)) {
+        section.set(st.section as SectionId);
+      }
+      if (typeof st.compactDetail === "string" && SECTIONS.some((s) => s.id === st.compactDetail)) {
+        compactDetail.set(st.compactDetail as SectionId);
+        slideProgress.set(1);
+      }
+    },
+  });
 
   const prefs = signal<SystemPrefs>(DEFAULT_PREFS);
   const displayInfo = signal<DisplayInfo>({});

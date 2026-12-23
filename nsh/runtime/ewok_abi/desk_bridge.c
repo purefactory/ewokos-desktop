@@ -2,12 +2,14 @@
  * launching to `nsh-ewokos-runtime` (Rust) with a clean, stable C ABI.
  */
 #include <fcntl.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/shm.h>
 #include <unistd.h>
 
@@ -15,6 +17,7 @@
 #include <ewoksys/proc.h>
 #include <ewoksys/vfs.h>
 #include <graph/graph_image.h>
+#include <jpeglib.h>
 
 #include <desk/client.h>
 #include <desk/desk.h>
@@ -45,6 +48,12 @@ uint64_t ewok_time_us(void) {
 
 void ewok_sleep_ms(uint32_t ms) {
     if (ms > 0) usleep(ms * 1000u);
+}
+
+void ewok_zygote_wakeup(int32_t pid) {
+    if (pid > 0) {
+        proc_wakeup_by(pid, (ewokos_addr_t)0x5A59474Fu);
+    }
 }
 
 /* ---- Desk Connection & Display ------------------------------------------- */
@@ -180,6 +189,7 @@ typedef struct {
     uint32_t active_subsurfaces;
     uint32_t server_version;
     uint32_t caps_hi;
+    uint32_t compositor_fps;
 } ewok_gpu_info_t;
 
 int32_t ewok_desk_query_gpu(void* conn, ewok_gpu_info_t* out) {
@@ -202,6 +212,7 @@ int32_t ewok_desk_query_gpu(void* conn, ewok_gpu_info_t* out) {
     out->caps_mask = rep.caps_mask;
     out->max_subsurfaces = rep.max_subsurfaces;
     out->active_subsurfaces = rep.active_subsurfaces;
+    out->compositor_fps = rep.compositor_fps;
     return DESK_OK;
 }
 
@@ -322,7 +333,7 @@ int32_t ewok_desk_win_destroy(void* conn, int32_t win_id) {
 }
 
 int32_t ewok_desk_win_show(void* conn, int32_t win_id, uint8_t show) {
-    return desk_win_show((desk_conn_t*)conn, win_id, show != 0);
+    return desk_win_show_ex((desk_conn_t*)conn, win_id, (uint32_t)show);
 }
 
 int32_t ewok_desk_win_set_title(void* conn, int32_t win_id, const char* title) {
@@ -798,32 +809,342 @@ int32_t ewok_vfs_list(const char* path, ewok_vfs_entry_t* out, uint32_t cap) {
 
 /* ---- Background Image Decoding + Bilinear Scaling via libgraph ----------- */
 
-static uint32_t bilinear_sample(const uint32_t* src, int32_t sw, int32_t sh, float fx, float fy) {
-    if (fx < 0.0f) fx = 0.0f;
-    if (fy < 0.0f) fy = 0.0f;
-    if (fx > (float)(sw - 1)) fx = (float)(sw - 1);
-    if (fy > (float)(sh - 1)) fy = (float)(sh - 1);
-    int32_t x0 = (int32_t)fx, y0 = (int32_t)fy;
-    int32_t x1 = x0 + 1 < sw ? x0 + 1 : x0;
-    int32_t y1 = y0 + 1 < sh ? y0 + 1 : y0;
-    uint32_t wx = (uint32_t)((fx - (float)x0) * 256.0f);
-    uint32_t wy = (uint32_t)((fy - (float)y0) * 256.0f);
-    uint32_t p00 = src[y0 * sw + x0], p10 = src[y0 * sw + x1];
-    uint32_t p01 = src[y1 * sw + x0], p11 = src[y1 * sw + x1];
-    uint32_t out = 0xFF000000u;
-    for (int shift = 0; shift <= 16; shift += 8) {
-        uint32_t a = (p00 >> shift) & 0xFFu, b = (p10 >> shift) & 0xFFu;
-        uint32_t c = (p01 >> shift) & 0xFFu, d = (p11 >> shift) & 0xFFu;
-        uint32_t top = a * (256u - wx) + b * wx;
-        uint32_t bot = c * (256u - wx) + d * wx;
-        out |= (((top * (256u - wy) + bot * wy) >> 16) & 0xFFu) << shift;
-    }
-    return out;
+/* The wallpaper is held in two forms, both in their own mappings so dropping one
+ * hands its pages straight back instead of leaving a hole in the heap:
+ *   src    - decoded pixels, cropped to what the screen shows (a few MB),
+ *            reclaimed on idle by ewok_bg_trim() or immediately on clear.
+ *   scaled - full-screen copy (22 MB at 2752x2064), allocated ONLY during
+ *            consecutive multi-frame large repaints (e.g. home-screen paging),
+ *            never on a single boot/static/wallpaper-switch paint; dropped
+ *            after 2 s idle.
+ * A source with more pixels than the screen is kept only in scaled form. */
+typedef struct {
+    char      path[256];
+    int32_t   dw, dh, fit_mode;
+    int32_t   sw, sh;              /* decoded image size */
+    int32_t   cx, cy, cw, ch;      /* crop held in src */
+    float     kx, ky, ox, oy;      /* dst -> image mapping */
+    int32_t   rx0, ry0, rx1, ry1;  /* dst area the image covers */
+    uint32_t* src;
+    uint32_t* scaled;
+    uint64_t  scaled_used_us;
+    uint64_t  last_large_us;
+    uint64_t  last_used_us;
+} bg_cache_t;
+
+static bg_cache_t g_bg;
+
+static uint32_t* bg_map(size_t npx) {
+    void* p = mmap(NULL, npx * 4u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint32_t*)p;
 }
 
-/* Decodes `path` via libgraph and bilinearly scales it directly into the
- * destination surface buffer inside [cx, cx+cw) x [cy, cy+ch) — zero
- * intermediate full-screen heap allocation and zero Rust Vec<u32> copy.
+static void bg_unmap(uint32_t** p, size_t npx) {
+    if (*p != NULL) munmap(*p, npx * 4u);
+    *p = NULL;
+}
+
+static size_t bg_src_px(void)    { return (size_t)g_bg.cw * (size_t)g_bg.ch; }
+static size_t bg_scaled_px(void) { return (size_t)g_bg.dw * (size_t)g_bg.dh; }
+
+static void bg_reset(void) {
+    bg_unmap(&g_bg.src, bg_src_px());
+    bg_unmap(&g_bg.scaled, bg_scaled_px());
+    memset(&g_bg, 0, sizeof(g_bg));
+}
+
+static inline int32_t bg_clampi(int32_t v, int32_t lo, int32_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Image coordinate sampled by destination pixel `d`, clamped to the image. */
+static inline float bg_coord(int32_t d, float k, float o, int32_t limit) {
+    float f = o + ((float)d + 0.5f) * k - 0.5f;
+    if (f < 0.0f) return 0.0f;
+    return f > (float)(limit - 1) ? (float)(limit - 1) : f;
+}
+
+/* Horizontal pass: one source row resampled to `n` destination pixels. */
+static void bg_hrow(uint32_t* out, const uint32_t* row, const int32_t* xi,
+                    const uint16_t* xw, int32_t n, int32_t last) {
+    for (int32_t i = 0; i < n; i++) {
+        int32_t x = xi[i];
+        uint32_t p = row[x], q = row[x < last ? x + 1 : x];
+        uint32_t w = xw[i], v = 256u - w;
+        uint32_t rb = (((p & 0xFF00FFu) * v + (q & 0xFF00FFu) * w) >> 8) & 0xFF00FFu;
+        uint32_t g  = (((p & 0x00FF00u) * v + (q & 0x00FF00u) * w) >> 8) & 0x00FF00u;
+        out[i] = 0xFF000000u | rb | g;
+    }
+}
+
+/* Vertical pass: out = a*(128-w)/128 + b*w/128, w in 0..128. */
+static void bg_vlerp(uint32_t* out, const uint32_t* a, const uint32_t* b, uint32_t w, int32_t n) {
+    int32_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    uint8x8_t vb = vdup_n_u8((uint8_t)w), va = vdup_n_u8((uint8_t)(128u - w));
+    for (; i + 4 <= n; i += 4) {
+        uint8x16_t pa = vreinterpretq_u8_u32(vld1q_u32(a + i));
+        uint8x16_t pb = vreinterpretq_u8_u32(vld1q_u32(b + i));
+        uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(pa), va), vget_low_u8(pb), vb);
+        uint16x8_t hi = vmlal_u8(vmull_u8(vget_high_u8(pa), va), vget_high_u8(pb), vb);
+        vst1q_u32(out + i, vreinterpretq_u32_u8(
+            vcombine_u8(vrshrn_n_u16(lo, 7), vrshrn_n_u16(hi, 7))));
+    }
+#endif
+    for (; i < n; i++) {
+        uint32_t r = 0;
+        for (int sh = 0; sh < 32; sh += 8)
+            r |= ((((a[i] >> sh) & 0xFFu) * (128u - w) + ((b[i] >> sh) & 0xFFu) * w + 64u) >> 7) << sh;
+        out[i] = r;
+    }
+}
+
+/* Resamples g_bg.src into dst for [x0,x1) x [y0,y1). A pixel's value does not
+ * depend on the rect asked for, so partial repaints join without seams. */
+static bool bg_scale_rect(uint32_t* dst, uint32_t stride_px,
+                          int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    int32_t ix0 = bg_clampi(g_bg.rx0, x0, x1), ix1 = bg_clampi(g_bg.rx1, ix0, x1);
+    int32_t n = ix1 - ix0;
+    size_t cap = (size_t)(n > 0 ? n : 1);
+    uint8_t* tmp = (uint8_t*)malloc(cap * (4u + 4u + 4u + 2u));
+    if (tmp == NULL) return false;
+    uint32_t* rows[2] = { (uint32_t*)tmp, (uint32_t*)tmp + cap };
+    int32_t*  xi = (int32_t*)(rows[1] + cap);
+    uint16_t* xw = (uint16_t*)(xi + cap);
+    int32_t   held[2] = { -1, -1 };
+
+    for (int32_t i = 0; i < n; i++) {
+        float f = bg_coord(ix0 + i, g_bg.kx, g_bg.ox, g_bg.sw);
+        int32_t xf = (int32_t)f;
+        xw[i] = (uint16_t)((f - (float)xf) * 256.0f);
+        xi[i] = bg_clampi(xf - g_bg.cx, 0, g_bg.cw - 1);
+    }
+    for (int32_t y = y0; y < y1; y++) {
+        uint32_t* out = dst + (size_t)y * stride_px;
+        if (n <= 0 || y < g_bg.ry0 || y >= g_bg.ry1) {
+            desk_simd_fill32(out + x0, 0xFF000000u, (size_t)(x1 - x0));
+            continue;
+        }
+        if (ix0 > x0) desk_simd_fill32(out + x0, 0xFF000000u, (size_t)(ix0 - x0));
+        if (x1 > ix1) desk_simd_fill32(out + ix1, 0xFF000000u, (size_t)(x1 - ix1));
+        float f = bg_coord(y, g_bg.ky, g_bg.oy, g_bg.sh);
+        int32_t yf = (int32_t)f;
+        uint32_t w = (uint32_t)((f - (float)yf) * 128.0f);
+        int32_t want[2] = { bg_clampi(yf - g_bg.cy, 0, g_bg.ch - 1),
+                            bg_clampi(yf + 1 - g_bg.cy, 0, g_bg.ch - 1) };
+        const uint32_t* use[2];
+        for (int k = 0; k < 2; k++) {
+            int slot = want[k] & 1;   /* neighbouring rows never share a slot */
+            if (held[slot] != want[k]) {
+                bg_hrow(rows[slot], g_bg.src + (size_t)want[k] * (size_t)g_bg.cw,
+                        xi, xw, n, g_bg.cw - 1);
+                held[slot] = want[k];
+            }
+            use[k] = rows[slot];
+        }
+        bg_vlerp(out + ix0, use[0], use[1], w, n);
+    }
+    free(tmp);
+    return true;
+}
+
+static bool bg_build_scaled(void) {
+    if (g_bg.scaled != NULL) return true;
+    uint32_t* buf = bg_map(bg_scaled_px());
+    if (buf == NULL) return false;
+    if (!bg_scale_rect(buf, (uint32_t)g_bg.dw, 0, 0, g_bg.dw, g_bg.dh)) {
+        bg_unmap(&buf, bg_scaled_px());
+        return false;
+    }
+    g_bg.scaled = buf;
+    return true;
+}
+
+static void bg_setup_geometry(int32_t sw, int32_t sh, int32_t dw, int32_t dh, int32_t fit_mode) {
+    g_bg.sw = sw; g_bg.sh = sh;
+    g_bg.dw = dw; g_bg.dh = dh;
+    g_bg.fit_mode = fit_mode;
+    g_bg.rx0 = 0; g_bg.ry0 = 0;
+    g_bg.rx1 = dw; g_bg.ry1 = dh;
+    g_bg.ox = 0.0f; g_bg.oy = 0.0f;
+    g_bg.kx = (float)sw / (float)dw;
+    g_bg.ky = (float)sh / (float)dh;
+    if (fit_mode != 2) {
+        bool contain = (fit_mode == 1);
+        float k = contain ? (g_bg.kx > g_bg.ky ? g_bg.kx : g_bg.ky)
+                          : (g_bg.kx < g_bg.ky ? g_bg.kx : g_bg.ky);
+        g_bg.kx = g_bg.ky = k;
+        g_bg.ox = ((float)sw - (float)dw * k) * 0.5f;
+        g_bg.oy = ((float)sh - (float)dh * k) * 0.5f;
+        if (contain) {
+            int32_t rw = (int32_t)((float)sw / k), rh = (int32_t)((float)sh / k);
+            g_bg.rx0 = (dw - rw) / 2; g_bg.ry0 = (dh - rh) / 2;
+            g_bg.rx1 = g_bg.rx0 + rw; g_bg.ry1 = g_bg.ry0 + rh;
+        }
+    }
+    /* "cover" hides part of the image: keep only the rows and columns sampled. */
+    g_bg.cx = (int32_t)bg_coord(g_bg.rx0, g_bg.kx, g_bg.ox, sw);
+    g_bg.cy = (int32_t)bg_coord(g_bg.ry0, g_bg.ky, g_bg.oy, sh);
+    int32_t ex = (int32_t)bg_coord(g_bg.rx1 - 1, g_bg.kx, g_bg.ox, sw) + 2;
+    int32_t ey = (int32_t)bg_coord(g_bg.ry1 - 1, g_bg.ky, g_bg.oy, sh) + 2;
+    g_bg.cw = (ex > sw ? sw : ex) - g_bg.cx;
+    g_bg.ch = (ey > sh ? sh : ey) - g_bg.cy;
+}
+
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf env;
+} bg_jpeg_err_t;
+
+static void bg_jpeg_error_exit(j_common_ptr cinfo) {
+    bg_jpeg_err_t* err = (bg_jpeg_err_t*)cinfo->err;
+    longjmp(err->env, 1);
+}
+
+/* Stream a JPEG wallpaper directly into the mmap-backed crop buffer one
+ * scanline at a time (~8 KB row buffer), avoiding a full-image malloc on sbrk
+ * (which otherwise leaves a permanent multi-MB heap hole after free()). */
+static bool bg_load_jpeg_mmap(const char* path, int32_t dw, int32_t dh, int32_t fit_mode) {
+    FILE* fp = fopen(path, "rb");
+    if (fp == NULL) return false;
+    uint8_t magic[2] = {0, 0};
+    if (fread(magic, 1, 2, fp) != 2 || magic[0] != 0xFFu || magic[1] != 0xD8u) {
+        fclose(fp);
+        return false;
+    }
+    rewind(fp);
+
+    struct jpeg_decompress_struct cinfo;
+    bg_jpeg_err_t jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = bg_jpeg_error_exit;
+    if (setjmp(jerr.env) != 0) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        bg_reset();
+        return false;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, fp);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return false;
+    }
+    cinfo.out_color_space = JCS_RGB;
+    (void)jpeg_start_decompress(&cinfo);
+
+    int32_t sw = (int32_t)cinfo.output_width;
+    int32_t sh = (int32_t)cinfo.output_height;
+    int32_t comps = (int32_t)cinfo.output_components;
+    if (sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192 || comps < 3) {
+        jpeg_abort_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return false;
+    }
+
+    bg_setup_geometry(sw, sh, dw, dh, fit_mode);
+    g_bg.src = bg_map(bg_src_px());
+    if (g_bg.src == NULL) {
+        jpeg_abort_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        bg_reset();
+        return false;
+    }
+
+    JSAMPARRAY row_buf = (*cinfo.mem->alloc_sarray)(
+        (j_common_ptr)&cinfo, JPOOL_IMAGE, (JDIMENSION)((size_t)sw * (size_t)comps), 1);
+
+    int32_t cy = g_bg.cy;
+    int32_t end_y = cy + g_bg.ch;
+    int32_t cx = g_bg.cx;
+    int32_t cw = g_bg.cw;
+    while ((int32_t)cinfo.output_scanline < sh) {
+        int32_t y = (int32_t)cinfo.output_scanline;
+        if (y >= end_y) break;
+        (void)jpeg_read_scanlines(&cinfo, row_buf, 1);
+        if (y < cy) continue;
+        uint32_t* dst = g_bg.src + (size_t)(y - cy) * (size_t)cw;
+        const uint8_t* s = row_buf[0] + (size_t)cx * (size_t)comps;
+        for (int32_t x = 0; x < cw; x++, s += comps) {
+            dst[x] = 0xFF000000u | ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | (uint32_t)s[2];
+        }
+    }
+
+    if ((int32_t)cinfo.output_scanline < sh) {
+        jpeg_abort_decompress(&cinfo);
+    } else {
+        (void)jpeg_finish_decompress(&cinfo);
+    }
+    jpeg_destroy_decompress(&cinfo);
+    fclose(fp);
+    return true;
+}
+
+static bool bg_load(const char* path, int32_t dw, int32_t dh, int32_t fit_mode) {
+    if ((g_bg.src != NULL || g_bg.scaled != NULL) && g_bg.dw == dw && g_bg.dh == dh &&
+        g_bg.fit_mode == fit_mode && strncmp(g_bg.path, path, sizeof(g_bg.path)) == 0) {
+        return true;
+    }
+    bg_reset();   /* before decoding, so old and new never coexist */
+
+    if (!bg_load_jpeg_mmap(path, dw, dh, fit_mode)) {
+        graph_t* img = graph_image_new(path);
+        if (img == NULL || img->buffer == NULL || img->w <= 0 || img->h <= 0) {
+            if (img != NULL) graph_free(img);
+            return false;
+        }
+        int32_t sw = img->w, sh = img->h;
+        bg_setup_geometry(sw, sh, dw, dh, fit_mode);
+        g_bg.src = bg_map(bg_src_px());
+        if (g_bg.src == NULL) {
+            graph_free(img);
+            bg_reset();
+            return false;
+        }
+        for (int32_t y = 0; y < g_bg.ch; y++) {
+            memcpy(g_bg.src + (size_t)y * (size_t)g_bg.cw,
+                   img->buffer + (size_t)(g_bg.cy + y) * (size_t)sw + (size_t)g_bg.cx,
+                   (size_t)g_bg.cw * 4u);
+        }
+        graph_free(img);
+    }
+    snprintf(g_bg.path, sizeof(g_bg.path), "%s", path);
+
+    if (bg_src_px() >= bg_scaled_px() && bg_build_scaled())
+        bg_unmap(&g_bg.src, bg_src_px());
+    return true;
+}
+
+static uint64_t ewok_bg_cache_bytes(void) {
+    return (g_bg.src != NULL ? (uint64_t)bg_src_px() * 4u : 0u) +
+           (g_bg.scaled != NULL ? (uint64_t)bg_scaled_px() * 4u : 0u);
+}
+
+/* Immediately drops all cached wallpaper mappings (e.g. switching to a solid backdrop). */
+void ewok_bg_clear(void) {
+    bg_reset();
+}
+
+/* Drops the full-screen scaled copy once unused for >=2 s, and releases the
+ * entire decoded wallpaper cache once no wallpaper repaint occurred for idle_us. */
+void ewok_bg_trim(uint64_t idle_us) {
+    uint64_t now = ewok_time_us();
+    uint64_t scaled_idle = idle_us < 2000000u ? idle_us : 2000000u;
+    if (g_bg.scaled != NULL && g_bg.src != NULL &&
+        now - g_bg.scaled_used_us >= scaled_idle) {
+        bg_unmap(&g_bg.scaled, bg_scaled_px());
+    }
+    if ((g_bg.src != NULL || g_bg.scaled != NULL) &&
+        now - g_bg.last_used_us >= idle_us) {
+        bg_reset();
+    }
+}
+
+/* Draws the wallpaper inside [cx, cx+cw) x [cy, cy+ch) of the destination.
  * fit_mode: 0=cover, 1=contain, 2=fill. Returns 1 on success, 0 on failure. */
 int32_t ewok_blit_bg_scaled_rect(const char* path,
                                  uint32_t* dst,
@@ -841,42 +1162,48 @@ int32_t ewok_blit_bg_scaled_rect(const char* path,
     int32_t x1 = (cx + cw) > dw ? dw : (cx + cw);
     int32_t y1 = (cy + ch) > dh ? dh : (cy + ch);
     if (x0 >= x1 || y0 >= y1) return 1;
+    if (!bg_load(path, dw, dh, fit_mode)) return 0;
 
-    graph_t* img = graph_image_new(path);
-    if (img == NULL || img->buffer == NULL || img->w <= 0 || img->h <= 0) {
-        if (img != NULL) graph_free(img);
-        return 0;
-    }
-    int32_t sw = img->w, sh = img->h;
+    uint64_t now = ewok_time_us();
+    g_bg.last_used_us = now;
+
     uint32_t stride_px = dst_stride_bytes / 4u;
-    float kx = (float)sw / (float)dw, ky = (float)sh / (float)dh;
-    float ox = 0.0f, oy = 0.0f;
-    int32_t rx0 = 0, ry0 = 0, rx1 = dw, ry1 = dh;
-    if (fit_mode != 2) {
-        bool contain = (fit_mode == 1);
-        float k = contain ? (kx > ky ? kx : ky) : (kx < ky ? kx : ky);
-        kx = ky = k;
-        ox = ((float)sw - (float)dw * k) * 0.5f;
-        oy = ((float)sh - (float)dh * k) * 0.5f;
-        if (contain) {
-            int32_t rw = (int32_t)((float)sw / k), rh = (int32_t)((float)sh / k);
-            rx0 = (dw - rw) / 2; ry0 = (dh - rh) / 2;
-            rx1 = rx0 + rw; ry1 = ry0 + rh;
-        }
-    }
+    size_t area = (size_t)(x1 - x0) * (size_t)(y1 - y0);
+    bool large = area >= bg_scaled_px() / 8u;
+    /* Only allocate the 22 MiB full-screen scaled cache when consecutive large
+     * repaints arrive within 600 ms (active home-screen paging / drag), never
+     * on a one-shot boot, wallpaper switch, or static desktop paint. */
+    bool animating = large && g_bg.last_large_us != 0u && (now - g_bg.last_large_us) <= 600000u;
+    if (large) g_bg.last_large_us = now;
+    if (g_bg.scaled == NULL && (!animating || !bg_build_scaled()))
+        return bg_scale_rect(dst, stride_px, x0, y0, x1, y1) ? 1 : 0;
+    if (large) g_bg.scaled_used_us = now;
+
+    size_t span_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
     for (int32_t y = y0; y < y1; y++) {
-        uint32_t* row = dst + (size_t)y * (size_t)stride_px;
-        float fy = oy + ((float)y + 0.5f) * ky - 0.5f;
-        for (int32_t x = x0; x < x1; x++) {
-            if (x < rx0 || x >= rx1 || y < ry0 || y >= ry1) {
-                row[x] = 0xFF000000u;
-                continue;
-            }
-            row[x] = bilinear_sample(img->buffer, sw, sh, ox + ((float)x + 0.5f) * kx - 0.5f, fy);
-        }
+        desk_simd_memcpy(dst + (size_t)y * (size_t)stride_px + (size_t)x0,
+                         g_bg.scaled + (size_t)y * (size_t)dw + (size_t)x0,
+                         span_bytes);
     }
-    graph_free(img);
     return 1;
+}
+
+/* ---- Memory Diagnostics --------------------------------------------------- */
+
+extern void ewok_heap_stat(uint32_t* blocks, uint32_t* free_blocks,
+                           uint32_t* used_bytes, uint32_t* free_bytes,
+                           uint32_t* free_list_len, uint32_t* free_list_max);
+
+/* out: [live blocks, free blocks, live bytes, free (hole) bytes, wallpaper bytes].
+ * Walks the whole heap block chain: call on demand only. */
+void ewok_mem_stat(uint64_t out[5]) {
+    uint32_t blocks = 0, free_blocks = 0, used = 0, hole = 0, fl = 0, flmax = 0;
+    ewok_heap_stat(&blocks, &free_blocks, &used, &hole, &fl, &flmax);
+    out[0] = blocks - free_blocks;
+    out[1] = free_blocks;
+    out[2] = used;
+    out[3] = hole;
+    out[4] = ewok_bg_cache_bytes();
 }
 
 /* ---- Detached Process Launch -------------------------------------------- */
@@ -887,6 +1214,9 @@ int32_t ewok_spawn_detached(const char* const* argv, int32_t argc) {
     if (pid < 0) return -1;
     if (pid == 0) {
         proc_detach();
+        /* Propagate executable path as X_APP_NAME so legacy EwokOS X apps populate
+         * xinfo->name consistently for Dock/Recents/running-dot identification. */
+        setenv("X_APP_NAME", argv[0], 1);
         char* cargv[32];
         int n = argc < 31 ? argc : 31;
         for (int i = 0; i < n; i++) cargv[i] = (char*)argv[i];

@@ -25,7 +25,9 @@
       "ewok.fs.list",
       "ewok.fs.read",
       "ewok.sys.launch",
-      "ewok.window.setBackdrop"
+      "ewok.window.setBackdrop",
+      "ewok.state.save",
+      "ewok.state.load"
     ]
   }
 }

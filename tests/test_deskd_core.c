@@ -58,6 +58,45 @@ static void test_permissions(void) {
     CHECK(desk_perm_can_create_win(true, shell_only, DESK_WIN_TYPE_PANEL));
     CHECK(desk_perm_can_create_win(true, shell_only, DESK_WIN_TYPE_DESKTOP));
     CHECK(desk_perm_can_create_win(true, shell_only, DESK_WIN_TYPE_NOTIFICATION));
+
+    /* Client identity trust check: root (0) is trusted; sys (-1 / 1) only trusts
+     * verified system daemons (/drivers/, /sbin/, /bin/nsh --shell),
+     * NEVER legacy --daemon/--app-daemon, --zygote, or isolated user apps. */
+    CHECK(desk_perm_is_trusted_client(0, "/apps/anything"));
+    CHECK(desk_perm_is_trusted_client(-1, "/bin/nsh --shell"));
+    CHECK(desk_perm_is_trusted_client(-1, "\"/bin/nsh\" \"--shell\""));
+    CHECK(desk_perm_is_trusted_client(-1, "/drivers/xdeskd /dev/x"));
+    CHECK(!desk_perm_is_trusted_client(-1, "/bin/nsh --daemon /apps/desktop"));
+    CHECK(!desk_perm_is_trusted_client(-1, "/bin/nsh --zygote"));
+    CHECK(!desk_perm_is_trusted_client(-1, "/bin/nsh --no-zygote /apps/hello"));
+    CHECK(desk_perm_is_trusted_client(0, "/bin/nsh --zygote"));
+    CHECK(!desk_perm_is_trusted_client(-1, "/apps/xterm/xterm"));
+    CHECK(desk_perm_is_trusted_client(1, "/bin/nsh --shell"));
+    CHECK(desk_perm_is_trusted_client(1, "\"/bin/nsh\" \"--shell\""));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh --daemon /apps/desktop"));
+    CHECK(desk_perm_is_trusted_client(1, "/drivers/xdeskd /dev/x"));
+    CHECK(desk_perm_is_trusted_client(1, "/sbin/init"));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh --app-daemon"));
+    CHECK(!desk_perm_is_trusted_client(1, "\"/bin/nsh\" \"--app-daemon\""));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh --zygote"));
+    CHECK(!desk_perm_is_trusted_client(1, "\"/bin/nsh\" \"--zygote\""));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh --standalone /apps/hello"));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh --no-zygote --shell"));
+    CHECK(!desk_perm_is_trusted_client(1, "/bin/nsh /apps/hello"));
+    CHECK(!desk_perm_is_trusted_client(1, "/apps/xterm/xterm"));
+    CHECK(!desk_perm_is_trusted_client(1, "\"/apps/xterm/xterm\""));
+    CHECK(!desk_perm_is_trusted_client(1, NULL));
+    CHECK(!desk_perm_is_trusted_client(1000, "/bin/nsh --shell"));
+    CHECK(!desk_perm_is_trusted_client(1000, "/bin/nsh --zygote"));
+
+    /* Zygote COW shell verification: only the exact registered (pid, uuid)
+     * under /bin/nsh --zygote is trusted; isolated per-app siblings fail. */
+    CHECK(desk_perm_is_trusted_zygote_shell(-1, "/bin/nsh --zygote", 97, 42u, 97, 42u));
+    CHECK(desk_perm_is_trusted_zygote_shell(-1, "\"/bin/nsh\" \"--zygote\"", 97, 42u, 97, 42u));
+    CHECK(!desk_perm_is_trusted_zygote_shell(-1, "/bin/nsh --zygote", 96, 41u, 97, 42u));
+    CHECK(!desk_perm_is_trusted_zygote_shell(-1, "/bin/nsh --zygote", 97, 99u, 97, 42u));
+    CHECK(!desk_perm_is_trusted_zygote_shell(1000, "/bin/nsh --zygote", 97, 42u, 97, 42u));
+    CHECK(!desk_perm_is_trusted_zygote_shell(-1, "/apps/fake --zygote", 97, 42u, 97, 42u));
 }
 
 static void init_test_ring(unsigned char* mem, uint32_t slots) {

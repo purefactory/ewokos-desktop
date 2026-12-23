@@ -13,15 +13,29 @@ workspace = true
 [features]
 default = ["js", "bundle-app", "svg"]
 # The JS runtime (QuickJS): TSX/JS apps run; without it only Rust roots do.
-js = ["nsh-engine/js"]
+js = ["nsh-engine/js-core"]
 # Bundler support used by host-side GUI pipeline integration tests.
 bundle-app = ["dep:nsh-bundler"]
 # SVG rasterization for `<Image>` via `nsh-core`'s resvg pipeline.
 svg = ["nsh-core/svg"]
+# Optional NSH UI/runtime feature passthroughs (enabled on demand via NSH_FEATURES).
+editor = ["nsh-base/editor"]
+rich-editor = ["nsh-base/rich-editor"]
+term = ["nsh-base/term"]
+plot = ["nsh-base/plot"]
+highlight = ["nsh-base/highlight"]
+emoji-picker = ["nsh-base/emoji-picker"]
+math = ["nsh-base/math"]
+zlib = ["nsh-engine/zlib"]
+crypto = ["nsh-engine/crypto"]
+updater = ["nsh-engine/updater"]
+
+[build-dependencies]
+skrifa.workspace = true
 
 [dependencies]
 nsh-core.workspace = true
-nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
+nsh-base = { workspace = true, default-features = false }
 nsh-engine.workspace = true
 nsh-bundler = { workspace = true, optional = true, features = ["bundle"] }
 serde_json.workspace = true

@@ -38,17 +38,16 @@
 # so unmodified legacy EwokOS X apps (xtheme, calculator, xterm, ...) run natively.
 @/bin/ipcserv /drivers/xdeskd /dev/x
 
-# Separated pure-EwokOS native NSH architecture (Stage 5 process isolation):
-# 1) Unprivileged App Daemon (/bin/nsh --app-daemon): connects with WANT_TOUCH
-#    only (no SHELL / CAPTURE / INPUT_INJECT privileges) and hosts user apps
-#    launched from the shell or /tmp/nsh.queue.
-# 2) Privileged Session Shell (/bin/nsh --shell): reads /etc/desk/session.json
-#    (default: /apps/desktop; mobile peer: /apps/desktop-mobile) and connects
-#    with DESK_CONN_FLAG_SHELL to own desktop chrome, WM policy, and insets.
-@/bin/bgrun /bin/nsh --app-daemon
-@/bin/bgrun /bin/nsh --shell
-
-# take over the boot: init blocks here forever on /bin/deskhold so /etc/init.rd
-# (legacy X / startx stack) never runs. NOT a long sleep: EwokOS libc
-# sleep(n)=usleep(n*1e6) wraps at 32 bits (~276 s) and would return.
+# Pure per-app isolated NSH architecture (Zygote COW read-only sharing):
+# `/bin/deskhold` supervises `/bin/nsh --zygote`, which holds a single shared
+# physical copy of the 26.8 MiB read-only ELF segment and COW-forks:
+# 1) Privileged Session Shell (`/bin/nsh --shell`): authenticated by exact
+#    `(pid, uuid)` in `/tmp/nsh.shell.pid` to own desktop chrome, WM policy,
+#    and insets.
+# 2) Strictly isolated per-app NSH processes: every user app launched via
+#    `sys.launch` or CLI `/bin/nsh <app>` runs in its own unprivileged OS
+#    process (`WANT_TOUCH` only; zero SHELL/CAPTURE/INPUT_INJECT privilege)
+#    and exits cleanly when its window closes so the kernel reclaims 100% of
+#    its heap & SHM.
+# init blocks on `/bin/deskhold` forever so `/etc/init.rd` (legacy X) never runs.
 @/bin/deskhold
