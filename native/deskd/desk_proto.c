@@ -260,8 +260,12 @@ static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
             (w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0) {
         x = r->x; y = r->y;
     } else if (w->type == DESK_WIN_TYPE_NOTIFICATION) {
-        x = g_safe.x + g_safe.w - w->w - 16;
-        y = g_safe.y + 16;
+        if ((w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0) {
+            x = r->x; y = r->y;
+        } else {
+            x = g_safe.x + g_safe.w - w->w - 16;
+            y = g_safe.y + 16;
+        }
     } else if (r->x >= 0 && r->y >= 0) {
         x = r->x; y = r->y;
     } else if (w->type == DESK_WIN_TYPE_DIALOG) {
@@ -311,7 +315,8 @@ static void place_new_window(win_t* w, const desk_req_win_create_t* r) {
         }
     }
     if (w->type != DESK_WIN_TYPE_DESKTOP) {
-        desk_rect_t lim = (w->type == DESK_WIN_TYPE_PANEL) ? g_safe : wa;
+        desk_rect_t lim = (w->type == DESK_WIN_TYPE_PANEL ||
+                w->type == DESK_WIN_TYPE_NOTIFICATION) ? g_safe : wa;
         int32_t fx0 = lim.x + padx;
         int32_t fx1 = lim.x + lim.w - w->w - padx;
         int32_t fy0 = lim.y + padtop;
@@ -463,7 +468,7 @@ static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
         win_t* w = &g_srv.wins[i];
         if (!w->used || !w->mapped)
             continue;
-        if (w->type == DESK_WIN_TYPE_PANEL)
+        if (w->type == DESK_WIN_TYPE_PANEL || w->type == DESK_WIN_TYPE_NOTIFICATION)
             continue;
 
         int32_t ox = w->x, oy = w->y, ow = w->w, oh = w->h;
@@ -1548,7 +1553,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 ((w->type == DESK_WIN_TYPE_DESKTOP) ||
                  ((w->flags & DESK_WIN_FLAG_POSITION_FIXED) != 0 &&
                   (w->type == DESK_WIN_TYPE_PANEL || w->type == DESK_WIN_TYPE_POPUP ||
-                   w->type == DESK_WIN_TYPE_TOOLTIP || w->type == DESK_WIN_TYPE_WIDGET)))) {
+                   w->type == DESK_WIN_TYPE_TOOLTIP || w->type == DESK_WIN_TYPE_WIDGET ||
+                   w->type == DESK_WIN_TYPE_NOTIFICATION)))) {
             allowed = true;
         }
         if (!allowed)

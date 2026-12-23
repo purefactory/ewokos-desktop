@@ -243,7 +243,8 @@ uint32_t desk_policy_effective_flags(const desk_wm_policy_t* policy,
         f |= DESK_WIN_FLAG_NO_FOCUS;
     }
     if (win_type == DESK_WIN_TYPE_POPUP || win_type == DESK_WIN_TYPE_TOOLTIP ||
-            win_type == DESK_WIN_TYPE_PANEL || win_type == DESK_WIN_TYPE_WIDGET) {
+            win_type == DESK_WIN_TYPE_PANEL || win_type == DESK_WIN_TYPE_WIDGET ||
+            win_type == DESK_WIN_TYPE_NOTIFICATION) {
         if ((req_flags & DESK_WIN_FLAG_POSITION_FIXED) == 0u)
             f &= ~DESK_WIN_FLAG_POSITION_FIXED;
     } else {

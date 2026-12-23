@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 nsh-core.workspace = true
-nsh-base = { workspace = true, default-features = false }
+nsh-base = { workspace = true, default-features = false, features = ["term"] }
 nsh-bundler = { workspace = true, default-features = false }
 nsh-js = { workspace = true, default-features = false }
 

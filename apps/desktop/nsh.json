@@ -13,7 +13,10 @@
     "title": "EwokOS"
   },
   "capabilities": {
-    "windows": true,
+    "windows": {
+      "overlay": true,
+      "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"]
+    },
     "host": ["ewok.*"]
   }
 }

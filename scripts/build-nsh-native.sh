@@ -83,6 +83,7 @@ if [ "${FORCE_NSH:-0}" != "1" ] && [ -x "$NSH_BIN" ]; then
         "$ROOT/nsh/runtime/ewok_abi/main_entry.c" \
         "$ROOT/nsh/runtime/ewok_abi/musl_shim.c" \
         "$ROOT/nsh/runtime/ewok_abi/desk_bridge.c" \
+        "$ROOT/nsh/runtime/ewok_abi/term_bridge.c" \
         "$ROOT/nsh/runtime/ewok_abi/ewok_compat.h" \
         "$ROOT/nsh/runtime/ewok_abi/ewok_rust.ld" \
         "$ROOT/nsh/runtime/ewok_abi/musl_redefine.syms" \
@@ -106,7 +107,7 @@ echo "[nsh-native] redefining musl ABI symbols on staticlib"
     "$OUT_DIR/libnsh_ewokos_runtime_ewok.a"
 
 echo "[nsh-native] compiling nsh/runtime/ewok_abi/*.c"
-for f in main_entry musl_shim desk_bridge; do
+for f in main_entry musl_shim desk_bridge term_bridge; do
     "$EWOK_CC" \
         -march=armv8-a -Wall -Wextra -fPIC \
         -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
@@ -126,6 +127,7 @@ echo "[nsh-native] linking $OUT_DIR/nsh"
     "$OBJ_DIR/main_entry.o" \
     "$OBJ_DIR/musl_shim.o" \
     "$OBJ_DIR/desk_bridge.o" \
+    "$OBJ_DIR/term_bridge.o" \
     "$OUT_DIR/libnsh_ewokos_runtime_ewok.a" \
     "$OUT_DIR/libdesk.a" \
     "$OUT_DIR/libdui.a" \

@@ -3244,3 +3244,767 @@ fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres
         assert!(has_dot2, "{label}: expected interactive 'Go to page 2' dot");
     }
 }
+
+#[cfg(feature = "term")]
+#[test]
+fn terminal_app_mounts_spawns_writes_reads_and_routes_keys() {
+    use serde_json::json;
+
+    let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/terminal");
+    let app_entry = app_dir.join("App.tsx");
+    assert!(app_entry.is_file(), "apps/terminal/App.tsx must exist");
+
+    let built = bundle_app_with_shared(&app_entry)
+        .expect("bundle apps/terminal/App.tsx");
+
+    let viewport = Size {
+        width: Points(860.0),
+        height: Points(540.0),
+    };
+    let text_engine = EwokTextEngine::default();
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let host = nsh_engine::HostChannel::new();
+
+    let spawned: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let written: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let resized: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let spawned_cl = spawned.clone();
+    host.handle("ewok.term.spawn", move |call| {
+        let sid = {
+            let mut sp = spawned_cl.lock().unwrap();
+            sp.push(call.data().clone());
+            sp.len() as i64
+        };
+        let cols = call.data().get("cols").and_then(|v| v.as_u64()).unwrap_or(80);
+        let rows = call.data().get("rows").and_then(|v| v.as_u64()).unwrap_or(24);
+        call.resolve(json!({
+            "ok": true,
+            "sid": sid,
+            "pid": 40 + sid,
+            "dev": "/dev/term99",
+            "cols": cols,
+            "rows": rows
+        }));
+    });
+    let written_cl = written.clone();
+    host.handle("ewok.term.write", move |call| {
+        if let Some(s) = call.data().get("data").and_then(|v| v.as_str()) {
+            written_cl.lock().unwrap().push(s.to_string());
+        }
+        call.resolve(json!({ "ok": true, "written": 1 }));
+    });
+    let resized_cl = resized.clone();
+    host.handle("ewok.term.resize", move |call| {
+        let cols = call.data().get("cols").and_then(|v| v.as_u64()).unwrap_or(0);
+        let rows = call.data().get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
+        resized_cl.lock().unwrap().push((cols, rows));
+        call.resolve(json!({ "ok": true }));
+    });
+    let closed_cl = closed.clone();
+    host.handle("ewok.term.close", move |call| {
+        if let Some(sid) = call.data().get("sid").and_then(|v| v.as_i64()) {
+            closed_cl.lock().unwrap().push(sid);
+        }
+        call.resolve(json!({ "ok": true }));
+    });
+    host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.lifecycle.setKeepAlive", |call| call.resolve(json!({ "ok": true })));
+
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host = vec!["ewok.*".into()];
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(920, 600, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start terminal");
+    let control = engine.control();
+
+    let pump_with_actions = |tree: &Arc<Mutex<ViewTree>>,
+                             control: &EngineControl,
+                             engine: &mut LocalEngine<EwokTextEngine>| {
+        for _ in 0..8 {
+            engine.pump();
+            let mut t = tree.lock().unwrap();
+            let pending_roots = !t.pending_root_sizes.is_empty();
+            t.sync_root_sizes(control);
+            let pending_actions = t.drain_pending_actions(control);
+            drop(t);
+            if !pending_roots && !pending_actions {
+                break;
+            }
+        }
+    };
+
+    pump_with_actions(&tree, &control, &mut engine);
+
+    // Find the `<Window id="main">` root and report its size so `<Terminal>` lays out.
+    let win_root = {
+        let mut t = tree.lock().unwrap();
+        let root = t.window_roots.iter().copied().next().unwrap_or(ROOT_ID);
+        if root != ROOT_ID {
+            control.set_root_size(root, viewport, EdgeInsets::default());
+            if let Some(n) = t.nodes.get_mut(&root) {
+                n.frame.size = viewport;
+            }
+        }
+        root
+    };
+    pump_with_actions(&tree, &control, &mut engine);
+
+    // Allow `<Terminal>`'s 80ms resize settle timer (or 180ms fallback) to fire and trigger `ewok.term.spawn`.
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        pump_with_actions(&tree, &control, &mut engine);
+        if !spawned.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+
+    assert!(
+        !spawned.lock().unwrap().is_empty(),
+        "Terminal app must call ewok.term.spawn after layout"
+    );
+
+    // Push realistic `/bin/shell` prompt & ANSI output via `ewok.term.data`,
+    // verifying EwokOS's raw `[/dev/term42]:/apps$` prompt is rewritten to
+    // standard Apple macOS Terminal style (`ewok@EwokOS apps % `).
+    let _ = host.send(
+        "ewok.term.data",
+        json!({ "sid": 1, "data": "\x1b[4m[/dev/term42]:/$\x1b[0m ls\r\nbin  etc  apps\r\n\x1b[4m[/dev/term42]:/apps$\x1b[0m " }),
+    );
+    pump_with_actions(&tree, &control, &mut engine);
+
+    // Paint and verify the Apple-style prompt and shell output render as draw commands!
+    let mut src_cache = SourceImageCache::default();
+    let mut images = ImageTable::new();
+    let frame = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (860.0, 540.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let joined = all_texts(&frame).join(" ");
+    assert!(
+        joined.contains("ewok@EwokOS / %")
+            && joined.contains("ewok@EwokOS apps %")
+            && joined.contains("bin"),
+        "expected Apple-style terminal prompt & shell output to paint, got texts: {joined:?}"
+    );
+    assert!(
+        !joined.contains("[/dev/term42]"),
+        "raw EwokOS prompt should be rewritten to Apple style, got: {joined:?}"
+    );
+    // Verify top prompt sits naturally near the top of the viewport (30px tab bar + 4px pad),
+    // with zero extra ListAlignment::Bottom slack pushing it downward.
+    let first_prompt_y = frame
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            nsh_platform_ewokos::DrawCmd::Text { y, text, .. }
+                if text.contains("ewok@EwokOS") =>
+            {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .expect("Apple prompt text op should be painted");
+    assert!(
+        first_prompt_y <= 46,
+        "first terminal prompt should sit tight below the 30px tab bar (<= 46px), got y={first_prompt_y}"
+    );
+
+    // Verify no scrollbar thumb is painted at rest (macOS overlay scrollbar hidden by default).
+    let has_scrollbar = frame.ops.iter().any(|op| match op {
+        nsh_platform_ewokos::DrawCmd::Rect { x, w, fill, .. } => {
+            *w == 4 && *x >= 840 && (*fill & 0x00FF_FFFF) == 0x0094_A3B8
+        }
+        _ => false,
+    });
+    assert!(
+        !has_scrollbar,
+        "overlay scrollbar must remain hidden by default at rest"
+    );
+
+    // Now test keyboard input routing mirroring `deskd`'s exact split stream:
+    // KEY_PRESS (text = None) + TEXT_INPUT (code = "", text = Some(ch)) for printable chars,
+    // plus special keys (Backspace, Enter, ArrowUp, Ctrl+C).
+    let mut input = InputController::new();
+    input.set_root(win_root);
+    let mut send_event = |input: &mut InputController,
+                          code: &str,
+                          text: Option<&str>,
+                          mods: WireModifiers| {
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_key(&mut t, &control, KeyAction::Down, code, None, mods);
+            if let Some(ch) = text {
+                input.handle_key(&mut t, &control, KeyAction::Down, "", Some(ch), WireModifiers(0));
+            }
+            input.handle_key(&mut t, &control, KeyAction::Up, code, None, mods);
+        }
+        pump_with_actions(&tree, &control, &mut engine);
+    };
+
+    send_event(&mut input, "p", Some("p"), WireModifiers(0));
+    send_event(&mut input, "w", Some("w"), WireModifiers(0));
+    send_event(&mut input, "d", Some("d"), WireModifiers(0));
+    send_event(&mut input, "Backspace", None, WireModifiers(0));
+    send_event(&mut input, "d", Some("d"), WireModifiers(0));
+    send_event(&mut input, "Enter", None, WireModifiers(0));
+    send_event(&mut input, "ArrowUp", None, WireModifiers(0));
+    // Ctrl+C (MOD_CTRL = 1 << 1 = 0x02 in EwokOS WireModifiers)
+    send_event(&mut input, "c", None, WireModifiers(0x02));
+
+    let payload = written.lock().unwrap().concat();
+    assert_eq!(
+        payload, "pwd\x7fd\r\x1b[A\x03",
+        "expected exact VT key sequence with zero duplicate chars, got: {payload:?}"
+    );
+
+    // Multi-tab history preservation regression test:
+    // Click '+' to open Tab 2, send output to Tab 2, then click Tab 1 ('apps')
+    // and verify Tab 1's previous history is still 100% visible!
+    let click_label = |input: &mut InputController,
+                       frame: &nsh_platform_ewokos::PaintedFrame,
+                       label: &str,
+                       engine: &mut LocalEngine<EwokTextEngine>| {
+        let (cx, cy) = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                nsh_platform_ewokos::DrawCmd::Text { x, y, w, h, text, .. }
+                    if text.trim() == label =>
+                {
+                    Some((*x + *w / 2, *y + *h / 2))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected clickable label '{label}' in frame"));
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(
+                &mut t,
+                &control,
+                PointerAction::Down,
+                cx,
+                cy,
+                0,
+                WireModifiers(0),
+            );
+            input.handle_pointer(
+                &mut t,
+                &control,
+                PointerAction::Up,
+                cx,
+                cy,
+                0,
+                WireModifiers(0),
+            );
+        }
+        pump_with_actions(&tree, &control, engine);
+    };
+
+    click_label(&mut input, &frame, "+", &mut engine);
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        pump_with_actions(&tree, &control, &mut engine);
+        if spawned.lock().unwrap().len() >= 2 {
+            break;
+        }
+    }
+    assert!(
+        spawned.lock().unwrap().len() >= 2,
+        "clicking '+' must spawn a second independent terminal session"
+    );
+    let _ = host.send(
+        "ewok.term.data",
+        json!({ "sid": 2, "data": "\x1b[4m[/dev/term42]:/dev$\x1b[0m TAB2_MARKER\r\n" }),
+    );
+    pump_with_actions(&tree, &control, &mut engine);
+
+    let frame_tab2 = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (860.0, 540.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let tab2_text = all_texts(&frame_tab2).join(" ");
+    assert!(
+        tab2_text.contains("TAB2_MARKER"),
+        "Tab 2 should display its own output, got: {tab2_text:?}"
+    );
+
+    // Now switch BACK to Tab 1 (whose title updated to 'apps') and verify its
+    // full original session output is still rendered intact!
+    click_label(&mut input, &frame_tab2, "apps", &mut engine);
+    let frame_back_tab1 = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (860.0, 540.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let back_tab1_text = all_texts(&frame_back_tab1).join(" ");
+    assert!(
+        back_tab1_text.contains("ewok@EwokOS apps %") && back_tab1_text.contains("bin"),
+        "switching back to history Tab 1 must preserve its entire screen buffer, got: {back_tab1_text:?}"
+    );
+
+    // Regression test for EwokOS `/bin/clear`: it writes bare `\x1b[2J` without
+    // `\x1b[H`. After several lines of output + `\x1b[2J` + new prompt, the
+    // prompt must sit at the very top row (same y as row 0), NOT stay at the old row!
+    let top_row_y = frame_back_tab1
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            nsh_platform_ewokos::DrawCmd::Text { y, text, .. }
+                if text.contains("ewok@EwokOS") =>
+            {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .min()
+        .expect("expected initial prompt row y on Tab 1");
+
+    let _ = host.send(
+        "ewok.term.data",
+        json!({
+            "sid": 1,
+            "data": "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\n\x1b[2J\x1b[4m[/dev/term41]:/$\x1b[0m "
+        }),
+    );
+    pump_with_actions(&tree, &control, &mut engine);
+
+    let frame_after_clear = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (860.0, 540.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let cleared_text = all_texts(&frame_after_clear).join(" ");
+    assert!(
+        !cleared_text.contains("l1") && !cleared_text.contains("l8"),
+        "bare CSI 2J from /bin/clear must erase previous screen lines, got: {cleared_text:?}"
+    );
+    let cleared_prompt_y = frame_after_clear
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            nsh_platform_ewokos::DrawCmd::Text { y, text, .. }
+                if text.contains("ewok@EwokOS / %") =>
+            {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .min()
+        .expect("expected prompt 'ewok@EwokOS / %' after clear");
+    assert!(
+        (cleared_prompt_y - top_row_y).abs() <= 2,
+        "after /bin/clear (\\x1b[2J), prompt must return to top row (y={top_row_y}), got y={cleared_prompt_y}"
+    );
+}
+
+#[test]
+fn virtual_keyboard_control_center_toggle_topmost_and_adaptive_layouts() {
+    use nsh_core::desktop::DesktopCommand;
+    use nsh_engine::HostChannel;
+    use serde_json::json;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/desktop/App.tsx");
+    let built_desk = bundle_app_with_shared(&entry).expect("bundle apps/desktop/App.tsx");
+
+    let text_engine = EwokTextEngine::new(None);
+    let viewport = Size::new(Points(1280.0), Points(800.0));
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+
+    let injected_keys: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let injected_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let kb_insets: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let host = HostChannel::new();
+    let keys_cl = injected_keys.clone();
+    host.handle("ewok.input.key", move |call| {
+        keys_cl.lock().unwrap().push(call.data().clone());
+        call.resolve(json!({ "ok": true, "rc": 0 }));
+    });
+    let texts_cl = injected_texts.clone();
+    host.handle("ewok.input.text", move |call| {
+        if let Some(s) = call.data().get("text").and_then(|v| v.as_str()) {
+            texts_cl.lock().unwrap().push(s.to_string());
+        }
+        call.resolve(json!({ "ok": true, "rc": 0 }));
+    });
+    let insets_cl = kb_insets.clone();
+    host.handle("ewok.display.setInsets", move |call| {
+        if let Some(kh) = call.data().get("keyboardHeight").and_then(|v| v.as_f64()) {
+            insets_cl.lock().unwrap().push(kh);
+        }
+        call.resolve(json!({ "ok": true }));
+    });
+    host.handle("ewok.display.info", |call| {
+        call.resolve(json!({
+            "width": 1280, "height": 800, "scale": 2.0, "shape": "rect", "radius": 0,
+            "safe": { "x": 0, "y": 0, "width": 1280, "height": 800 }
+        }));
+    });
+    host.handle("ewok.wm.setPolicy", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.wm.subscribe", |call| call.resolve(json!({ "windows": [] })));
+    host.handle("ewok.apps.list", |call| call.resolve(json!({ "ok": true, "apps": [] })));
+    host.handle("ewok.gpu.info", |call| call.resolve(json!({ "fps": 60 })));
+    host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.window.background", |call| call.resolve(serde_json::Value::Null));
+    host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.window.setTransform", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.window.startMove", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.settings.broadcast", |call| call.resolve(json!({ "ok": true })));
+
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/desktop/nsh.json"))
+        .expect("read apps/desktop/nsh.json");
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse apps/desktop/nsh.json");
+    let (caps, dropped) = nsh_core::access::Capabilities::from_json_lenient(
+        manifest_json.get("capabilities").expect("capabilities block"),
+    )
+    .expect("parse desktop capabilities");
+    assert!(dropped.is_empty(), "desktop capabilities must have no dropped keys: {dropped:?}");
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built_desk).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(1280, 800, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink)
+        .expect("start desktop shell for virtual keyboard test");
+    let control = engine.control();
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 1280, "height": 800, "scale": 2.0, "shape": "rect", "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 1280, "height": 800 }
+            }
+        }),
+    );
+    for _ in 0..8 {
+        settle(&tree, &control, &mut engine);
+    }
+
+    let mut win_roots: std::collections::HashMap<String, (nsh_core::NodeId, Size<Points>)> =
+        std::collections::HashMap::new();
+    let mut kb_surface_spec: Option<serde_json::Value> = None;
+    let drain_win_cmds = |tree: &Arc<Mutex<ViewTree>>,
+                          control: &nsh_engine::EngineControl,
+                          engine: &mut LocalEngine<EwokTextEngine>,
+                          win_roots: &mut std::collections::HashMap<String, (nsh_core::NodeId, Size<Points>)>,
+                          kb_surface_spec: &mut Option<serde_json::Value>| {
+        let mut opened = Vec::new();
+        {
+            let mut t = tree.lock().unwrap();
+            for (root, cmd) in std::mem::take(&mut t.window_commands) {
+                if let DesktopCommand::OpenWindow(o) = cmd {
+                    let id = o.options.id.clone();
+                    let sz = o
+                        .options
+                        .default_size
+                        .unwrap_or(Size::new(Points(1280.0), Points(32.0)));
+                    if id == "virtual-keyboard" {
+                        let surf = nsh_platform_ewokos::windows::Surface::open(
+                            99,
+                            root,
+                            &o,
+                            Some((1280, 800)),
+                            (sz.width.0.round() as u32, sz.height.0.round() as u32),
+                        );
+                        *kb_surface_spec = Some(surf.spec());
+                    }
+                    win_roots.insert(id, (root, sz));
+                    opened.push((root, sz));
+                }
+            }
+        }
+        for (root, sz) in opened {
+            control.set_root_size(root, sz, EdgeInsets::default());
+        }
+        for _ in 0..4 {
+            settle(tree, control, engine);
+        }
+    };
+    drain_win_cmds(&tree, &control, &mut engine, &mut win_roots, &mut kb_surface_spec);
+
+    let find_a11y_center = |tree: &Arc<Mutex<ViewTree>>,
+                            root: nsh_core::NodeId,
+                            needle: &str|
+     -> Option<(i32, i32)> {
+        let t = tree.lock().unwrap();
+        fn walk(
+            t: &ViewTree,
+            id: nsh_core::NodeId,
+            ox: f32,
+            oy: f32,
+            needle: &str,
+        ) -> Option<(i32, i32)> {
+            let node = t.nodes.get(&id)?;
+            let fx = ox + node.frame.origin.x.0;
+            let fy = oy + node.frame.origin.y.0;
+            if node
+                .props
+                .accessibility
+                .label
+                .as_deref()
+                .is_some_and(|l| l == needle || (needle.len() > 5 && l.contains(needle)))
+                && node.frame.size.width.0 > 1.0
+                && node.frame.size.height.0 > 1.0
+            {
+                let cx = (fx + node.frame.size.width.0 * 0.5).round() as i32;
+                let cy = (fy + node.frame.size.height.0 * 0.5).round() as i32;
+                return Some((cx, cy));
+            }
+            for &child in &node.children {
+                if let Some(hit) = walk(t, child, fx, fy, needle) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        walk(&t, root, 0.0, 0.0, needle)
+    };
+
+    let click_accessible = |root: nsh_core::NodeId,
+                            needle: &str,
+                            engine: &mut LocalEngine<EwokTextEngine>| {
+        let (cx, cy) = find_a11y_center(&tree, root, needle)
+            .unwrap_or_else(|| panic!("expected accessible node '{needle}' under root {root:?}"));
+        let mut input = InputController::new();
+        input.set_root(root);
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(
+                &mut t,
+                &control,
+                PointerAction::Down,
+                cx,
+                cy,
+                1,
+                WireModifiers::default(),
+            );
+            input.handle_pointer(
+                &mut t,
+                &control,
+                PointerAction::Up,
+                cx,
+                cy,
+                1,
+                WireModifiers::default(),
+            );
+        }
+        for _ in 0..4 {
+            settle(&tree, &control, engine);
+        }
+    };
+
+    // 1. Click Control Center glyph in MenuBar -> opens control-center popup
+    let (menubar_root, _) = *win_roots.get("menubar").expect("menubar window root");
+    click_accessible(menubar_root, "Control Center", &mut engine);
+    drain_win_cmds(&tree, &control, &mut engine, &mut win_roots, &mut kb_surface_spec);
+    let (cc_root, _) = *win_roots.get("control-center").expect("control-center window root");
+
+    // 2. Click Virtual Keyboard toggle inside Control Center -> opens virtual-keyboard on highest layer!
+    click_accessible(cc_root, "Virtual Keyboard", &mut engine);
+    drain_win_cmds(&tree, &control, &mut engine, &mut win_roots, &mut kb_surface_spec);
+    let (kb_root, _) = *win_roots
+        .get("virtual-keyboard")
+        .expect("virtual-keyboard window root must open");
+
+    let spec = kb_surface_spec
+        .as_ref()
+        .expect("virtual-keyboard surface spec must be captured");
+    assert_eq!(spec["role"], "overlay", "keyboard must use highest overlay layer (Layer 5)");
+    assert_eq!(spec["input"], true, "keyboard overlay must accept pointer/touch input");
+    assert_eq!(spec["focusable"], false, "keyboard must NEVER steal keyboard focus");
+
+    // Verify widescreen 1280x800 uses ipados-wide 5-row layout (number row + Tab + Float toggle)
+    assert!(
+        find_a11y_center(&tree, kb_root, "Key `").is_some()
+            && find_a11y_center(&tree, kb_root, "Key Tab").is_some()
+            && find_a11y_center(&tree, kb_root, "Float Keyboard").is_some(),
+        "1280px display must render 5-row ipados-wide layout with number row, Tab, and Float toggle"
+    );
+
+    // 3. Tap 'a', Shift + 'b' (one-shot uppercase), Ctrl + 'c' (shortcut), and Emoji
+    click_accessible(kb_root, "Key a", &mut engine);
+    click_accessible(kb_root, "Key Shift", &mut engine);
+    click_accessible(kb_root, "Key b", &mut engine);
+    click_accessible(kb_root, "Key Control", &mut engine);
+    click_accessible(kb_root, "Key c", &mut engine);
+    click_accessible(kb_root, "Key Emoji", &mut engine);
+    click_accessible(kb_root, "Emoji 😀", &mut engine);
+    click_accessible(kb_root, "Back to ABC", &mut engine);
+
+    {
+        let keys = injected_keys.lock().unwrap();
+        assert!(
+            keys.iter().any(|k| k["keycode"] == 0x04 && k["ascii"] == ('a' as u32)),
+            "tapping 'a' must inject HID_A + ascii 'a'; got {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k["keycode"] == 0x05 && k["ascii"] == ('B' as u32)),
+            "Shift + 'b' must inject HID_B + uppercase 'B'; got {keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .any(|k| k["keycode"] == 0x06 && k["modifiers"] == 2 && k["ascii"] == 0),
+            "Ctrl + 'c' must inject HID_C with MOD_CTRL and ascii=0; got {keys:?}"
+        );
+    }
+    {
+        let texts = injected_texts.lock().unwrap();
+        assert!(
+            texts.iter().any(|s| s == "😀"),
+            "Emoji tap must commit UTF-8 via ewok.input.text; got {texts:?}"
+        );
+    }
+
+    // 3b. Toggle iPadOS Floating Mini Keyboard on widescreen -> drag handle appears & inset clears to 0
+    click_accessible(kb_root, "Float Keyboard", &mut engine);
+    control.set_root_size(kb_root, Size::new(Points(352.0), Points(282.0)), EdgeInsets::default());
+    for _ in 0..4 {
+        settle(&tree, &control, &mut engine);
+    }
+    assert!(
+        find_a11y_center(&tree, kb_root, "Drag Floating Keyboard").is_some()
+            && find_a11y_center(&tree, kb_root, "Key Numbers 123").is_some(),
+        "Floating mode must render compact iPadOS mini keyboard with drag handle"
+    );
+    assert_eq!(
+        kb_insets.lock().unwrap().last().copied(),
+        Some(0.0),
+        "Floating mini keyboard must not reserve full-width bottom inset"
+    );
+
+    // 4. Adaptive narrow iPhone portrait mode (390x844) -> switches cleanly to ios-compact!
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 390, "height": 844, "scale": 3.0, "shape": "rect", "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 390, "height": 844 }
+            }
+        }),
+    );
+    control.set_root_size(kb_root, Size::new(Points(390.0), Points(292.0)), EdgeInsets::default());
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+    assert!(
+        find_a11y_center(&tree, kb_root, "Dismiss Keyboard").is_some()
+            && find_a11y_center(&tree, kb_root, "Switch Emoji").is_some()
+            && find_a11y_center(&tree, kb_root, "Key Numbers 123").is_some()
+            && find_a11y_center(&tree, kb_root, "Key Tab").is_none()
+            && find_a11y_center(&tree, kb_root, "Float Keyboard").is_none(),
+        "390px iPhone portrait display must adapt to authentic 4-row ios-compact iOS keyboard with bottom chin"
+    );
+
+    // 4b. EwokOS iPhone Air Portrait preset (1260x2736 @2x -> 630x1368 pt) also uses ios-compact!
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 630, "height": 1368, "scale": 2.0, "shape": "rect", "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 630, "height": 1368 }
+            }
+        }),
+    );
+    control.set_root_size(kb_root, Size::new(Points(630.0), Points(368.0)), EdgeInsets::default());
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+    assert!(
+        find_a11y_center(&tree, kb_root, "Dismiss Keyboard").is_some()
+            && find_a11y_center(&tree, kb_root, "Key Tab").is_none()
+            && find_a11y_center(&tree, kb_root, "Float Keyboard").is_none(),
+        "630x1368 iPhone Air Portrait display must also select authentic ios-compact iOS keyboard"
+    );
+
+    // 5. Adaptive tablet portrait mode (768x1024) -> switches cleanly to ipados-regular!
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 768, "height": 1024, "scale": 2.0, "shape": "rect", "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 768, "height": 1024 }
+            }
+        }),
+    );
+    control.set_root_size(kb_root, Size::new(Points(768.0), Points(278.0)), EdgeInsets::default());
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+    assert!(
+        find_a11y_center(&tree, kb_root, "Key Tab").is_some()
+            && find_a11y_center(&tree, kb_root, "Float Keyboard").is_some()
+            && find_a11y_center(&tree, kb_root, "Key `").is_none(),
+        "768px tablet portrait display must adapt to 4-row ipados-regular keyboard (Tab + Float, no 5th number row)"
+    );
+
+    // 6. Dismiss closes keyboard and clears keyboard inset back to 0
+    click_accessible(kb_root, "Close Keyboard", &mut engine);
+    {
+        let insets = kb_insets.lock().unwrap();
+        assert!(
+            insets.iter().any(|&h| h > 200.0) && insets.last().copied() == Some(0.0),
+            "opening/closing keyboard must publish non-zero inset then reset to 0; got {insets:?}"
+        );
+    }
+}

@@ -284,6 +284,19 @@ static void test_scale_rotation_and_wm_policy(void) {
      * reclaims the full bottom edge below the mobile status bar, and a small
      * floating AssistiveTouch panel dragged across the vertical midpoint does
      * not reserve a side strut. */
+    /* 4. Interactive top-most overlay (e.g. virtual keyboard) on Layer 5:
+     *    NOTIFICATION preserves POSITION_FIXED when requested, ALWAYS keeps
+     *    NO_FOCUS so tapping keys never steals focus, and strictly outranks POPUP. */
+    uint32_t kb_flags = desk_policy_effective_flags(
+            &pol, DESK_WIN_TYPE_NOTIFICATION,
+            DESK_WIN_FLAG_POSITION_FIXED | DESK_WIN_FLAG_SKIP_TASKBAR);
+    CHECK((kb_flags & DESK_WIN_FLAG_POSITION_FIXED) != 0u);
+    CHECK((kb_flags & DESK_WIN_FLAG_NO_FOCUS) != 0u);
+    CHECK((kb_flags & DESK_WIN_FLAG_NO_INPUT) == 0u);
+    CHECK((kb_flags & DESK_WIN_FLAG_DECORATED) == 0u);
+    CHECK(desk_win_layer_of(DESK_WIN_TYPE_NOTIFICATION) >
+          desk_win_layer_of(DESK_WIN_TYPE_POPUP));
+
     desk_rect_t pad = { 0, 0, 2752, 2064 };
     desk_panel_strut_t mobile_with_dock[3] = {
         { DESK_EDGE_NONE, 0, 0, 0, 2752, 68 },          /* mobile status bar */

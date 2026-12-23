@@ -63,8 +63,9 @@ void* ewok_desk_connect_ex(const char* dev_path, uint32_t flags) {
 }
 
 void* ewok_desk_connect(const char* dev_path) {
-    uint32_t flags = DESK_CONN_FLAG_SHELL | DESK_CONN_FLAG_CAPTURE |
-                     DESK_CONN_FLAG_INPUT_INJECT | DESK_CONN_FLAG_WANT_TOUCH;
+    uint32_t flags = DESK_CONN_FLAG_SHELL | DESK_CONN_FLAG_IME |
+                     DESK_CONN_FLAG_CAPTURE | DESK_CONN_FLAG_INPUT_INJECT |
+                     DESK_CONN_FLAG_WANT_TOUCH;
     return ewok_desk_connect_ex(dev_path, flags);
 }
 
@@ -177,6 +178,19 @@ int32_t ewok_desk_gesture_grab(void* conn, uint32_t kind, uint32_t fingers, uint
 int32_t ewok_desk_gesture_ungrab(void* conn, uint32_t grab_id) {
     if (conn == NULL) return -1;
     return desk_gesture_grab((desk_conn_t*)conn, 0u, 0u, false, grab_id);
+}
+
+int32_t ewok_desk_inject_key(void* conn, uint32_t keycode, uint32_t pressed,
+                             uint32_t modifiers, uint32_t ascii) {
+    if (conn == NULL) return -1;
+    return desk_inject_input((desk_conn_t*)conn, DESK_INJECT_KEY, 0u,
+                             (int32_t)keycode, pressed ? 1 : 0,
+                             (int32_t)modifiers, (int32_t)ascii);
+}
+
+int32_t ewok_desk_ime_commit(void* conn, int32_t win_id, const uint8_t* utf8, uint32_t len) {
+    if (conn == NULL || utf8 == NULL || len == 0) return -1;
+    return desk_ime_commit((desk_conn_t*)conn, win_id, (const char*)utf8, len);
 }
 
 typedef struct {

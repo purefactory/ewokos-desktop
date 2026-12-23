@@ -24,6 +24,8 @@ export interface ControlShadeProps {
   open: () => boolean;
   width: () => number;
   height?: () => number;
+  keyboardOpen?: () => boolean;
+  onToggleKeyboard?: () => void;
   onClose: () => void;
   onLaunchApp: (app: AppEntry) => void;
 }
@@ -157,6 +159,12 @@ const iconNightShift = (c: string) =>
 
 const iconActivity = (c: string) =>
   svgUri(`<path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>`, c);
+
+const iconKeyboard = (c: string) =>
+  svgUri(
+    `<rect x="2.5" y="5.5" width="19" height="13" rx="2.4"/><path d="M6 9.5h1.5M10 9.5h1.5M14 9.5h1.5M17.5 9.5h.5M6 12.8h1.5M10 12.8h1.5M14 12.8h1.5M17.5 12.8h.5M7.5 16h9"/>`,
+    c,
+  );
 
 const iconSettings = (c: string) =>
   svgUri(
@@ -925,8 +933,8 @@ export function ControlShade(props: ControlShadeProps) {
           </View>
         </View>
 
-        {/* Row 3: 4 iPadOS Bottom Utility Tiles */}
-        <View style={{ flexDirection: "row", gap: 12, height: 64 }}>
+        {/* Row 3: 5 iPadOS Bottom Utility Tiles (Rotate, Night Shift, Virtual Keyboard, Activity, Settings) */}
+        <View style={{ flexDirection: "row", gap: 10, height: 64 }}>
           <View
             accessible={true}
             role="button"
@@ -942,7 +950,7 @@ export function ControlShade(props: ControlShadeProps) {
             }}
             onPress={rotateDisplay}
           >
-            <Image src={iconRotateDisplay(fg())} style={{ width: 23, height: 23 }} />
+            <Image src={iconRotateDisplay(fg())} style={{ width: 22, height: 22 }} />
           </View>
 
           <View
@@ -961,6 +969,32 @@ export function ControlShade(props: ControlShadeProps) {
           >
             <Image
               src={iconNightShift(nightShiftOn() ? (isPixel() ? "#021006" : "#FF9F0A") : fg())}
+              style={{ width: 22, height: 22 }}
+            />
+          </View>
+
+          <View
+            accessible={true}
+            role="button"
+            accessibilityLabel="Virtual Keyboard"
+            style={{
+              flex: 1,
+              height: 64,
+              borderRadius: 18,
+              backgroundColor: props.keyboardOpen?.() ? activeTileBg() : moduleBg(),
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+            onPress={() => {
+              const willOpen = !(props.keyboardOpen?.() ?? false);
+              props.onToggleKeyboard?.();
+              if (willOpen) props.onClose();
+            }}
+          >
+            <Image
+              src={iconKeyboard(
+                props.keyboardOpen?.() ? (isPixel() ? "#021006" : "#0A84FF") : fg(),
+              )}
               style={{ width: 23, height: 23 }}
             />
           </View>
@@ -983,7 +1017,7 @@ export function ControlShade(props: ControlShadeProps) {
               else props.onClose();
             }}
           >
-            <Image src={iconActivity(fg())} style={{ width: 23, height: 23 }} />
+            <Image src={iconActivity(fg())} style={{ width: 22, height: 22 }} />
           </View>
 
           <View
@@ -1004,7 +1038,7 @@ export function ControlShade(props: ControlShadeProps) {
               else props.onClose();
             }}
           >
-            <Image src={iconSettings(fg())} style={{ width: 23, height: 23 }} />
+            <Image src={iconSettings(fg())} style={{ width: 22, height: 22 }} />
           </View>
         </View>
       </View>

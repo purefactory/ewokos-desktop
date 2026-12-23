@@ -140,6 +140,9 @@ mount(App);
 /// C entry point invoked by `runtime/ewok_abi/main_entry.c`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_int {
+    std::panic::set_hook(Box::new(|info| {
+        klog_line(&format!("nsh: PANIC (pid={}): {info}", std::process::id()));
+    }));
     let mut args = Vec::new();
     for i in 0..argc.max(0) as usize {
         if !argv.is_null() {

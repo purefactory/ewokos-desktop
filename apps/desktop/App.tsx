@@ -11,9 +11,11 @@ import { effect, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { About } from "./About";
 import { type DockItem, loadConfig, matches, type ShellConfig } from "./config";
+import { ControlCenter } from "./ControlCenter";
 import { Desktop, DESKTOP_WINDOW } from "./Desktop";
 import { Dock, windowOf } from "./Dock";
 import { MenuBar } from "./MenuBar";
+import { VirtualKeyboard } from "./shared/keyboard";
 import { wallpaperIdForPath, wallpaperImageFor } from "./shared/wallpapers";
 import {
   connect,
@@ -25,6 +27,7 @@ import {
   type Rect,
   setBackground,
   setDisplayInsets,
+  tokens,
   windows,
   wm,
 } from "./system";
@@ -40,6 +43,9 @@ void wm.setPolicy({
 
 const config = signal<ShellConfig | null>(null);
 const about = signal(false);
+const controlCenterOpen = signal(false);
+const keyboardOpen = signal(false);
+let controlCenterDismissedAt = 0;
 let loading = false;
 
 effect(() => {
@@ -127,15 +133,52 @@ function openAbout() {
 /** The display minus what nothing should cover (a cutout, a round edge). */
 const area = (): Rect => display()!.safe;
 
+function toggleControlCenter() {
+  if (Date.now() - controlCenterDismissedAt < 350) {
+    controlCenterDismissedAt = 0;
+    return;
+  }
+  controlCenterOpen.set(!controlCenterOpen());
+}
+
+function closeControlCenter(byDismiss = false) {
+  if (!controlCenterOpen()) return;
+  if (byDismiss) controlCenterDismissedAt = Date.now();
+  controlCenterOpen.set(false);
+}
+
 // The root declares a window from the first render (About, closed), so the
 // app has no implicit main window: every window is one of these.
 function Shell() {
   return (
     <>
       <About open={about()} onOpenChange={about.set} />
+      <ControlCenter
+        open={controlCenterOpen}
+        area={() => display()?.safe ?? { x: 0, y: 0, width: 1024, height: 768 }}
+        dock={config()?.dock ?? []}
+        keyboardOpen={keyboardOpen}
+        onToggleKeyboard={() => keyboardOpen.set(!keyboardOpen())}
+        onLaunch={openItem}
+        onClose={closeControlCenter}
+      />
+      <VirtualKeyboard
+        open={keyboardOpen}
+        displayWidth={() => display()?.width ?? 1024}
+        displayHeight={() => display()?.height ?? 768}
+        tokens={tokens}
+        onClose={() => keyboardOpen.set(false)}
+      />
       <If when={display() !== null && config() !== null}>
         <Desktop display={display()!} config={config()!} />
-        <MenuBar area={area()} dock={config()!.dock} onLaunch={openItem} onAbout={openAbout} />
+        <MenuBar
+          area={area()}
+          dock={config()!.dock}
+          onLaunch={openItem}
+          onAbout={openAbout}
+          controlCenterOpen={controlCenterOpen}
+          onToggleControlCenter={toggleControlCenter}
+        />
         <Dock area={area()} items={config()!.dock} onLaunch={launchItem} />
       </If>
     </>

@@ -828,8 +828,14 @@ impl<'a> PaintCtx<'a> {
             self.paint_node(child_id, child_ox, child_oy, opacity, child_clip);
         }
 
-        // 6. Scrollbar thumb overlay for Scroll views.
-        if node.kind == ViewKind::Scroll && node.scroll.scrollbar_visible && w > 8 && h > 8 {
+        // 6. macOS-style overlay scrollbar thumb (hidden by default at rest,
+        //    shown only while actively scrolled by the user).
+        if node.kind == ViewKind::Scroll
+            && node.scroll.scrollbar_visible
+            && node.scroll.scrollbar_hide_at.is_some()
+            && w > 8
+            && h > 8
+        {
             self.paint_scrollbar(node, x, y, w, h, opacity);
         }
 

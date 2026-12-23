@@ -2376,6 +2376,7 @@ dependencies = [
  "nsh-js",
  "nsh-platform-ewokos",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

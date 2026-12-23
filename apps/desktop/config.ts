@@ -55,6 +55,7 @@ export const DEFAULT_CONFIG: ShellConfig = {
   desktop: { title: "EwokOS", subtitle: "A long time ago in a galaxy far, far away…" },
   dock: [
     nshApp("finder", "Finder", "/apps/finder"),
+    nshApp("terminal", "Terminal", "/apps/terminal"),
     nshApp("hello", "Hello", "/apps/hello"),
     {
       id: "taskmgr",

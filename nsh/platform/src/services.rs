@@ -48,6 +48,8 @@ pub const SERVICES: &[&str] = &[
     "display.setInsets",
     "gesture.grab",
     "gesture.ungrab",
+    "input.key",
+    "input.text",
     "theme.get",
     "theme.set",
     "window.background",
@@ -71,6 +73,10 @@ pub const SERVICES: &[&str] = &[
     "state.save",
     "state.load",
     "lifecycle.setKeepAlive",
+    "term.spawn",
+    "term.write",
+    "term.resize",
+    "term.close",
 ];
 
 /// A service call from the app, waiting for the runtime loop.

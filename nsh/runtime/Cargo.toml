@@ -15,8 +15,8 @@ default = ["profile-slim"]
 # Because `/bin/nsh --zygote` shares `.text`/`.rodata`/`.data.rel.ro` COW across
 # `--shell` and every isolated per-app child process, enabling extra features
 # costs only 1x physical RAM regardless of how many NSH processes run.
-profile-slim = ["tsx", "svg"]
-profile-dev = ["profile-slim", "editor", "highlight", "term", "plot"]
+profile-slim = ["tsx", "svg", "term"]
+profile-dev = ["profile-slim", "editor", "highlight", "plot"]
 profile-full = ["profile-dev", "rich-editor", "emoji-picker", "math", "zlib", "crypto"]
 
 # Individual composable NSH capabilities:
@@ -46,6 +46,7 @@ nsh-js = { workspace = true, default-features = false }
 nsh-bundler = { workspace = true, default-features = false, optional = true }
 crossbeam-channel.workspace = true
 serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

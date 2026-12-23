@@ -5,6 +5,7 @@
   "dock": {
     "items": [
       { "id": "finder", "label": "Finder", "app": "/bin/nsh", "args": ["--app-id", "finder", "/apps/finder"], "appId": "finder" },
+      { "id": "terminal", "label": "Terminal", "icon": "terminal", "app": "/bin/nsh", "args": ["--app-id", "terminal", "/apps/terminal"], "appId": "terminal" },
       { "id": "music", "label": "Music", "icon": "music", "app": "/bin/nsh", "args": ["--app-id", "music", "/apps/music"], "appId": "music" },
       { "id": "video", "label": "Video", "icon": "video", "app": "/bin/nsh", "args": ["--app-id", "video", "/apps/video"], "appId": "video" },
       { "id": "studio3d", "label": "Studio 3D", "icon": "studio3d", "app": "/bin/nsh", "args": ["--app-id", "studio3d", "/apps/studio3d"], "appId": "studio3d" },

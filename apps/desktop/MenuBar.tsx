@@ -70,6 +70,8 @@ export function MenuBar(props: {
   dock: DockItem[];
   onLaunch: (item: DockItem) => void;
   onAbout: () => void;
+  controlCenterOpen?: () => boolean;
+  onToggleControlCenter?: () => void;
 }) {
   const clock = useClock();
   const fps = useDesktopFps();
@@ -350,10 +352,36 @@ export function MenuBar(props: {
               src={barColors().isPixel ? GLYPHS_GREEN.search : barColors().isLight ? GLYPHS_DARK.search : GLYPHS.search}
               style={{ width: b.glyph, height: b.glyph }}
             />
-            <Image
-              src={barColors().isPixel ? GLYPHS_GREEN.controls : barColors().isLight ? GLYPHS_DARK.controls : GLYPHS.controls}
-              style={{ width: b.glyph, height: b.glyph }}
-            />
+            <View
+              accessible={true}
+              role="button"
+              accessibilityLabel="Control Center"
+              onPressDown={() => {
+                opened.set(null);
+                props.onToggleControlCenter?.();
+              }}
+              onMouseEnter={() => hoveredId.set("control-center")}
+              onMouseLeave={() => {
+                if (hoveredId() === "control-center") hoveredId.set(null);
+              }}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 3,
+                borderRadius: b.titleRadius,
+                backgroundColor: props.controlCenterOpen?.()
+                  ? barColors().titleOpen
+                  : hoveredId() === "control-center"
+                    ? barColors().titleHover
+                    : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Image
+                src={barColors().isPixel ? GLYPHS_GREEN.controls : barColors().isLight ? GLYPHS_DARK.controls : GLYPHS.controls}
+                style={{ width: b.glyph, height: b.glyph }}
+              />
+            </View>
             <Text style={{ fontSize: b.fontSize, color: barColors().text }}>{clock()}</Text>
           </View>
         </View>

@@ -4,10 +4,11 @@
 use std::time::Instant;
 
 use nsh_core::{
-    ContextMenuEvent, EventKind, EventPayload, KeyEvent, MouseButton, MouseEvent, NodeId, Point,
-    PointerEvents, PointerType, Points, PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
-    ViewKind, WheelDelta, WheelEvent,
+    ContextMenuEvent, EventKind, EventPayload, KeyEvent, MouseButton, MouseEvent, NodeId,
+    PasteBehavior, PasteEvent, PayloadValue, Point, PointerEvents, PointerType, Points, PressEvent,
+    ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind, WheelDelta, WheelEvent,
     element::SharedString,
+    keymap::{Key as KeymapKey, KeyFocus, KeyMatch, Keystroke},
     platform::InputModality,
     tailwind::state as tw_state,
 };
@@ -83,6 +84,8 @@ pub struct InputController {
     last_down_interactive: bool,
     /// Currently active multi-touch contacts (in surface coordinates).
     touches: Vec<ActiveTouch>,
+    /// Key code currently held down (for keymap auto-repeat detection).
+    held_key: Option<String>,
 }
 
 impl Default for InputController {
@@ -107,6 +110,7 @@ impl InputController {
             pending_clipboard: None,
             last_down_interactive: false,
             touches: Vec::new(),
+            held_key: None,
         }
     }
 
@@ -219,6 +223,7 @@ impl InputController {
                                 snode.scroll.offset.y =
                                     Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
                             }
+                            snode.scroll.note_user_scroll();
                             let offset = snode.scroll.offset;
                             let applied = snode.scroll.applied;
                             tree.mark_root_dirty(self.root);
@@ -497,6 +502,7 @@ impl InputController {
                     } else {
                         snode.scroll.offset.y = Points((snode.scroll.offset.y.0 + dy as f32).clamp(0.0, max_y));
                     }
+                    snode.scroll.note_user_scroll();
                     let offset = snode.scroll.offset;
                     let applied = snode.scroll.applied;
                     tree.mark_root_dirty(self.root);
@@ -667,6 +673,7 @@ impl InputController {
                         snode.scroll.offset.y =
                             Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
                     }
+                    snode.scroll.note_user_scroll();
                     let offset = snode.scroll.offset;
                     let applied = snode.scroll.applied;
                     tree.mark_root_dirty(self.root);
@@ -849,7 +856,69 @@ impl InputController {
         }
 
         if !is_down {
+            if self.held_key.as_deref() == Some(code) {
+                self.held_key = None;
+            }
             return;
+        }
+
+        // Application keymap (`nsh/keymap`, used by `<Terminal>`, shortcuts, etc.):
+        // matched before Tab focus cycling, `<Input>` editing, and button activation.
+        let editing = tree
+            .focused
+            .and_then(|fid| tree.nodes.get(&fid))
+            .is_some_and(|n| n.kind == ViewKind::Input);
+        let control_focused = !editing
+            && tree
+                .focused
+                .and_then(|fid| tree.nodes.get(&fid))
+                .is_some_and(|n| n.events.contains(EventKind::Press));
+        let is_repeat = if is_modifier_key(code) || code.is_empty() {
+            false
+        } else {
+            let repeated = self.held_key.as_deref() == Some(code);
+            if !repeated {
+                self.held_key = Some(code.to_owned());
+            }
+            repeated
+        };
+
+        if let Some(table) = tree.keymap.clone() {
+            let mut kfocus = KeyFocus::default();
+            kfocus.editing = editing;
+            kfocus.control = control_focused;
+            let found = match keymap_keystroke(code, nsh_mods) {
+                Some(stroke) => table.find_with(self.root, stroke, kfocus, is_repeat),
+                None => KeyMatch::None,
+            };
+            if let Some(id) = found.fired() {
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(PayloadValue::Number(id as f64)),
+                );
+            }
+            if found != KeyMatch::None {
+                if found.consumed() {
+                    return;
+                }
+            } else if table.takes_typed()
+                && let Some(t) = text
+                && !t.is_empty()
+            {
+                match table.find_typed(self.root, t, nsh_mods, kfocus, is_repeat, false) {
+                    KeyMatch::Fire(id) => {
+                        control.dispatch_event(
+                            ROOT_ID,
+                            EventKind::KeyCommand,
+                            nsh_core::keymap::typed_payload(id, t),
+                        );
+                        return;
+                    }
+                    KeyMatch::Held => return,
+                    KeyMatch::None | KeyMatch::Notify(_) => {}
+                }
+            }
         }
 
         // Tab / Shift+Tab focus cycling.
@@ -904,6 +973,7 @@ impl InputController {
         focused: bool,
     ) {
         if !focused {
+            self.held_key = None;
             self.update_hover(tree, control, None, self.last_pos, Default::default());
             if let Some((pid, _)) = self.pressed.take() {
                 set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
@@ -970,6 +1040,21 @@ impl InputController {
             }
             // Paste: Ctrl+V / Cmd+V.
             "v" | "V" if primary && !mods.alt => {
+                let paste_report = node
+                    .input
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.paste_behavior == PasteBehavior::Report);
+                if paste_report && node.events.contains(EventKind::Paste) {
+                    if !self.clipboard.is_empty() {
+                        control.dispatch_event(
+                            fid,
+                            EventKind::Paste,
+                            EventPayload::Paste(Box::new(PasteEvent::new(self.clipboard.clone()))),
+                        );
+                    }
+                    return;
+                }
                 if editable && !self.clipboard.is_empty() {
                     let raw = if multiline {
                         self.clipboard.replace("\r\n", "\n").replace('\r', "\n")
@@ -1547,11 +1632,64 @@ fn is_named_key(code: &str) -> bool {
             | "ArrowRight"
             | "ArrowUp"
             | "ArrowDown"
+            | "F1"
+            | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
             | "Shift"
             | "Control"
             | "Alt"
             | "Meta"
     )
+}
+
+fn keymap_keystroke(code: &str, modifiers: nsh_core::keymap::Modifiers) -> Option<Keystroke> {
+    let key = match code {
+        "Enter" => KeymapKey::Enter,
+        "Escape" => KeymapKey::Escape,
+        "Tab" => KeymapKey::Tab,
+        "Backspace" => KeymapKey::Backspace,
+        "Delete" => KeymapKey::Delete,
+        "Insert" => KeymapKey::Insert,
+        "ArrowUp" => KeymapKey::Up,
+        "ArrowDown" => KeymapKey::Down,
+        "ArrowLeft" => KeymapKey::Left,
+        "ArrowRight" => KeymapKey::Right,
+        "Home" => KeymapKey::Home,
+        "End" => KeymapKey::End,
+        "PageUp" => KeymapKey::PageUp,
+        "PageDown" => KeymapKey::PageDown,
+        "Space" | " " => KeymapKey::Char(' '),
+        "F1" => KeymapKey::F(1),
+        "F2" => KeymapKey::F(2),
+        "F3" => KeymapKey::F(3),
+        "F4" => KeymapKey::F(4),
+        "F5" => KeymapKey::F(5),
+        "F6" => KeymapKey::F(6),
+        "F7" => KeymapKey::F(7),
+        "F8" => KeymapKey::F(8),
+        "F9" => KeymapKey::F(9),
+        "F10" => KeymapKey::F(10),
+        "F11" => KeymapKey::F(11),
+        "F12" => KeymapKey::F(12),
+        _ => {
+            let mut chars = code.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || !ch.is_ascii() || ch.is_ascii_control() {
+                return None;
+            }
+            KeymapKey::Char(ch.to_ascii_lowercase())
+        }
+    };
+    Some(Keystroke { modifiers, key })
 }
 
 fn move_caret(input: &mut crate::tree::InputState, target: usize, extend: bool) {

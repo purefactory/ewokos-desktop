@@ -55,6 +55,16 @@ pub enum RuntimeAction {
         /// Control id to remove.
         ctl_id: String,
     },
+    /// Track a newly spawned native terminal session id on the calling app.
+    TrackTerm {
+        /// Positive terminal session id returned by `ewok_term_spawn`.
+        sid: i32,
+    },
+    /// Untrack a closed native terminal session id on the calling app.
+    UntrackTerm {
+        /// Terminal session id to stop polling.
+        sid: i32,
+    },
     /// Broadcast a live host event (e.g. `ewok.settings.changed`) to every running app.
     BroadcastEvent {
         /// Event name delivered via `host.on(...)`.
@@ -844,6 +854,149 @@ pub fn dispatch_service(
             ServiceOutcome {
                 reply: Ok(json!({ "ok": true, "active": active })),
                 action: Some(RuntimeAction::SetKeepAlive { active }),
+            }
+        }
+        "term.spawn" => {
+            let cols = args
+                .get("cols")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(10, 500) as u16;
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(4, 200) as u16;
+            let shell = args
+                .get("shell")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match crate::desk_ffi::term_spawn(cols, rows, shell, cwd) {
+                Ok(sid) => {
+                    let pid = crate::desk_ffi::term_shell_pid(sid);
+                    let dev = crate::desk_ffi::term_dev_path();
+                    ServiceOutcome {
+                        reply: Ok(json!({
+                            "ok": true,
+                            "sid": sid,
+                            "pid": pid,
+                            "dev": dev,
+                            "cols": cols,
+                            "rows": rows,
+                        })),
+                        action: Some(RuntimeAction::TrackTerm { sid }),
+                    }
+                }
+                Err(code) => ServiceOutcome {
+                    reply: Ok(json!({
+                        "ok": false,
+                        "error": format!("term_spawn failed (rc={code})"),
+                    })),
+                    action: None,
+                },
+            }
+        }
+        "term.write" => {
+            let sid = args.get("sid").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let data = args.get("data").and_then(Value::as_str).unwrap_or("");
+            let written = if sid > 0 {
+                crate::desk_ffi::term_write(sid, data.as_bytes())
+            } else {
+                -1
+            };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": written >= 0, "written": written.max(0) })),
+                action: None,
+            }
+        }
+        "term.resize" => {
+            let sid = args.get("sid").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let cols = args
+                .get("cols")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(10, 500) as u16;
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(4, 200) as u16;
+            let rc = if sid > 0 {
+                crate::desk_ffi::term_resize(sid, cols, rows)
+            } else {
+                -1
+            };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "cols": cols, "rows": rows })),
+                action: None,
+            }
+        }
+        "input.key" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: input.key requires shell role".to_string()),
+                    action: None,
+                };
+            }
+            let keycode = args.get("keycode").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let modifiers = args.get("modifiers").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let ascii = args
+                .get("ascii")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .or_else(|| {
+                    args.get("char")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.bytes().next())
+                        .filter(|&b| (0x20..0x7f).contains(&b))
+                        .map(|b| b as u32)
+                })
+                .unwrap_or(0);
+            let tap = args.get("tap").and_then(Value::as_bool).unwrap_or(true);
+            let rc = if tap {
+                let r1 = desk.inject_key(keycode, true, modifiers, ascii);
+                let r2 = desk.inject_key(keycode, false, modifiers, 0);
+                if r1 != 0 { r1 } else { r2 }
+            } else {
+                let pressed = args.get("pressed").and_then(Value::as_bool).unwrap_or(true);
+                desk.inject_key(keycode, pressed, modifiers, if pressed { ascii } else { 0 })
+            };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "input.text" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: input.text requires shell role".to_string()),
+                    action: None,
+                };
+            }
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let win_id = args.get("winId").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let rc = if text.is_empty() {
+                0
+            } else {
+                desk.ime_commit(win_id, text)
+            };
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "term.close" => {
+            let sid = args.get("sid").and_then(Value::as_i64).unwrap_or(0) as i32;
+            if sid > 0 {
+                let _ = crate::desk_ffi::term_close(sid);
+            }
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": sid > 0 })),
+                action: (sid > 0).then_some(RuntimeAction::UntrackTerm { sid }),
             }
         }
         other => ServiceOutcome {

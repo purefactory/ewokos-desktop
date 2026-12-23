@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 1,
+  "id": "com.ewokos.terminal",
+  "shortId": "terminal",
+  "name": "Terminal",
+  "role": "app",
+  "icon": "terminal",
+  "category": "utilities",
+  "formFactors": ["desktop", "tablet", "mobile"],
+  "orientation": "any",
+  "launchMode": "singleInstance",
+  "dockOrder": 15,
+  "pinned": true,
+  "accent": "#38bdf8",
+  "window": {
+    "title": "Terminal",
+    "width": 860,
+    "height": 540,
+    "minWidth": 360,
+    "minHeight": 260
+  },
+  "capabilities": {
+    "windows": true,
+    "host": [
+      "ewok.term.spawn",
+      "ewok.term.write",
+      "ewok.term.resize",
+      "ewok.term.close",
+      "ewok.fs.read",
+      "ewok.window.setBackdrop",
+      "ewok.lifecycle.setKeepAlive"
+    ]
+  }
+}

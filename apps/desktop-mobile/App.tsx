@@ -23,6 +23,7 @@ import {
 import { computeControlShadeBounds, ControlShade } from "./ControlShade";
 import { HomeScreen } from "./HomeScreen";
 import { computeRecentsBounds, RecentsOverlay } from "./RecentsOverlay";
+import { VirtualKeyboard } from "./shared/keyboard";
 import {
   type AppEntry,
   connectShell,
@@ -38,6 +39,7 @@ import {
   shellPrefs,
   shellReadText,
   shellSetBackground,
+  shellTokens,
   shellWindows,
   shellWm,
 } from "./shared/shell";
@@ -47,6 +49,7 @@ import { STATUS_BAR_H, StatusBar } from "./StatusBar";
 function MobileShell() {
   const showRecents = signal(false);
   const showShade = signal(false);
+  const showKeyboard = signal(false);
   const showAssistiveMenu = signal(false);
   const assistiveAnchor = signal<AssistiveAnchor>(DEFAULT_ASSISTIVE_ANCHOR);
   const gestureCancelTick = signal(0);
@@ -337,8 +340,18 @@ function MobileShell() {
         open={showShade}
         width={width}
         height={height}
+        keyboardOpen={showKeyboard}
+        onToggleKeyboard={() => showKeyboard.set(!showKeyboard())}
         onClose={() => showShade.set(false)}
         onLaunchApp={launchApp}
+      />
+
+      <VirtualKeyboard
+        open={showKeyboard}
+        displayWidth={width}
+        displayHeight={height}
+        tokens={shellTokens}
+        onClose={() => showKeyboard.set(false)}
       />
 
       <AssistiveMenu

@@ -499,6 +499,7 @@ function normalizeIconKey(raw: string): string {
   if (s.includes("taskmgr") || s.includes("activity") || s.includes("task manager")) return "taskmgr";
   if (s.includes("studio3d") || s.includes("studio 3d")) return "studio3d";
   if (s.includes("settings")) return "settings";
+  if (s.includes("terminal") || s.includes("终端") || s.includes("shell")) return "terminal";
   if (s.includes("finder")) return "finder";
   if (s.includes("music")) return "music";
   if (s.includes("video")) return "video";

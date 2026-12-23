@@ -7,28 +7,47 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
-    AttributedText, Bounds, Command, EdgeInsets, EventMask, ImageOptions, ImageSource, InputConfig,
-    ModalPresentation, MountBatch, MountItem, NodeId, Point, Points, ROOT_ID, ResizeMode, Size,
-    TextLayout, ViewKind, ViewProps, ViewStyle, desktop::DesktopCommand,
+    AttributedText, Bounds, Command, EdgeInsets, EventKind, EventMask, EventPayload, ImageOptions,
+    ImageSource, InputConfig, ModalPresentation, MountBatch, MountItem, NodeId, Point, Points,
+    ROOT_ID, ResizeMode, Size, TextLayout, ViewKind, ViewProps, ViewStyle,
+    desktop::DesktopCommand,
+    keymap::Keymap,
+    tailwind::state as tw_state,
 };
 use nsh_engine::{EngineControl, MountSink};
+
+/// How long a macOS-style overlay scrollbar stays visible after user scrolling.
+pub const OVERLAY_SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(900);
 
 /// Scroll state maintained for a [`ViewKind::Scroll`] node.
 #[derive(Debug, Clone, Default)]
 pub struct ScrollState {
     /// Whether scrolling is primarily horizontal.
     pub horizontal: bool,
-    /// Show the platform scrollbar thumb when content overflows.
+    /// Allow showing the overlay scrollbar thumb when content overflows.
     pub scrollbar_visible: bool,
+    /// When `Some(deadline)`, the overlay scrollbar is currently shown (active
+    /// user scroll) and should auto-hide once `Instant::now() >= deadline`.
+    /// Defaults to `None` (hidden at rest, matching macOS overlay scrollbars).
+    pub scrollbar_hide_at: Option<Instant>,
     /// Total scrollable content size reported by the core.
     pub content_size: Size<Points>,
     /// Current scroll offset (non-negative, clamped to content - viewport).
     pub offset: Point<Points>,
     /// Count of core-requested `ScrollBy` / `ScrollTo` operations applied.
     pub applied: u32,
+}
+
+impl ScrollState {
+    /// Marks this scroll container as actively scrolled by the user so its
+    /// overlay scrollbar fades in and auto-hides after [`OVERLAY_SCROLLBAR_HIDE_DELAY`].
+    pub fn note_user_scroll(&mut self) {
+        self.scrollbar_hide_at = Some(Instant::now() + OVERLAY_SCROLLBAR_HIDE_DELAY);
+    }
 }
 
 /// Editable text state maintained for a [`ViewKind::Input`] node.
@@ -138,6 +157,17 @@ fn clamp_utf8(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn utf16_to_utf8(s: &str, utf16_offset: u32) -> usize {
+    let mut units = 0u32;
+    for (byte_idx, ch) in s.char_indices() {
+        if units >= utf16_offset {
+            return byte_idx;
+        }
+        units = units.saturating_add(ch.len_utf16() as u32);
+    }
+    s.len()
+}
+
 /// Image properties mounted on a [`ViewKind::Image`] node.
 #[derive(Debug, Clone)]
 pub struct ImageNode {
@@ -233,6 +263,29 @@ impl ViewNode {
     }
 }
 
+/// Deferred engine notification produced while applying a [`MountBatch`]
+/// (e.g. `Command::Focus`, `Command::Blur`, `Command::InsertText`, or
+/// `InputConfig::auto_focus`). Drained via [`ViewTree::drain_pending_actions`].
+#[derive(Debug, Clone)]
+pub enum PendingTreeAction {
+    /// Focus moved from `prev` to `next`.
+    FocusChanged {
+        /// Previously focused node, if any.
+        prev: Option<NodeId>,
+        /// Newly focused node, if any.
+        next: Option<NodeId>,
+    },
+    /// Synthetic `EventKind::ChangeText` produced by `Command::InsertText`.
+    ChangeText {
+        /// Target `<Input>` node id.
+        id: NodeId,
+        /// Updated text value.
+        text: String,
+        /// Monotonic edit counter.
+        count: u32,
+    },
+}
+
 /// The retained view tree of an EwokOS NSH surface.
 #[derive(Debug)]
 pub struct ViewTree {
@@ -240,6 +293,10 @@ pub struct ViewTree {
     pub nodes: HashMap<NodeId, ViewNode>,
     /// Currently focused node id (keyboard focus).
     pub focused: Option<NodeId>,
+    /// Active application keymap mounted via `MountItem::Keymap`.
+    pub keymap: Option<Arc<Keymap>>,
+    /// Deferred focus/text events queued while applying `MountItem`s.
+    pub pending_actions: Vec<PendingTreeAction>,
     /// Set when the app sent `Command::ExitApp`.
     pub exit_requested: bool,
     /// Set when `MountSink::request_frame` was invoked since last frame tick.
@@ -275,6 +332,8 @@ impl ViewTree {
         Self {
             nodes,
             focused: None,
+            keymap: None,
+            pending_actions: Vec::new(),
             exit_requested: false,
             frame_requested: false,
             dirty: true,
@@ -287,6 +346,70 @@ impl ViewTree {
             window_commands: Vec::new(),
             closed_windows: Vec::new(),
         }
+    }
+
+    /// Dispatches deferred focus/blur/text notifications queued during mount
+    /// commits back to `control`. Returns `true` if any action was dispatched.
+    pub fn drain_pending_actions(&mut self, control: &EngineControl) -> bool {
+        if self.pending_actions.is_empty() {
+            return false;
+        }
+        let actions = std::mem::take(&mut self.pending_actions);
+        let mut dispatched = false;
+        for action in actions {
+            match action {
+                PendingTreeAction::FocusChanged { prev, next } => {
+                    if let Some(old_id) = prev
+                        && prev != next
+                    {
+                        if let Some(node) = self.nodes.get_mut(&old_id) {
+                            let bits = tw_state::FOCUSED | tw_state::FOCUS_VISIBLE;
+                            let next_states = node.active_states & !bits;
+                            if node.active_states != next_states {
+                                node.active_states = next_states;
+                                if (node.track_states & bits) != 0 {
+                                    control.set_states(old_id, node.active_states);
+                                }
+                            }
+                            if node.events.contains(EventKind::Blur) {
+                                control.dispatch_event(old_id, EventKind::Blur, EventPayload::None);
+                                dispatched = true;
+                            }
+                        }
+                    }
+                    if let Some(new_id) = next
+                        && self.focused == Some(new_id)
+                        && let Some(node) = self.nodes.get_mut(&new_id)
+                    {
+                        let bits = tw_state::FOCUSED | tw_state::FOCUS_VISIBLE;
+                        let next_states = node.active_states | bits;
+                        if node.active_states != next_states {
+                            node.active_states = next_states;
+                            if (node.track_states & bits) != 0 {
+                                control.set_states(new_id, node.active_states);
+                            }
+                        }
+                        if node.events.contains(EventKind::Focus) {
+                            control.dispatch_event(new_id, EventKind::Focus, EventPayload::None);
+                            dispatched = true;
+                        }
+                    }
+                }
+                PendingTreeAction::ChangeText { id, text, count } => {
+                    if let Some(node) = self.nodes.get(&id)
+                        && node.events.contains(EventKind::ChangeText)
+                    {
+                        control.dispatch_event(
+                            id,
+                            EventKind::ChangeText,
+                            EventPayload::Text { text, count },
+                        );
+                        dispatched = true;
+                    }
+                }
+            }
+        }
+        dispatched
     }
 
     /// Updates the stored viewport size, root frame, and queues `set_root_size`
@@ -332,6 +455,31 @@ impl ViewTree {
     pub fn mark_all_dirty(&mut self) {
         self.dirty = true;
         self.dirty_all = true;
+    }
+
+    /// Hides any macOS-style overlay scrollbars whose idle timer has elapsed,
+    /// marking their owning window roots dirty, and returns the soonest
+    /// remaining hide deadline (if any overlay scrollbar is still visible).
+    pub fn expire_overlay_scrollbars(&mut self, now: Instant) -> Option<Instant> {
+        let mut expired = Vec::new();
+        let mut soonest: Option<Instant> = None;
+        for (&id, node) in &mut self.nodes {
+            if let Some(deadline) = node.scroll.scrollbar_hide_at {
+                if now >= deadline {
+                    node.scroll.scrollbar_hide_at = None;
+                    expired.push(id);
+                } else {
+                    soonest = Some(match soonest {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+        }
+        for id in expired {
+            self.mark_node_dirty(id);
+        }
+        soonest
     }
 
     /// Drains pending dirty state and returns `(dirty_all, dirty_roots)`.
@@ -558,12 +706,20 @@ impl ViewTree {
                 }
                 touched.push(id);
             }
+            MountItem::Keymap(keymap) => {
+                let used = !keymap.is_empty() || keymap.takes_typed();
+                self.keymap = used.then_some(keymap);
+            }
             MountItem::Input { id, config } => {
                 if let Some(node) = self.nodes.get_mut(&id) {
                     let auto_focus = config.auto_focus;
                     node.input.config = Some(*config);
                     if auto_focus && self.focused.is_none() {
                         self.focused = Some(id);
+                        self.pending_actions.push(PendingTreeAction::FocusChanged {
+                            prev: None,
+                            next: Some(id),
+                        });
                     }
                 }
                 touched.push(id);
@@ -574,6 +730,7 @@ impl ViewTree {
                 {
                     node.input.value = text;
                     node.input.caret = node.input.value.len();
+                    node.input.selection_anchor = None;
                     node.input.edit_count = count;
                 }
                 touched.push(id);
@@ -599,22 +756,62 @@ impl ViewTree {
             MountItem::Command { id, command } => match command {
                 Command::Focus => {
                     if self.nodes.contains_key(&id) {
-                        if let Some(prev) = self.focused {
-                            touched.push(prev);
+                        let prev = self.focused;
+                        if let Some(p) = prev {
+                            touched.push(p);
                         }
                         self.focused = Some(id);
                         if let Some(node) = self.nodes.get_mut(&id) {
                             node.wants_focus = true;
+                        }
+                        if prev != Some(id) {
+                            self.pending_actions.push(PendingTreeAction::FocusChanged {
+                                prev,
+                                next: Some(id),
+                            });
                         }
                         touched.push(id);
                     }
                 }
                 Command::Blur => {
                     if id == ROOT_ID || self.focused == Some(id) {
-                        if let Some(prev) = self.focused {
-                            touched.push(prev);
+                        let prev = self.focused.take();
+                        if let Some(p) = prev {
+                            touched.push(p);
+                            self.pending_actions.push(PendingTreeAction::FocusChanged {
+                                prev: Some(p),
+                                next: None,
+                            });
                         }
-                        self.focused = None;
+                    }
+                }
+                Command::SetSelection { start, end } => {
+                    if let Some(node) = self.nodes.get_mut(&id) {
+                        let s = utf16_to_utf8(&node.input.value, start);
+                        let e = utf16_to_utf8(&node.input.value, end);
+                        node.input.selection_anchor = (s != e).then_some(s);
+                        node.input.caret = e;
+                        node.input.clamp_caret();
+                        touched.push(id);
+                    }
+                }
+                Command::InsertText(text) => {
+                    if let Some(node) = self.nodes.get_mut(&id) {
+                        node.input.clamp_caret();
+                        let deleted = node.input.delete_selection();
+                        if !text.is_empty() {
+                            node.input.value.insert_str(node.input.caret, &text);
+                            node.input.caret += text.len();
+                        }
+                        if deleted || !text.is_empty() {
+                            node.input.edit_count = node.input.edit_count.wrapping_add(1);
+                            self.pending_actions.push(PendingTreeAction::ChangeText {
+                                id,
+                                text: node.input.value.clone(),
+                                count: node.input.edit_count,
+                            });
+                        }
+                        touched.push(id);
                     }
                 }
                 Command::ScrollTo { x, y, .. } => {
@@ -714,12 +911,23 @@ impl ViewTree {
 pub struct TreeSink {
     tree: Arc<Mutex<ViewTree>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    on_error: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl TreeSink {
     /// Creates a sink backed by `tree`, calling `wake` whenever batches arrive.
     pub fn new(tree: Arc<Mutex<ViewTree>>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { tree, wake }
+        Self {
+            tree,
+            wake,
+            on_error: None,
+        }
+    }
+
+    /// Attaches an error callback invoked by [`MountSink::report_error`].
+    pub fn with_error_reporter(mut self, on_error: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.on_error = Some(on_error);
+        self
     }
 }
 
@@ -739,7 +947,11 @@ impl MountSink for TreeSink {
     }
 
     fn report_error(&self, message: &str) {
-        eprintln!("nsh-platform-ewokos [app error]: {message}");
+        if let Some(cb) = &self.on_error {
+            cb(message);
+        } else {
+            eprintln!("nsh-platform-ewokos [app error]: {message}");
+        }
     }
 }
 

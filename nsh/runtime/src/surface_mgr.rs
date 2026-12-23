@@ -781,7 +781,6 @@ pub fn desk_type_and_flags(surface: &Surface) -> (u32, u32) {
         }
         Role::Overlay => {
             flags |= win_flag::NO_FOCUS
-                | win_flag::NO_INPUT
                 | win_flag::SKIP_TASKBAR
                 | win_flag::POSITION_FIXED;
         }

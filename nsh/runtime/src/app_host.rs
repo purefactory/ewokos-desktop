@@ -167,6 +167,10 @@ pub struct AppInstance {
     backgrounds: HashMap<String, Value>,
     /// Active native Subsurface worker control ids owned by this app instance.
     subsurfaces: Vec<String>,
+    /// Active native Terminal session ids (`term_bridge.c`) owned by this app.
+    term_sessions: Vec<i32>,
+    /// Incomplete trailing UTF-8 bytes per terminal session across chunk boundaries.
+    term_utf8_tail: HashMap<i32, Vec<u8>>,
     /// Optional app `assets/` provider (`asset:/...`).
     assets: Option<Arc<dyn nsh_engine::Assets>>,
     /// Pixel hit-testing & focus/hover/input controller.
@@ -187,6 +191,28 @@ pub struct AppInstance {
     moving_win: Option<String>,
     /// Cumulative active microseconds spent pumping/painting this app.
     cpu_us_total: u64,
+}
+
+/// Pure-EwokOS Tokio timer runtime for NSH component async tasks (such as
+/// `<Terminal>` cursor blink / input timers).
+///
+/// EwokOS does not provide Linux `epoll` (`epoll_create1` returns `ENOSYS`), so
+/// `nsh-engine`'s default `Builder::enable_all()` panics when the first
+/// component task spawns. Enabling only `.enable_time()` uses `Condvar` +
+/// `clock_gettime` via `musl_shim.c` with zero `epoll` syscalls, and is created
+/// lazily inside each forked app process (never inside `--zygote`).
+fn ewokos_task_runtime() -> tokio::runtime::Handle {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("nsh-tasks")
+            .enable_time()
+            .build()
+            .expect("ewokos tokio timer runtime starts")
+    })
+    .handle()
+    .clone()
 }
 
 impl AppInstance {
@@ -216,7 +242,11 @@ impl AppInstance {
             760u32.min(max_h).max(240),
         );
         let tree = Arc::new(Mutex::new(ViewTree::new(points(viewport))));
-        let sink = TreeSink::new(tree.clone(), wake.clone());
+        let sink = TreeSink::new(tree.clone(), wake.clone()).with_error_reporter(Arc::new(
+            move |msg: &str| {
+                klog_line(&format!("nsh [app error]: {msg}"));
+            },
+        ));
 
         let (services_tx, services_rx) = crossbeam_channel::unbounded();
         let host = HostChannel::new();
@@ -246,6 +276,7 @@ impl AppInstance {
         });
         cfg.header_heights = NO_NATIVE_HEADER;
         cfg.ui_sets = vec![crate::base_registry()];
+        cfg.runtime = Some(ewokos_task_runtime());
         cfg.cache = CacheOptions::off();
         cfg.data_dir = Some(data_dir);
         cfg.assets = assets.clone();
@@ -285,6 +316,8 @@ impl AppInstance {
             slots: HashMap::new(),
             backgrounds: HashMap::new(),
             subsurfaces: Vec::new(),
+            term_sessions: Vec::new(),
+            term_utf8_tail: HashMap::new(),
             assets,
             input: InputController::new(),
             wm_subscribed: false,
@@ -374,17 +407,78 @@ impl AppInstance {
         if frame_requested {
             self.control.frame();
         }
-        let deadline = self.engine.pump();
-        let new_roots = {
-            let mut t = self.tree.lock().unwrap();
-            let pending = !t.pending_root_sizes.is_empty();
-            t.sync_root_sizes(&self.control);
-            pending
-        };
-        if new_roots {
-            let _ = self.engine.pump();
+        let mut deadline = self.engine.pump();
+        for _ in 0..4 {
+            let (new_roots, actions_dispatched) = {
+                let mut t = self.tree.lock().unwrap();
+                let pending = !t.pending_root_sizes.is_empty();
+                t.sync_root_sizes(&self.control);
+                let actions = t.drain_pending_actions(&self.control);
+                (pending, actions)
+            };
+            if !new_roots && !actions_dispatched {
+                break;
+            }
+            if let Some(dl) = self.engine.pump() {
+                deadline = Some(match deadline {
+                    Some(cur) => cur.min(dl),
+                    None => dl,
+                });
+            }
         }
         deadline
+    }
+
+    /// Drains output bytes and exit notifications from all native terminal
+    /// sessions owned by this app, delivering `ewok.term.data` / `ewok.term.exit`.
+    fn drain_terminal_events(&mut self) -> bool {
+        if self.term_sessions.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        let mut buf = [0u8; 4096];
+        let sids = self.term_sessions.clone();
+        for sid in sids {
+            for _ in 0..4 {
+                let n = crate::desk_ffi::term_poll_output(sid, &mut buf);
+                if n == 0 {
+                    break;
+                }
+                any = true;
+                let mut combined = self.term_utf8_tail.remove(&sid).unwrap_or_default();
+                combined.extend_from_slice(&buf[..n]);
+                let text = decode_utf8_streaming(&mut combined);
+                if !combined.is_empty() {
+                    self.term_utf8_tail.insert(sid, combined);
+                }
+                if !text.is_empty() {
+                    let _ = self.host.send(
+                        "ewok.term.data",
+                        json!({ "sid": sid, "data": text }),
+                    );
+                }
+                if n < buf.len() {
+                    break;
+                }
+            }
+            if let Some(code) = crate::desk_ffi::term_poll_exit(sid) {
+                any = true;
+                if let Some(tail) = self.term_utf8_tail.remove(&sid)
+                    && !tail.is_empty()
+                {
+                    let text = String::from_utf8_lossy(&tail).into_owned();
+                    let _ = self.host.send(
+                        "ewok.term.data",
+                        json!({ "sid": sid, "data": text }),
+                    );
+                }
+                let _ = self.host.send(
+                    "ewok.term.exit",
+                    json!({ "sid": sid, "code": code }),
+                );
+            }
+        }
+        any
     }
 
     fn mark_dirty(&self) {
@@ -618,6 +712,11 @@ impl AppInstance {
                     }
                     win_index.insert(win_id, (self.instance_id, sid));
                     self.slots.insert(sid, slot);
+                } else {
+                    klog_line(&format!(
+                        "nsh: DeskSurfaceSlot::create failed for {} ({}x{}, role={:?})",
+                        self.app_id, surface.size.0, surface.size.1, role
+                    ));
                 }
 
                 self.control
@@ -997,6 +1096,10 @@ impl AppInstance {
         for ctl_id in self.subsurfaces.drain(..) {
             crate::services::cleanup_subsurface(&ctl_id);
         }
+        for sid in self.term_sessions.drain(..) {
+            let _ = crate::desk_ffi::term_close(sid);
+        }
+        self.term_utf8_tail.clear();
         let sids: Vec<u32> = self.slots.keys().copied().collect();
         for sid in sids {
             self.destroy_slot(desk, win_index, sid);
@@ -1083,6 +1186,7 @@ impl MultiAppRuntime {
         let t_start = time_us();
         let flags = if mode.is_privileged_shell() {
             conn_flag::SHELL
+                | conn_flag::IME
                 | conn_flag::CAPTURE
                 | conn_flag::INPUT_INJECT
                 | conn_flag::WANT_TOUCH
@@ -1508,13 +1612,25 @@ impl MultiAppRuntime {
         let mut last_shell_check_us = time_us();
 
         loop {
-            // 1. Drain pending `ewok.*` service calls.
+            // 1. Drain pending `ewok.*` service calls & native terminal I/O.
             self.serve_all_services();
+            for app in &mut self.apps {
+                app.drain_terminal_events();
+            }
 
             // 2. Pump engines, apply window commands, paint & flush dirty surfaces.
             let mut next_wakeup: Option<Instant> = None;
+            let now_inst = Instant::now();
             for app in &mut self.apps {
                 let t0 = time_us();
+                if let Ok(mut t) = app.tree.lock()
+                    && let Some(sb_dl) = t.expire_overlay_scrollbars(now_inst)
+                {
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) => cur.min(sb_dl),
+                        None => sb_dl,
+                    });
+                }
                 if let Some(dl) = app.pump() {
                     next_wakeup = Some(match next_wakeup {
                         Some(cur) => cur.min(dl),
@@ -1612,12 +1728,15 @@ impl MultiAppRuntime {
             if let Some(c_ms) = capture_wait_ms {
                 wait_ms = wait_ms.min(c_ms);
             }
+            if crate::desk_ffi::term_active_count() > 0 && !self.all_surfaces_reclaimed() {
+                wait_ms = wait_ms.min(16);
+            }
             if let Some(dl) = next_wakeup {
                 let rem = dl.saturating_duration_since(Instant::now());
                 let rem_ms = rem.as_millis().min(i32::MAX as u128) as i32;
                 wait_ms = wait_ms.min(rem_ms.max(1));
             }
-            if self.any_pending_wake() {
+            if self.any_pending_wake() || crate::desk_ffi::term_has_events() {
                 wait_ms = 0;
             }
 
@@ -1636,6 +1755,7 @@ impl MultiAppRuntime {
         for app in &mut self.apps {
             app.destroy_all(&self.desk, &mut self.win_index);
         }
+        crate::desk_ffi::term_shutdown_all();
         Self::remove_proc_identity();
     }
 
@@ -1720,6 +1840,15 @@ impl MultiAppRuntime {
                         }
                         RuntimeAction::UntrackSubsurface { ctl_id } => {
                             app.subsurfaces.retain(|s| s != &ctl_id);
+                        }
+                        RuntimeAction::TrackTerm { sid } => {
+                            if !app.term_sessions.contains(&sid) {
+                                app.term_sessions.push(sid);
+                            }
+                        }
+                        RuntimeAction::UntrackTerm { sid } => {
+                            app.term_sessions.retain(|&s| s != sid);
+                            app.term_utf8_tail.remove(&sid);
                         }
                         RuntimeAction::BroadcastEvent { name, payload } => {
                             broadcasts.push((name, payload));
@@ -2537,15 +2666,10 @@ impl MultiAppRuntime {
                     KeyAction::Up
                 };
                 let code = hid_key_name(ev.u0);
-                let ch_buf = if action == KeyAction::Down
-                    && (ev.u2 & (input::MOD_CTRL | input::MOD_ALT | input::MOD_META)) == 0
-                {
-                    hid_key_char(ev.u0, ev.u2)
-                } else {
-                    None
-                };
-                let mut tmp = [0u8; 4];
-                let text = ch_buf.map(|c| c.encode_utf8(&mut tmp) as &str);
+                // Per `desk/input.h`, `deskd` always delivers printable UTF-8
+                // text via `DESK_EVT_TEXT_INPUT` (both physical and synthetic
+                // keys), so pass `None` here to avoid double-inserting every
+                // printable character into `<Input>` / `<Terminal>`.
                 if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
                     && let Ok(mut t) = app.tree.lock()
                 {
@@ -2555,7 +2679,7 @@ impl MultiAppRuntime {
                         &app.control,
                         action,
                         code,
-                        text,
+                        None,
                         WireModifiers(ev.u2),
                     );
                 }
@@ -2796,6 +2920,43 @@ fn desk_button_to_wire(btn: u32) -> u32 {
     }
 }
 
+/// Decodes the longest valid UTF-8 prefix from `buf`, leaving any incomplete
+/// trailing multi-byte sequence (1..=3 bytes) in `buf` for the next read chunk.
+fn decode_utf8_streaming(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match std::str::from_utf8(&buf[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pos = buf.len();
+                break;
+            }
+            Err(err) => {
+                let good = err.valid_up_to();
+                if good > 0 {
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..pos + good]) });
+                    pos += good;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pos += bad_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at chunk tail; keep for next poll.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if pos > 0 {
+        buf.drain(..pos);
+    }
+    out
+}
+
 /// Maps USB HID Usage Page 0x07 keycode to NSH key name.
 fn hid_key_name(code: u32) -> &'static str {
     match code {
@@ -2879,41 +3040,5 @@ fn hid_key_name(code: u32) -> &'static str {
         0xE2 | 0xE6 => "Alt",
         0xE3 | 0xE7 => "Meta",
         _ => "",
-    }
-}
-
-/// US-layout printable character fallback for `DESK_EVT_KEY_PRESS`.
-fn hid_key_char(code: u32, mods: u32) -> Option<char> {
-    let shift = (mods & input::MOD_SHIFT) != 0;
-    let caps = (mods & input::MOD_CAPS) != 0;
-    let upper = shift ^ caps;
-    match code {
-        0x04..=0x1D => {
-            let base = if upper { b'A' } else { b'a' };
-            Some((base + (code - 0x04) as u8) as char)
-        }
-        0x1E => Some(if shift { '!' } else { '1' }),
-        0x1F => Some(if shift { '@' } else { '2' }),
-        0x20 => Some(if shift { '#' } else { '3' }),
-        0x21 => Some(if shift { '$' } else { '4' }),
-        0x22 => Some(if shift { '%' } else { '5' }),
-        0x23 => Some(if shift { '^' } else { '6' }),
-        0x24 => Some(if shift { '&' } else { '7' }),
-        0x25 => Some(if shift { '*' } else { '8' }),
-        0x26 => Some(if shift { '(' } else { '9' }),
-        0x27 => Some(if shift { ')' } else { '0' }),
-        0x2C => Some(' '),
-        0x2D => Some(if shift { '_' } else { '-' }),
-        0x2E => Some(if shift { '+' } else { '=' }),
-        0x2F => Some(if shift { '{' } else { '[' }),
-        0x30 => Some(if shift { '}' } else { ']' }),
-        0x31 => Some(if shift { '|' } else { '\\' }),
-        0x33 => Some(if shift { ':' } else { ';' }),
-        0x34 => Some(if shift { '"' } else { '\'' }),
-        0x35 => Some(if shift { '~' } else { '`' }),
-        0x36 => Some(if shift { '<' } else { ',' }),
-        0x37 => Some(if shift { '>' } else { '.' }),
-        0x38 => Some(if shift { '?' } else { '/' }),
-        _ => None,
     }
 }

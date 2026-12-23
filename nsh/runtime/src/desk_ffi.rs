@@ -521,12 +521,43 @@ unsafe extern "C" {
         out_grab_id: *mut u32,
     ) -> i32;
     fn ewok_desk_gesture_ungrab(conn: *mut c_void, grab_id: u32) -> i32;
+    fn ewok_desk_inject_key(
+        conn: *mut c_void,
+        keycode: u32,
+        pressed: u32,
+        modifiers: u32,
+        ascii: u32,
+    ) -> i32;
+    fn ewok_desk_ime_commit(
+        conn: *mut c_void,
+        win_id: i32,
+        utf8: *const u8,
+        len: u32,
+    ) -> i32;
     fn ewok_desk_query_gpu(conn: *mut c_void, out: *mut EwokGpuInfo) -> i32;
 
     fn ewok_sub_ctl_create(out_shm_id: *mut i32) -> *mut c_void;
     fn ewok_sub_ctl_send_cmd(ptr: *mut c_void, cmd: *const c_char) -> i32;
     fn ewok_sub_ctl_read_status(ptr: *mut c_void, out: *mut u8, cap: u32) -> i32;
     fn ewok_sub_ctl_destroy(shm_id: i32, ptr: *mut c_void);
+
+    // Pure-EwokOS Terminal vdevice PTY bridge (`term_bridge.c`).
+    fn ewok_term_spawn(
+        cols: u16,
+        rows: u16,
+        shell_path: *const c_char,
+        cwd: *const c_char,
+    ) -> i32;
+    fn ewok_term_write(sid: i32, data: *const u8, len: usize) -> i32;
+    fn ewok_term_resize(sid: i32, cols: u16, rows: u16) -> i32;
+    fn ewok_term_poll_output(sid: i32, out_buf: *mut u8, cap: usize) -> i32;
+    fn ewok_term_poll_exit(sid: i32, out_code: *mut i32) -> i32;
+    fn ewok_term_close(sid: i32) -> i32;
+    fn ewok_term_shutdown_all();
+    fn ewok_term_active_count() -> i32;
+    fn ewok_term_has_events() -> i32;
+    fn ewok_term_shell_pid(sid: i32) -> i32;
+    fn ewok_term_dev_path(out_buf: *mut c_char, cap: usize) -> i32;
 
     fn ewok_desk_surface_create(
         conn: *mut c_void,
@@ -1043,6 +1074,48 @@ impl DeskConn {
     /// Releases a previously grabbed gesture id.
     pub fn gesture_ungrab(&self, grab_id: u32) -> i32 {
         unsafe { ewok_desk_gesture_ungrab(self.raw, grab_id) }
+    }
+
+    /// Injects a synthetic HID key press/release (plus optional ASCII text) into the focused window.
+    pub fn inject_key(&self, keycode: u32, pressed: bool, modifiers: u32, ascii: u32) -> i32 {
+        unsafe {
+            ewok_desk_inject_key(
+                self.raw,
+                keycode,
+                if pressed { 1 } else { 0 },
+                modifiers,
+                ascii,
+            )
+        }
+    }
+
+    /// Commits UTF-8 text into `win_id` (or the focused window when `win_id <= 0`) via `DESK_REQ_IME_COMMIT`.
+    pub fn ime_commit(&self, win_id: i32, text: &str) -> i32 {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return 0;
+        }
+        // `desk_req_ime_commit_t.text` holds up to 64 UTF-8 bytes per call; chunk cleanly at char boundaries.
+        let mut offset = 0usize;
+        let mut last_rc = 0i32;
+        while offset < bytes.len() {
+            let mut end = (offset + 64).min(bytes.len());
+            while end > offset && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == offset {
+                break;
+            }
+            let chunk = &bytes[offset..end];
+            last_rc = unsafe {
+                ewok_desk_ime_commit(self.raw, win_id, chunk.as_ptr(), chunk.len() as u32)
+            };
+            if last_rc != 0 {
+                return last_rc;
+            }
+            offset = end;
+        }
+        last_rc
     }
 
     /// Queries Desk Protocol v1.1 GPU / G2D / Subsurface capabilities.
@@ -1703,4 +1776,91 @@ impl Drop for SubCtlShm {
         unsafe { ewok_sub_ctl_destroy(self.shm_id, self.ptr) };
         self.ptr = std::ptr::null_mut();
     }
+}
+
+// ---- Native EwokOS Terminal (`term_bridge.c`) safe wrappers ----------------
+
+/// Spawns a new `/bin/shell` (or `shell_path`) attached to `/dev/term<pid>`.
+/// Returns the positive session id (`sid`) on success.
+pub fn term_spawn(
+    cols: u16,
+    rows: u16,
+    shell_path: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<i32, i32> {
+    let c_shell = shell_path.and_then(|s| CString::new(s).ok());
+    let c_cwd = cwd.and_then(|s| CString::new(s).ok());
+    let rc = unsafe {
+        ewok_term_spawn(
+            cols,
+            rows,
+            c_shell.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            c_cwd.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        )
+    };
+    if rc > 0 { Ok(rc) } else { Err(rc) }
+}
+
+/// Writes UTF-8 / raw input bytes from `<Terminal>` to terminal session `sid`.
+pub fn term_write(sid: i32, data: &[u8]) -> i32 {
+    if data.is_empty() {
+        return 0;
+    }
+    unsafe { ewok_term_write(sid, data.as_ptr(), data.len()) }
+}
+
+/// Updates the `TIOCGWINSZ` grid dimensions of terminal session `sid`.
+pub fn term_resize(sid: i32, cols: u16, rows: u16) -> i32 {
+    unsafe { ewok_term_resize(sid, cols, rows) }
+}
+
+/// Drains up to `buf.len()` pending output bytes from terminal session `sid`.
+pub fn term_poll_output(sid: i32, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let n = unsafe { ewok_term_poll_output(sid, buf.as_mut_ptr(), buf.len()) };
+    if n > 0 { n as usize } else { 0 }
+}
+
+/// Returns `Some(exit_code)` once when session `sid`'s shell process has exited.
+pub fn term_poll_exit(sid: i32) -> Option<i32> {
+    let mut code: i32 = 0;
+    let exited = unsafe { ewok_term_poll_exit(sid, &mut code) };
+    if exited != 0 { Some(code) } else { None }
+}
+
+/// Closes terminal session `sid` and terminates its shell process.
+pub fn term_close(sid: i32) -> i32 {
+    unsafe { ewok_term_close(sid) }
+}
+
+/// Closes all terminal sessions and stops this process's `/dev/term<pid>` vdevice.
+pub fn term_shutdown_all() {
+    unsafe { ewok_term_shutdown_all() };
+}
+
+/// Lock-free count of currently live terminal sessions in this process.
+pub fn term_active_count() -> i32 {
+    unsafe { ewok_term_active_count() }
+}
+
+/// Lock-free check for pending terminal output or exit events.
+pub fn term_has_events() -> bool {
+    unsafe { ewok_term_has_events() != 0 }
+}
+
+/// Returns the spawned shell's PID for terminal session `sid`.
+pub fn term_shell_pid(sid: i32) -> i32 {
+    unsafe { ewok_term_shell_pid(sid) }
+}
+
+/// Returns this process's mounted `/dev/term<pid>` device path, if started.
+pub fn term_dev_path() -> String {
+    let mut buf = [0u8; 64];
+    let n = unsafe { ewok_term_dev_path(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..n as usize]).into_owned()
 }
