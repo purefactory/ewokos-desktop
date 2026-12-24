@@ -97,11 +97,13 @@ export function StatusBar(props: StatusBarProps) {
     if (barStyle === "dark") return false;
     return hasActiveApp() && shellTokens()["--is-light"];
   };
+  const isFluent = () => shellTokens()["--ui-style"] === "fluent";
   const fg = () => (isLightSurface() ? "#0f172a" : "#f8fafc");
   const mutedFg = () => (isLightSurface() ? "#475569" : "#94a3b8");
   const bg = () => {
     const barStyle = shellPrefs().menuBarStyle;
     if (hasActiveApp()) {
+      if (isFluent()) return isLightSurface() ? "#F3F3F3" : "#202020";
       if (barStyle === "light") return "#F2F3F7";
       if (barStyle === "dark") return "#16171B";
       return shellTokens()["--bg-window"];

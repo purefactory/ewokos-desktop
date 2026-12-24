@@ -8,9 +8,12 @@ import { host, signal } from "nsh";
 import type { AppEntry } from "./shared/shell";
 import {
   DEFAULT_THEME_PREFS,
+  fetchResolvedTheme,
+  getResolvedTheme,
   GLASS_TINTS,
   type GlassStyle,
   type GlassTintId,
+  registerResolvedTheme,
   resolveTokens,
   type ThemeTokens,
 } from "./shared/theme";
@@ -187,7 +190,14 @@ export function connect(): void {
   });
   host.on("ewok.wm.windows", (data) => windows.set((data as { windows: WinInfo[] }).windows));
   host.on("ewok.settings.changed", (data) => {
-    mergePrefs(data as Partial<ShellPrefs>);
+    const raw = data as (Partial<ShellPrefs> & { resolvedTheme?: unknown }) | null;
+    if (raw?.resolvedTheme) {
+      registerResolvedTheme(raw.resolvedTheme);
+    }
+    const next = mergePrefs(raw);
+    if (!raw?.resolvedTheme && !getResolvedTheme(next.theme)) {
+      void fetchResolvedTheme(next.theme, next);
+    }
   });
 }
 
@@ -227,6 +237,14 @@ export const wm = {
     noImplicitMenubar?: boolean;
     autoMaximize?: boolean;
   }) => call<{ ok: boolean }>("wm.setPolicy", opts).catch(() => ({ ok: false })),
+  setMinTarget: (id: number, rect: { x: number; y: number; width: number; height: number }) =>
+    call<{ ok: boolean }>("wm.setMinTarget", {
+      id,
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+    }).catch(() => ({ ok: false })),
 };
 
 export function setDisplayInsets(opts: {

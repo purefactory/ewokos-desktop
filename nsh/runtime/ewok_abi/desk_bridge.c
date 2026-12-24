@@ -1,7 +1,11 @@
 /* Thin C FFI bridge exposing EwokOS's `libdesk`, `libdui`, VFS, and process
  * launching to `nsh-ewokos-runtime` (Rust) with a clean, stable C ABI.
  */
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -11,10 +15,13 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <ewoksys/klog.h>
 #include <ewoksys/proc.h>
+#include <ewoksys/vdevice.h>
 #include <ewoksys/vfs.h>
 #include <graph/graph_image.h>
 #include <jpeglib.h>
@@ -165,6 +172,13 @@ int32_t ewok_desk_set_wm_policy(void* conn, uint32_t mode, uint32_t flags,
                               (flags & DESK_WM_POLICY_FLAG_HAS_MIN_TARGET) ? &r : NULL);
 }
 
+int32_t ewok_desk_win_set_min_target(void* conn, int32_t win_id,
+                                     int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (conn == NULL) return -1;
+    desk_rect_t r = { x, y, w, h };
+    return desk_win_set_min_target((desk_conn_t*)conn, win_id, (w > 0 && h > 0) ? &r : NULL);
+}
+
 static uint32_t s_next_gesture_grab_id = 1u;
 
 int32_t ewok_desk_gesture_grab(void* conn, uint32_t kind, uint32_t fingers, uint32_t* out_grab_id) {
@@ -191,6 +205,33 @@ int32_t ewok_desk_inject_key(void* conn, uint32_t keycode, uint32_t pressed,
 int32_t ewok_desk_ime_commit(void* conn, int32_t win_id, const uint8_t* utf8, uint32_t len) {
     if (conn == NULL || utf8 == NULL || len == 0) return -1;
     return desk_ime_commit((desk_conn_t*)conn, win_id, (const char*)utf8, len);
+}
+
+int32_t ewok_desk_ime_preedit(void* conn, int32_t win_id, const uint8_t* utf8,
+                              uint32_t len, int32_t cursor_begin, int32_t cursor_end) {
+    if (conn == NULL) return -1;
+    return desk_ime_preedit((desk_conn_t*)conn, win_id,
+                            (const char*)(utf8 != NULL ? utf8 : (const uint8_t*)""),
+                            len, cursor_begin, cursor_end);
+}
+
+int32_t ewok_desk_ime_set_active(void* conn, uint32_t active, uint32_t flags) {
+    if (conn == NULL) return -1;
+    return desk_ime_set_active((desk_conn_t*)conn, active != 0u, flags);
+}
+
+int32_t ewok_desk_text_input_state(void* conn, int32_t win_id, uint32_t active,
+                                   uint32_t purpose, int32_t cx, int32_t cy,
+                                   int32_t cw, int32_t ch) {
+    if (conn == NULL) return -1;
+    return desk_text_input_state((desk_conn_t*)conn, win_id, active != 0u,
+                                 purpose, cx, cy, cw, ch);
+}
+
+int32_t ewok_desk_key_grab(void* conn, uint32_t keycode, uint32_t modifiers,
+                           uint32_t enable, uint32_t grab_id) {
+    if (conn == NULL) return -1;
+    return desk_key_grab((desk_conn_t*)conn, keycode, modifiers, enable != 0u, grab_id);
 }
 
 typedef struct {
@@ -670,6 +711,37 @@ static void flatten_event(const desk_event_t* src, ewok_desk_event_t* dst) {
         dst->win_id   = src->u.text_input.win_id;
         dst->text_len = src->u.text_input.len <= 64 ? src->u.text_input.len : 64;
         memcpy(dst->text, src->u.text_input.text, dst->text_len);
+        break;
+    case DESK_EVT_IME_PREEDIT:
+        dst->win_id   = src->u.ime_preedit.win_id;
+        dst->i0       = src->u.ime_preedit.cursor_begin;
+        dst->i1       = src->u.ime_preedit.cursor_end;
+        dst->text_len = src->u.ime_preedit.len <= 64 ? src->u.ime_preedit.len : 64;
+        if (dst->text_len > 0)
+            memcpy(dst->text, src->u.ime_preedit.text, dst->text_len);
+        break;
+    case DESK_EVT_GLOBAL_KEY:
+        dst->u0       = src->u.global_key.keycode;
+        dst->u1       = src->u.global_key.pressed;
+        dst->u2       = src->u.global_key.modifiers;
+        dst->u3       = src->u.global_key.grab_id;
+        break;
+    case DESK_EVT_TEXT_INPUT_STATE:
+        dst->win_id   = src->u.text_input_state.win_id;
+        dst->u0       = src->u.text_input_state.active;
+        dst->u1       = src->u.text_input_state.purpose;
+        dst->u2       = src->u.text_input_state.flags;
+        dst->i0       = src->u.text_input_state.cursor_x;
+        dst->i1       = src->u.text_input_state.cursor_y;
+        dst->i2       = src->u.text_input_state.cursor_w;
+        dst->i3       = src->u.text_input_state.cursor_h;
+        break;
+    case DESK_EVT_IME_KEY:
+        dst->win_id   = src->u.ime_key.win_id;
+        dst->u0       = src->u.ime_key.keycode;
+        dst->u1       = src->u.ime_key.pressed;
+        dst->u2       = src->u.ime_key.modifiers;
+        dst->u3       = src->u.ime_key.ascii;
         break;
     case DESK_EVT_WIN_CONFIGURE:
         dst->win_id = src->u.win_configure.conf.win_id;
@@ -1554,4 +1626,273 @@ void ewok_sub_ctl_destroy(int32_t shm_id, void* ptr) {
         shmdt(ptr);
     if (shm_id > 0)
         shmctl(shm_id, IPC_RMID, NULL);
+}
+
+/* ---- Real Device Control (/dev/net0, /dev/wl0, /dev/bt0) & Sockets ------- */
+
+int32_t ewok_dev_exists(const char* dev_path) {
+    if (dev_path == NULL || dev_path[0] == '\0')
+        return 0;
+    return (dev_get_pid(dev_path) > 0) ? 1 : 0;
+}
+
+int32_t ewok_dev_cmd(const char* dev_path, const char* cmd, char* out, uint32_t cap) {
+    if (dev_path == NULL || cmd == NULL || out == NULL || cap < 2)
+        return -1;
+    out[0] = '\0';
+    if (!ewok_dev_exists(dev_path))
+        return -2;
+    char* ret = dev_cmd(dev_path, cmd);
+    if (ret == NULL)
+        return -3;
+    size_t n = strlen(ret);
+    if (n >= cap)
+        n = cap - 1;
+    if (n > 0)
+        memcpy(out, ret, n);
+    out[n] = '\0';
+    free(ret);
+    return (int32_t)n;
+}
+
+static int resolve_ipv4(const char* host, struct in_addr* out_addr) {
+    if (host == NULL || host[0] == '\0' || out_addr == NULL)
+        return -1;
+    if (inet_pton(AF_INET, host, out_addr) == 1)
+        return 0;
+    struct hostent* he = gethostbyname(host);
+    if (he == NULL || he->h_addr_list == NULL || he->h_addr_list[0] == NULL)
+        return -2;
+    memcpy(out_addr, he->h_addr_list[0], sizeof(struct in_addr));
+    return 0;
+}
+
+static void apply_sock_timeouts(int fd, int32_t timeout_ms) {
+    if (timeout_ms < 200) timeout_ms = 200;
+    if (timeout_ms > 15000) timeout_ms = 15000;
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+int32_t ewok_net_tcp_probe(const char* host, uint16_t port, int32_t timeout_ms, int32_t* out_rtt_ms) {
+    if (out_rtt_ms != NULL)
+        *out_rtt_ms = -1;
+    if (host == NULL || port == 0)
+        return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (resolve_ipv4(host, &addr.sin_addr) != 0)
+        return -2;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -3;
+    apply_sock_timeouts(fd, timeout_ms);
+    uint64_t t0 = ewok_time_us();
+    int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+    uint64_t t1 = ewok_time_us();
+    close(fd);
+    if (rc < 0)
+        return -4;
+    if (out_rtt_ms != NULL) {
+        uint64_t dt_us = (t1 >= t0) ? (t1 - t0) : 0;
+        *out_rtt_ms = (int32_t)(dt_us / 1000u);
+    }
+    return 0;
+}
+
+int32_t ewok_net_http_request(
+    const char* host,
+    uint16_t port,
+    const char* method,
+    const char* path,
+    const char* req_body,
+    uint32_t req_body_len,
+    int32_t timeout_ms,
+    char* out,
+    uint32_t out_cap
+) {
+    if (host == NULL || port == 0 || out == NULL || out_cap < 2)
+        return -1;
+    out[0] = '\0';
+    if (method == NULL || method[0] == '\0')
+        method = "GET";
+    if (path == NULL || path[0] == '\0')
+        path = "/";
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (resolve_ipv4(host, &addr.sin_addr) != 0)
+        return -2;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -3;
+    apply_sock_timeouts(fd, timeout_ms);
+
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -4;
+    }
+
+    char hdr[1024];
+    int hlen;
+    bool needs_empty_cl = (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0);
+    if (req_body != NULL && req_body_len > 0) {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "%s %s HTTP/1.0\r\n"
+            "Host: %s:%u\r\n"
+            "User-Agent: EwokOS-NSH/1.3\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %u\r\n"
+            "Connection: close\r\n\r\n",
+            method, path, host, (unsigned)port, (unsigned)req_body_len);
+    } else if (needs_empty_cl) {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "%s %s HTTP/1.0\r\n"
+            "Host: %s:%u\r\n"
+            "User-Agent: EwokOS-NSH/1.3\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n",
+            method, path, host, (unsigned)port);
+    } else {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "%s %s HTTP/1.0\r\n"
+            "Host: %s:%u\r\n"
+            "User-Agent: EwokOS-NSH/1.3\r\n"
+            "Connection: close\r\n\r\n",
+            method, path, host, (unsigned)port);
+    }
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
+        close(fd);
+        return -5;
+    }
+
+    int sent = 0;
+    while (sent < hlen) {
+        int n = send(fd, hdr + sent, (size_t)(hlen - sent), 0);
+        if (n <= 0) {
+            close(fd);
+            return -6;
+        }
+        sent += n;
+    }
+    if (req_body != NULL && req_body_len > 0) {
+        uint32_t bsent = 0;
+        while (bsent < req_body_len) {
+            int n = send(fd, req_body + bsent, (size_t)(req_body_len - bsent), 0);
+            if (n <= 0) {
+                close(fd);
+                return -6;
+            }
+            bsent += (uint32_t)n;
+        }
+    }
+
+    uint32_t total = 0;
+    uint32_t max_read = out_cap - 1;
+    while (total < max_read) {
+        int n = recv(fd, out + total, (size_t)(max_read - total), 0);
+        if (n <= 0)
+            break;
+        total += (uint32_t)n;
+    }
+    out[total] = '\0';
+    close(fd);
+    return (int32_t)total;
+}
+
+/* ---- Raw TCP Socket Primitives (for WebSocket / streaming clients) ------- */
+
+int32_t ewok_tcp_connect(const char* host, uint16_t port, int32_t timeout_ms) {
+    if (host == NULL || port == 0)
+        return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (resolve_ipv4(host, &addr.sin_addr) != 0)
+        return -2;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -3;
+    apply_sock_timeouts(fd, timeout_ms);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -4;
+    }
+    return fd;
+}
+
+int32_t ewok_tcp_set_nonblock(int32_t fd, int32_t enable) {
+    if (fd < 0)
+        return -1;
+    if (enable) {
+        /* Clear SO_RCVTIMEO/SO_SNDTIMEO so netd's blocking-recv deadline sweeper
+         * never trips ETIMEDOUT on an idle non-blocking WebSocket connection. */
+        struct timeval zero_tv;
+        zero_tv.tv_sec = 0;
+        zero_tv.tv_usec = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        flags = 0;
+    if (enable)
+        flags |= O_NONBLOCK;
+    else
+        flags &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, flags);
+}
+
+int32_t ewok_tcp_send(int32_t fd, const uint8_t* data, uint32_t len) {
+    if (fd < 0 || (data == NULL && len > 0))
+        return -1;
+    if (len == 0)
+        return 0;
+    uint32_t sent = 0;
+    int spins = 0;
+    while (sent < len) {
+        errno = 0;
+        int n = send(fd, data + sent, (size_t)(len - sent), 0);
+        if (n > 0) {
+            sent += (uint32_t)n;
+            spins = 0;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && spins < 200) {
+            spins++;
+            usleep(2000);
+            continue;
+        }
+        return -1;
+    }
+    return (int32_t)sent;
+}
+
+/* Returns >0 bytes read, 0 on EOF, -2 on EAGAIN/EWOULDBLOCK, -1 on error. */
+int32_t ewok_tcp_recv(int32_t fd, uint8_t* out, uint32_t cap) {
+    if (fd < 0 || out == NULL || cap == 0)
+        return -1;
+    errno = 0;
+    int n = recv(fd, out, (size_t)cap, 0);
+    if (n > 0)
+        return (int32_t)n;
+    if (n == 0)
+        return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return -2;
+    return -1;
+}
+
+void ewok_tcp_close(int32_t fd) {
+    if (fd >= 0)
+        close(fd);
 }

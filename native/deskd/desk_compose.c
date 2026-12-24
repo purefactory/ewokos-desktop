@@ -372,11 +372,14 @@ bool pointer_in_rect(const desk_rect_t* r) {
 static bool pointer_in_tl_group(const win_t* w) {
     if (g_lock_win != NULL || g_ptr_y < w->y - TITLE_H || g_ptr_y >= w->y)
         return false;
-    int32_t cx0, cy0, cx1, cy1;
-    button_center(w, HIT_CLOSE, &cx0, &cy0);
-    button_center(w, HIT_MAXIMIZE, &cx1, &cy1);
-    (void)cy0; (void)cy1;
-    return g_ptr_x >= cx0 - g_th.tl_hit / 2 && g_ptr_x < cx1 + g_th.tl_hit / 2;
+    int32_t x0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF;
+    for (int k = 0; k < 3; k++) {
+        desk_rect_t br;
+        button_rect(w, k_tl_parts[k], &br);
+        if (br.x < x0) x0 = br.x;
+        if (br.x + br.w > x1) x1 = br.x + br.w;
+    }
+    return g_ptr_x >= x0 && g_ptr_x < x1;
 }
 
 bool button_enabled(const win_t* w, int part) {
@@ -443,13 +446,53 @@ static float tl_glyph_sdf(int part, float lx, float ly, bool maximized) {
     return t1 < t2 ? t1 : t2;
 }
 
-static void win_tl_visual_state(const win_t* w, bool* out_hover, int* out_pressed) {
+static float tl_sd_rounded_box(float px, float py, float bx, float by, float r) {
+    float qx = __builtin_fabsf(px) - bx + r;
+    float qy = __builtin_fabsf(py) - by + r;
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float inside = qx > qy ? qx : qy;
+    return __builtin_sqrtf(ox * ox + oy * oy) + (inside < 0.0f ? inside : 0.0f) - r;
+}
+
+static float caption_glyph_sdf(int part, float lx, float ly, bool maximized) {
+    if (part == HIT_CLOSE) {
+        float d1 = tl_sd_segment(lx, ly, -4.5f, -4.5f, 4.5f, 4.5f) - 0.48f;
+        float d2 = tl_sd_segment(lx, ly, -4.5f,  4.5f, 4.5f, -4.5f) - 0.48f;
+        return d1 < d2 ? d1 : d2;
+    }
+    if (part == HIT_MINIMIZE) {
+        return tl_sd_segment(lx, ly, -4.6f, 0.2f, 4.6f, 0.2f) - 0.48f;
+    }
+    if (!maximized) {
+        /* Crisp 1pt hollow square (Windows 11 Fluent maximize) */
+        float bx = __builtin_fabsf(lx) - 4.4f;
+        float by = __builtin_fabsf(ly) - 4.4f;
+        float outer = (bx > by ? bx : by);
+        float inner = -((bx > by ? bx : by) + 0.96f);
+        return outer > inner ? outer : inner;
+    }
+    /* Overlapping restore squares */
+    float ax = __builtin_fabsf(lx + 0.8f) - 3.6f;
+    float ay = __builtin_fabsf(ly - 0.8f) - 3.6f;
+    float a_box = ax > ay ? ax : ay;
+    float a_ring = a_box > -(a_box + 0.92f) ? a_box : -(a_box + 0.92f);
+    float d_top = tl_sd_segment(lx, ly, -1.6f, -4.4f, 4.4f, -4.4f) - 0.46f;
+    float d_rgt = tl_sd_segment(lx, ly,  4.4f, -4.4f, 4.4f,  1.6f) - 0.46f;
+    float d_back = d_top < d_rgt ? d_top : d_rgt;
+    return a_ring < d_back ? a_ring : d_back;
+}
+
+static void win_tl_visual_state(const win_t* w, bool* out_hover, int* out_hover_part, int* out_pressed) {
     bool group_hover = false;
+    int hovered_part = -1;
     if (g_tl_press_win != NULL) {
         group_hover = (g_tl_press_win == w);
     } else if (pointer_in_tl_group(w)) {
         hit_t hh = hit_at(g_ptr_x, g_ptr_y);
         group_hover = (hh.win == w);
+        if (group_hover && (hh.part == HIT_CLOSE || hh.part == HIT_MINIMIZE || hh.part == HIT_MAXIMIZE))
+            hovered_part = hh.part;
     }
     int pressed_part = -1;
     if (g_tl_press_win == w) {
@@ -460,25 +503,117 @@ static void win_tl_visual_state(const win_t* w, bool* out_hover, int* out_presse
                 button_rect(w, part, &hit);
                 if (pointer_in_rect(&hit)) {
                     pressed_part = part;
+                    hovered_part = part;
                     break;
                 }
             }
         }
     }
     *out_hover = group_hover;
+    if (out_hover_part != NULL) *out_hover_part = hovered_part;
     *out_pressed = pressed_part;
 }
 
-static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int pressed_part) {
+static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int pressed_part) {
+    bool focused = w->focused;
+    bool is_max = (w->state == DESK_WIN_STATE_MAXIMIZED);
+    bool is_pill = (g_th.btn_style == 2u);
+    int32_t ox = w->x - WIN_BORDER;
+    int32_t oy = w->y - TITLE_H;
+    int32_t ow = w->w + 2 * WIN_BORDER;
+    int32_t oh = w->h + TITLE_H + WIN_BORDER;
+    float fw = (float)ow, fh = (float)oh, fr = (float)WIN_RADIUS;
+    float gs = (float)scale_tok_px(18) / 10.0f;
+    if (gs < 0.7f) gs = 0.7f;
+
+    for (int k = 0; k < 3; k++) {
+        int part = g_th.btn_order[k];
+        desk_rect_t br;
+        button_rect(w, part, &br);
+        bool enabled = button_enabled(w, part);
+        bool hovered = enabled && (hovered_part == part);
+        bool pressed = enabled && (pressed_part == part);
+
+        uint32_t bg = 0u;
+        uint32_t fg = focused ? g_th.btn_fg : g_th.btn_fg_inactive;
+        if (!enabled) {
+            fg = g_th.btn_fg_inactive;
+        } else if (part == HIT_CLOSE && (hovered || pressed)) {
+            bg = g_th.btn_close_hover_bg;
+            if (pressed) {
+                uint32_t a = (bg >> 24) & 0xFFu;
+                uint32_t r = ((bg >> 16) & 0xFFu) * 4u / 5u;
+                uint32_t g = ((bg >> 8) & 0xFFu) * 4u / 5u;
+                uint32_t b = (bg & 0xFFu) * 4u / 5u;
+                bg = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            fg = g_th.btn_close_hover_fg;
+        } else if (pressed) {
+            bg = g_th.btn_pressed_bg;
+        } else if (hovered) {
+            bg = g_th.btn_hover_bg;
+        }
+
+        uint32_t bg_a = (bg >> 24) & 0xFFu;
+        int32_t x0 = i_max2(br.x, g_clip_x0);
+        int32_t x1 = i_min2(br.x + br.w, g_clip_x1);
+        int32_t y0 = i_max2(br.y, g_clip_y0);
+        int32_t y1 = i_min2(br.y + br.h, g_clip_y1);
+        float fcx = (float)br.x + (float)br.w * 0.5f;
+        float fcy = (float)br.y + (float)br.h * 0.5f;
+        float pr = is_pill ? ((float)br.h * 0.42f) : 0.0f;
+
+        for (int32_t py = y0; py < y1; py++) {
+            float ly = (float)py + 0.5f - fcy;
+            for (int32_t px = x0; px < x1; px++) {
+                /* Keep caption/pill hover background strictly inside the window's top rounded corners */
+                float wcov = 1.0f;
+                if (fr > 0.5f) {
+                    float d_win = tl_sd_rounded_box((float)(px - ox) + 0.5f - fw * 0.5f,
+                            (float)(py - oy) + 0.5f - fh * 0.5f,
+                            fw * 0.5f, fh * 0.5f, fr);
+                    wcov = d_clamp(0.5f - d_win, 0.0f, 1.0f);
+                    if (wcov <= 0.0f) continue;
+                }
+                float lx = (float)px + 0.5f - fcx;
+                if (bg_a > 0u) {
+                    float bcov = wcov;
+                    if (is_pill) {
+                        float dp = tl_sd_rounded_box(lx, ly, (float)br.w * 0.5f - 0.5f,
+                                (float)br.h * 0.5f - 0.5f, pr);
+                        bcov *= d_clamp(0.5f - dp, 0.0f, 1.0f);
+                    }
+                    if (bcov > 0.0f) {
+                        uint32_t eff_a = (uint32_t)((float)bg_a * bcov + 0.5f);
+                        if (eff_a > 0u)
+                            blend_px(px, py, 0xFF000000u | (bg & 0x00FFFFFFu), (eff_a * 256u) / 255u);
+                    }
+                }
+                float gd = caption_glyph_sdf(part, lx / gs, ly / gs, is_max) * gs;
+                float gcov = d_clamp(0.5f - gd, 0.0f, 1.0f) * wcov;
+                if (!enabled) gcov *= 0.35f;
+                if (gcov > 0.0f) {
+                    uint32_t ga = (uint32_t)(gcov * 256.0f + 0.5f);
+                    blend_px(px, py, 0xFF000000u | (fg & 0x00FFFFFFu), ga);
+                }
+            }
+        }
+    }
+}
+
+static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int hovered_part, int pressed_part) {
+    if (g_th.btn_style == 1u || g_th.btn_style == 2u) {
+        draw_caption_or_pill_buttons(w, hovered_part, pressed_part);
+        return;
+    }
     bool focused = w->focused;
     bool colored_state = focused || group_hover;
-    /* Detect monochrome green themes (e.g. ar-green) where close button is green, not red. */
-    bool mono_tl = (((g_th.tl_close >> 8) & 0xFFu) > ((g_th.tl_close >> 16) & 0xFFu) + 40u);
+    bool mono_tl = g_th.tl_mono;
     float rad = (float)(g_th.tl_d > 0 ? g_th.tl_d : 14) * 0.5f;
     int32_t box = (int32_t)(rad + 2.0f);
 
     for (int k = 0; k < 3; k++) {
-        int part = k_tl_parts[k];
+        int part = g_th.btn_order[k];
         int32_t cx, cy;
         button_center(w, part, &cx, &cy);
         bool enabled = button_enabled(w, part);
@@ -601,31 +736,43 @@ static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int pressed
     }
 }
 
-/* `text` centred in the title box from x0, clipped to the compose region. */
+/* `text` aligned in the title box from x0, clipped to the compose region. */
 static void title_text_box(dui_font_t* f, int32_t px, int32_t x0, int32_t oy, int32_t avail,
-        const char* text, bool focused) {
+        const char* text, bool focused, int align) {
     int32_t cx0 = i_max2(x0, g_clip_x0), cy0 = i_max2(oy + 1, g_clip_y0);
     int32_t cx1 = i_min2(x0 + avail, g_clip_x1), cy1 = i_min2(oy + TITLE_H - 1, g_clip_y1);
     if (cx0 >= cx1 || cy0 >= cy1) return;
     if (px < DUI_FONT_MIN_PX) px = DUI_FONT_MIN_PX;
     dui_text_draw_box_clipped(&g_fb, f, px, x0, oy + 1, avail, TITLE_H - 2, text,
             0xFF000000u | (focused ? g_th.title_fg_active : g_th.title_fg_inactive),
-            DUI_ALIGN_CENTER, true, true, cx0, cy0, cx1 - cx0, cy1 - cy0);
+            align, true, true, cx0, cy0, cx1 - cx0, cy1 - cy0);
 }
 
-/* Centred, single-line title with ellipsis, clipped between the traffic-light
- * group and the right edge of the titlebar. */
+/* Single-line title with ellipsis, respecting button side (left or right)
+ * and title alignment (center or left). */
 static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) {
-    int32_t cx_max, cy;
-    button_center(w, HIT_MAXIMIZE, &cx_max, &cy);
-    (void)cy;
-    int32_t x0 = cx_max + g_th.tl_hit / 2 + 4;
-    int32_t x1 = ox + ow - 8;
+    int32_t btn_min_x = ox + ow, btn_max_x = ox;
+    for (int k = 0; k < 3; k++) {
+        desk_rect_t br;
+        button_rect(w, k_tl_parts[k], &br);
+        if (br.x < btn_min_x) btn_min_x = br.x;
+        if (br.x + br.w > btn_max_x) btn_max_x = br.x + br.w;
+    }
+    int32_t pad = scale_tok_px(28);
+    int32_t x0, x1;
+    if (g_th.btn_side == 1u) {
+        x0 = ox + pad;
+        x1 = btn_min_x - 8;
+    } else {
+        x0 = btn_max_x + 4;
+        x1 = ox + ow - 8;
+    }
     int32_t avail = x1 - x0;
     if (avail <= 0) return;
     dui_font_t* f = dui_font_family(g_th.title_font);
     if (f == NULL) f = dui_font_role(DUI_FONT_ROLE_TITLE);
     int32_t px = g_th.title_font_px;
+    int align = (g_th.title_align == 1u) ? DUI_ALIGN_LEFT : DUI_ALIGN_CENTER;
     char buf[DESK_MAX_TITLE + 8];
     const char* text = w->title;
     int32_t tw = dui_text_width(f, px, text);
@@ -653,21 +800,21 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
         (void)len;
         if (n == 0) {
             /* very narrow: just the ellipsis clipped */
-            title_text_box(f, px, x0, oy, avail, "\xE2\x80\xA6", w->focused);
+            title_text_box(f, px, x0, oy, avail, "\xE2\x80\xA6", w->focused, align);
             return;
         }
         memcpy(buf + n, "\xE2\x80\xA6", 4);
         text = buf;
-    } else {
+    } else if (align == DUI_ALIGN_CENTER) {
         /* Optically centre across the full window width when the text fits
-         * cleanly clear of the traffic lights and right margin. */
+         * cleanly clear of the button group and opposite margin. */
         int32_t full_left = ox + (ow - tw) / 2;
         if (full_left >= x0 && full_left + tw <= x1) {
-            title_text_box(f, px, ox, oy, ow, text, w->focused);
+            title_text_box(f, px, ox, oy, ow, text, w->focused, DUI_ALIGN_CENTER);
             return;
         }
     }
-    title_text_box(f, px, x0, oy, avail, text, w->focused);
+    title_text_box(f, px, x0, oy, avail, text, w->focused, align);
 }
 
 /* Unified macOS-style window shadow parameters for both decorated and CSD
@@ -720,10 +867,21 @@ static void draw_title_strip(const win_t* w, int32_t ox, int32_t oy, int32_t ow)
         blend_title_span(w, ox, oy, 0, ow, 0, false);
         return;
     }
-    int32_t cx, cy;
-    button_center(w, k_tl_parts[2], &cx, &cy);
-    int32_t left = i_max2(WIN_RADIUS, cx - (w->x - WIN_BORDER) + g_th.tl_d);
+    int32_t left = WIN_RADIUS + 1;
     int32_t right = WIN_RADIUS + 1;
+    int32_t win_ox = w->x - WIN_BORDER;
+    int32_t win_ow = w->w + 2 * WIN_BORDER;
+    for (int k = 0; k < 3; k++) {
+        desk_rect_t br;
+        button_rect(w, k_tl_parts[k], &br);
+        if (g_th.btn_side == 1u) {
+            int32_t rpad = (win_ox + win_ow) - br.x + 4;
+            if (rpad > right) right = rpad;
+        } else {
+            int32_t lpad = (br.x + br.w) - win_ox + 4;
+            if (lpad > left) left = lpad;
+        }
+    }
     if (left + right >= i_min2(ow, sw))
         return;
     int32_t shift = sw / 2 - ow / 2;
@@ -1676,9 +1834,9 @@ void surface_buf_release(int32_t shm_id, uint32_t* px, bool gpu_dma) {
  * strip (~180 KB) once at animation start so macOS Genie & Open animations
  * smoothly warp/scale the full window frame at 60-120 fps. */
 static uint64_t compute_titlebar_key(const win_t* w, int32_t ow, int32_t th,
-        bool group_hover, int pressed_part) {
+        bool group_hover, int hovered_part, int pressed_part) {
     uint64_t h = 0xcbf29ce484222325ull;
-    uint32_t words[9] = {
+    uint32_t words[11] = {
         (uint32_t)ow,
         (uint32_t)th,
         (uint32_t)WIN_RADIUS,
@@ -1686,13 +1844,15 @@ static uint64_t compute_titlebar_key(const win_t* w, int32_t ow, int32_t th,
             | ((w->backdrop_style != DESK_BACKDROP_NONE) ? 2u : 0u)
             | (group_hover ? 4u : 0u)
             | ((w->state == DESK_WIN_STATE_MAXIMIZED) ? 8u : 0u),
+        (uint32_t)hovered_part,
         (uint32_t)pressed_part,
         w->flags & (DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_MAXIMIZABLE),
         g_theme_generation,
         (uint32_t)g_th.title_font_px,
         (uint32_t)g_th.tl_d,
+        ((uint32_t)g_th.btn_side << 8) | ((uint32_t)g_th.btn_style << 4) | (uint32_t)g_th.title_align,
     };
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 11; i++) {
         h ^= (uint64_t)words[i];
         h *= 0x100000001b3ull;
     }
@@ -1713,9 +1873,10 @@ void win_capture_title_snap(win_t* w) {
         return;
 
     bool group_hover = false;
+    int hovered_part = -1;
     int pressed_part = -1;
-    win_tl_visual_state(w, &group_hover, &pressed_part);
-    uint64_t key = compute_titlebar_key(w, ow, th, group_hover, pressed_part);
+    win_tl_visual_state(w, &group_hover, &hovered_part, &pressed_part);
+    uint64_t key = compute_titlebar_key(w, ow, th, group_hover, hovered_part, pressed_part);
     if (w->title_snap != NULL && w->title_snap_w == ow &&
             w->title_snap_h == th && w->title_snap_key == key) {
         return;
@@ -1804,7 +1965,7 @@ void win_capture_title_snap(win_t* w) {
     tmp.x = WIN_BORDER;
     tmp.y = th;
     tmp.title_snap = NULL;
-    draw_traffic_lights_ex(&tmp, group_hover, pressed_part);
+    draw_traffic_lights_ex(&tmp, group_hover, hovered_part, pressed_part);
     draw_title_text(&tmp, 0, 0, ow);
 
     g_fb = saved_fb;
@@ -1818,7 +1979,11 @@ void win_capture_title_snap(win_t* w) {
 /* Locate the bottom Dock panel's right-side minimized tray slot as the target
  * for macOS Genie Effect minimize & restore animations. */
 void find_dock_genie_target(const win_t* w, desk_rect_t* out) {
-    (void)w;
+    if (w != NULL && w->has_min_target &&
+            w->min_target.w > 0 && w->min_target.h > 0) {
+        *out = w->min_target;
+        return;
+    }
     if ((g_wm_policy.flags & DESK_WM_POLICY_FLAG_HAS_MIN_TARGET) != 0u &&
             g_wm_policy.min_target.w > 0 && g_wm_policy.min_target.h > 0) {
         *out = g_wm_policy.min_target;

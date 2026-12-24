@@ -15,7 +15,7 @@ import {
   setWindowBackdrop,
   tokens,
 } from "./system";
-import { theme } from "./theme";
+import { resolveMenuBarTheme, theme } from "./theme";
 
 export interface ControlCenterProps {
   open: () => boolean;
@@ -29,11 +29,13 @@ export interface ControlCenterProps {
 
 const CC_WIN_ID = "control-center";
 
-export function computeDesktopControlCenterBounds(area: Rect) {
+export function computeDesktopControlCenterBounds(area: Rect, anchorBottom = false) {
   const width = Math.min(336, Math.max(296, area.width - 20));
   const height = 318;
-  const x = Math.max(area.x + 8, area.x + area.width - width - 10);
-  const y = area.y + theme.menuBar.height + 6;
+  const x = Math.max(area.x + 8, area.x + area.width - width - 12);
+  const y = anchorBottom
+    ? Math.max(area.y + 8, area.y + area.height - 48 - height - 10)
+    : area.y + theme.menuBar.height + 6;
   return { x, y, width, height };
 }
 
@@ -104,18 +106,52 @@ function readLocalX(ev?: PointerPosEvent): number | null {
 
 export function ControlCenter(props: ControlCenterProps) {
   const wifiOn = signal(true);
-  const btOn = signal(true);
+  const btOn = signal(false);
   const airDropOn = signal(true);
+  const netLabel = signal("Checking…");
+  const btLabel = signal("Checking…");
+  const btAvail = signal(false);
   const brightness = signal(0.8);
   const volume = signal(0.72);
   let activeSlider: "brightness" | "volume" | null = null;
 
+  const refreshLiveConn = () => {
+    void (async () => {
+      const [w, n, b] = await Promise.all([
+        host.call<{ available?: boolean; connected?: boolean; ssid?: string }>("ewok.wifi.state", {}).catch(() => null),
+        host.call<{ connected?: boolean; ip?: string; kind?: string }>("ewok.net.info", {}).catch(() => null),
+        host.call<{ available?: boolean; powered?: boolean }>("ewok.bt.state", {}).catch(() => null),
+      ]);
+      if (w?.available) {
+        wifiOn.set(Boolean(w.connected));
+        netLabel.set(w.connected && w.ssid ? w.ssid : "Not Connected");
+      } else if (n?.connected) {
+        wifiOn.set(true);
+        netLabel.set(n.ip ? `LAN ${n.ip}` : "Ethernet");
+      } else {
+        wifiOn.set(false);
+        netLabel.set("Offline");
+      }
+      if (b?.available) {
+        btAvail.set(true);
+        btOn.set(Boolean(b.powered));
+        btLabel.set(b.powered ? "On" : "Off");
+      } else {
+        btAvail.set(false);
+        btOn.set(false);
+        btLabel.set("Unavailable");
+      }
+    })();
+  };
+
   const isLight = () => tokens()["--is-light"];
   const isPixel = () => tokens()["--is-pixel"];
+  const isFluent = () => tokens()["--ui-style"] === "fluent";
+  const anchorBottom = () => !resolveMenuBarTheme(prefs()).visible;
 
   const bounds = () => {
     const a = display()?.safe ?? props.area();
-    return computeDesktopControlCenterBounds(a);
+    return computeDesktopControlCenterBounds(a, anchorBottom());
   };
 
   let lastKey = "";
@@ -134,8 +170,8 @@ export function ControlCenter(props: ControlCenterProps) {
     void setWindowBackdrop(CC_WIN_ID, {
       style: isPixel() ? "none" : "acrylic",
       radius: 22,
-      tint: isLight() ? 0x38eef2f8 : 0x481a1e28,
-      cornerRadius: 20,
+      tint: isLight() ? 0x38eef2f8 : isFluent() ? 0x521e1e1e : 0x481a1e28,
+      cornerRadius: isFluent() ? 8 : 20,
     });
   };
   effect(() => {
@@ -148,6 +184,7 @@ export function ControlCenter(props: ControlCenterProps) {
       return;
     }
     syncCcWindow();
+    refreshLiveConn();
     if (ccTimer) clearTimeout(ccTimer);
     ccTimer = setTimeout(() => {
       ccTimer = null;
@@ -164,7 +201,9 @@ export function ControlCenter(props: ControlCenterProps) {
       ? "rgba(2, 16, 6, 0.94)"
       : isLight()
         ? "rgba(240, 244, 250, 0.88)"
-        : "rgba(30, 34, 44, 0.86)";
+        : isFluent()
+          ? "rgba(32, 32, 32, 0.95)"
+          : "rgba(30, 34, 44, 0.86)";
   const panelBorder = () =>
     isPixel()
       ? "rgba(0, 255, 65, 0.40)"
@@ -207,8 +246,18 @@ export function ControlCenter(props: ControlCenterProps) {
       .catch(() => {});
   };
 
-  const settingsItem = () => props.dock.find((i) => i.id === "settings");
-  const taskmgrItem = () => props.dock.find((i) => i.id === "taskmgr");
+  const settingsItem = () =>
+    props.dock.find(
+      (i) => i.id === "settings" || i.id === "com.ewokos.settings" || i.icon === "settings",
+    );
+  const taskmgrItem = () =>
+    props.dock.find(
+      (i) =>
+        i.id === "taskmgr" ||
+        i.id === "com.ewokos.taskmgr" ||
+        i.icon === "activity" ||
+        i.icon === "taskmgr",
+    );
 
   const SLIDER_W = 280;
   const updateSlider = (which: "brightness" | "volume", ev?: PointerPosEvent) => {
@@ -264,6 +313,48 @@ export function ControlCenter(props: ControlCenterProps) {
     </View>
   );
 
+  const fluentTile = (
+    label: string,
+    active: () => boolean,
+    icon: (c: string) => string,
+    onPress: () => void,
+  ) => (
+    <View
+      accessible={true}
+      role="button"
+      accessibilityLabel={label}
+      style={{
+        flex: 1,
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 6,
+      }}
+      onPress={onPress}
+    >
+      <View
+        hoverStyle={{ backgroundColor: active() ? accentBlue() : "#FFFFFF1C" }}
+        style={{
+          width: "100%",
+          height: 44,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: active() ? accentBlue() : "#FFFFFF16",
+          backgroundColor: active() ? accentBlue() : "#FFFFFF10",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Image
+          src={icon(active() ? "#000000" : fg())}
+          style={{ width: 17, height: 17 }}
+        />
+      </View>
+      <Text numberOfLines={1} style={{ fontSize: 11, color: fg(), textAlign: "center" }}>
+        {label}
+      </Text>
+    </View>
+  );
+
   return (
     <Window
       id={CC_WIN_ID}
@@ -282,14 +373,178 @@ export function ControlCenter(props: ControlCenterProps) {
         if (!open) props.onClose(true);
       }}
     >
-      <If when={props.open()}>
+      <If when={props.open() && isFluent()}>
+        {/* Authentic Windows 11 Quick Settings Flyout */}
+        <View
+          accessible={true}
+          accessibilityLabel="Quick Settings"
+          style={{
+            width: bounds().width,
+            height: bounds().height,
+            borderRadius: 8,
+            backgroundColor: panelBg(),
+            borderWidth: 1,
+            borderColor: panelBorder(),
+            overflow: "hidden",
+            flexDirection: "column",
+            justifyContent: "space-between",
+          }}
+          onMouseUp={() => {
+            activeSlider = null;
+          }}
+        >
+          <View style={{ flex: 1, padding: 14, gap: 12, flexDirection: "column" }}>
+            {/* Row 1: 3 Fluent Quick Toggle Tiles */}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {fluentTile("Network", wifiOn, iconWifi, () => refreshLiveConn())}
+              {fluentTile("Bluetooth", btOn, iconBluetooth, () => {
+                if (btAvail()) {
+                  const next = !btOn();
+                  void host
+                    .call("ewok.bt.cmd", { op: next ? "open" : "close" })
+                    .finally(() => refreshLiveConn());
+                } else {
+                  refreshLiveConn();
+                }
+              })}
+              {fluentTile("Nearby sharing", airDropOn, iconAirDrop, () =>
+                airDropOn.set(!airDropOn()),
+              )}
+            </View>
+
+            {/* Row 2: 3 Fluent Quick Toggle Tiles */}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {fluentTile("Touch keyboard", props.keyboardOpen, iconKeyboard, () => {
+                const willOpen = !props.keyboardOpen();
+                props.onToggleKeyboard();
+                if (willOpen) props.onClose(false);
+              })}
+              {fluentTile(isLight() ? "Light mode" : "Dark mode", () => !isLight(), iconAppearance, toggleAppearance)}
+              {fluentTile("Task Manager", () => false, iconActivity, () => {
+                props.onClose(false);
+                const item = taskmgrItem();
+                if (item) props.onLaunch(item);
+              })}
+            </View>
+
+            {/* Windows 11 Horizontal Brightness Slider */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingTop: 2 }}>
+              <Image src={iconSun(fg())} style={{ width: 16, height: 16 }} />
+              <View
+                accessible={true}
+                role="slider"
+                accessibilityLabel="Display Brightness"
+                style={{
+                  flex: 1,
+                  height: 20,
+                  justifyContent: "center",
+                }}
+                onPressDown={(ev?: PointerPosEvent) => {
+                  activeSlider = "brightness";
+                  updateSlider("brightness", ev);
+                }}
+                onMouseMove={(ev?: PointerPosEvent) => {
+                  if (activeSlider === "brightness") updateSlider("brightness", ev);
+                }}
+                onPressUp={() => {
+                  activeSlider = null;
+                }}
+              >
+                <View style={{ height: 4, borderRadius: 2, backgroundColor: "#FFFFFF24", overflow: "hidden" }}>
+                  <View
+                    style={{
+                      width: `${Math.round(brightness() * 100)}%`,
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: accentBlue(),
+                    }}
+                  />
+                </View>
+              </View>
+            </View>
+
+            {/* Windows 11 Horizontal Volume Slider */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <Image src={iconVolume(fg())} style={{ width: 16, height: 16 }} />
+              <View
+                accessible={true}
+                role="slider"
+                accessibilityLabel="System Volume"
+                style={{
+                  flex: 1,
+                  height: 20,
+                  justifyContent: "center",
+                }}
+                onPressDown={(ev?: PointerPosEvent) => {
+                  activeSlider = "volume";
+                  updateSlider("volume", ev);
+                }}
+                onMouseMove={(ev?: PointerPosEvent) => {
+                  if (activeSlider === "volume") updateSlider("volume", ev);
+                }}
+                onPressUp={() => {
+                  activeSlider = null;
+                }}
+              >
+                <View style={{ height: 4, borderRadius: 2, backgroundColor: "#FFFFFF24", overflow: "hidden" }}>
+                  <View
+                    style={{
+                      width: `${Math.round(volume() * 100)}%`,
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: accentBlue(),
+                    }}
+                  />
+                </View>
+              </View>
+            </View>
+          </View>
+
+          {/* Windows 11 Quick Settings Footer Bar */}
+          <View
+            style={{
+              height: 42,
+              backgroundColor: isLight() ? "#E8E8E8F5" : "#191919F5",
+              borderTopWidth: 1,
+              borderColor: panelBorder(),
+              paddingHorizontal: 14,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <Text style={{ fontSize: 12, color: fg() }}>100%  ·  {netLabel()}</Text>
+            <View
+              accessible={true}
+              role="button"
+              accessibilityLabel="All settings"
+              hoverStyle={{ backgroundColor: "#FFFFFF14" }}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 4,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              onPress={() => {
+                props.onClose(false);
+                const item = settingsItem();
+                if (item) props.onLaunch(item);
+              }}
+            >
+              <Image src={iconSettings(fg())} style={{ width: 15, height: 15 }} />
+            </View>
+          </View>
+        </View>
+      </If>
+      <If when={props.open() && !isFluent()}>
         <View
           accessible={true}
           accessibilityLabel="Control Center"
           style={{
             width: bounds().width,
             height: bounds().height,
-            borderRadius: 20,
+            borderRadius: isFluent() ? 8 : 20,
             backgroundColor: panelBg(),
             borderWidth: 1,
             borderColor: panelBorder(),
@@ -313,12 +568,17 @@ export function ControlCenter(props: ControlCenterProps) {
                 justifyContent: "space-between",
               }}
             >
-              {connRow("Wi-Fi", () => (wifiOn() ? "EwokNet-5G" : "Off"), wifiOn, iconWifi, () =>
-                wifiOn.set(!wifiOn()),
-              )}
-              {connRow("Bluetooth", () => (btOn() ? "On" : "Off"), btOn, iconBluetooth, () =>
-                btOn.set(!btOn()),
-              )}
+              {connRow("Network", () => netLabel(), wifiOn, iconWifi, () => refreshLiveConn())}
+              {connRow("Bluetooth", () => btLabel(), btOn, iconBluetooth, () => {
+                if (btAvail()) {
+                  const next = !btOn();
+                  void host
+                    .call("ewok.bt.cmd", { op: next ? "open" : "close" })
+                    .finally(() => refreshLiveConn());
+                } else {
+                  refreshLiveConn();
+                }
+              })}
               {connRow(
                 "AirDrop",
                 () => (airDropOn() ? "Contacts Only" : "Off"),

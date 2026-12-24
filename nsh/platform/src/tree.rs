@@ -69,6 +69,28 @@ pub struct InputState {
     pub undo_stack: Vec<(String, usize)>,
     /// Redo history snapshots `(value, caret)`.
     pub redo_stack: Vec<(String, usize)>,
+    /// Active uncommitted IME composition text (inserted visually at `caret`).
+    pub preedit: String,
+    /// Selection / cursor byte range inside `preedit`.
+    pub preedit_cursor: (usize, usize),
+}
+
+/// Snapshot of the focused text input's state and surface-local caret rect,
+/// reported to `deskd` via `DESK_REQ_TEXT_INPUT_STATE` for IME candidate positioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FocusedInputState {
+    /// Whether an editable `<Input>` currently holds focus in this surface.
+    pub active: bool,
+    /// `DESK_INPUT_PURPOSE_*`: 0 = text, 1 = number, 2 = password.
+    pub purpose: u32,
+    /// Caret X coordinate in surface-local logical pixels.
+    pub cursor_x: i32,
+    /// Caret Y coordinate in surface-local logical pixels.
+    pub cursor_y: i32,
+    /// Caret width in logical pixels.
+    pub cursor_w: i32,
+    /// Caret height in logical pixels.
+    pub cursor_h: i32,
 }
 
 impl InputState {
@@ -126,6 +148,16 @@ impl InputState {
         self.value.drain(start..end);
         self.caret = start;
         self.selection_anchor = None;
+        true
+    }
+
+    /// Clears any active IME preedit text; returns `true` if preedit was non-empty.
+    pub fn clear_preedit(&mut self) -> bool {
+        if self.preedit.is_empty() && self.preedit_cursor == (0, 0) {
+            return false;
+        }
+        self.preedit.clear();
+        self.preedit_cursor = (0, 0);
         true
     }
 
@@ -284,6 +316,17 @@ pub enum PendingTreeAction {
         /// Monotonic edit counter.
         count: u32,
     },
+    /// Programmatic scroll (`ScrollTo` / `ScrollToEnd` / `ScrollBy`) updated a
+    /// scroll view's offset; flush to `control.scroll` so core & `onScroll` stay
+    /// synchronized with the view tree.
+    ScrollChanged {
+        /// Target `<Scroll>` node id.
+        id: NodeId,
+        /// New clamped scroll offset.
+        offset: Point<Points>,
+        /// Monotonic applied counter.
+        applied: u32,
+    },
 }
 
 /// The retained view tree of an EwokOS NSH surface.
@@ -404,6 +447,16 @@ impl ViewTree {
                             EventKind::ChangeText,
                             EventPayload::Text { text, count },
                         );
+                        dispatched = true;
+                    }
+                }
+                PendingTreeAction::ScrollChanged {
+                    id,
+                    offset,
+                    applied,
+                } => {
+                    if self.nodes.contains_key(&id) {
+                        control.scroll(id, offset, applied);
                         dispatched = true;
                     }
                 }
@@ -697,6 +750,13 @@ impl ViewTree {
                     node.scroll.offset.y = Points(node.scroll.offset.y.0 + dy.0);
                     node.scroll.applied = node.scroll.applied.wrapping_add(1);
                     Self::clamp_scroll_node(node);
+                    let offset = node.scroll.offset;
+                    let applied = node.scroll.applied;
+                    self.pending_actions.push(PendingTreeAction::ScrollChanged {
+                        id,
+                        offset,
+                        applied,
+                    });
                 }
                 touched.push(id);
             }
@@ -819,6 +879,36 @@ impl ViewTree {
                         node.scroll.offset = Point { x, y };
                         node.scroll.applied = node.scroll.applied.wrapping_add(1);
                         Self::clamp_scroll_node(node);
+                        let offset = node.scroll.offset;
+                        let applied = node.scroll.applied;
+                        self.pending_actions.push(PendingTreeAction::ScrollChanged {
+                            id,
+                            offset,
+                            applied,
+                        });
+                    }
+                    touched.push(id);
+                }
+                Command::ScrollToEnd { .. } => {
+                    if let Some(node) = self.nodes.get_mut(&id) {
+                        let max_x =
+                            (node.scroll.content_size.width.0 - node.frame.size.width.0).max(0.0);
+                        let max_y =
+                            (node.scroll.content_size.height.0 - node.frame.size.height.0).max(0.0);
+                        if node.scroll.horizontal {
+                            node.scroll.offset.x = Points(max_x);
+                        } else {
+                            node.scroll.offset.y = Points(max_y);
+                        }
+                        node.scroll.applied = node.scroll.applied.wrapping_add(1);
+                        Self::clamp_scroll_node(node);
+                        let offset = node.scroll.offset;
+                        let applied = node.scroll.applied;
+                        self.pending_actions.push(PendingTreeAction::ScrollChanged {
+                            id,
+                            offset,
+                            applied,
+                        });
                     }
                     touched.push(id);
                 }

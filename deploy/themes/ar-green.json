@@ -1,7 +1,14 @@
 {
   "name": "ar-green",
+  "displayName": "AR Pixel",
+  "subtitle": "Green HUD",
+  "author": "EwokOS",
+  "version": "1.0.0",
+  "order": 60,
   "extends": "macos-dark",
   "tokens": {
+    "--traffic-mono": "true",
+    "--allow-accent-override": "false",
     "--color-accent": "#00FF41",
     "--color-text": "#39FF6A",
     "--color-text-secondary": "#1FD44E",

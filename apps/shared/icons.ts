@@ -357,6 +357,26 @@ export const APP_ICONS: Record<string, string> = {
       `</g>`,
   }),
 
+  // 8b. Agent — Deep Indigo-Violet studio tile + crisp luminous AI spark emblem
+  agent: tile({
+    darkTile: true,
+    defs:
+      vgrad("bg", "#818CF8", "#4F46E5", "#312E81") +
+      `<radialGradient id="agGlow" cx="0.32" cy="0.22" r="0.76">` +
+      `<stop offset="0" stop-color="#E0E7FF" stop-opacity="0.52"/>` +
+      `<stop offset="1" stop-color="#312E81" stop-opacity="0"/>` +
+      `</radialGradient>` +
+      vgrad("agCore", "#FFFFFF", "#EEF2FF", "#C7D2FE"),
+    body:
+      `<rect x="8" y="8" width="112" height="112" fill="url(#agGlow)"/>` +
+      `<g filter="url(#fg)">` +
+      `<rect x="24" y="28" width="80" height="62" rx="20" fill="#FFFFFF" fill-opacity="0.16" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6"/>` +
+      `<path d="M44 90L38 104L58 90Z" fill="#FFFFFF" fill-opacity="0.22"/>` +
+      `<path d="M64 38L70.2 53.8L86 60L70.2 66.2L64 82L57.8 66.2L42 60L57.8 53.8Z" fill="url(#agCore)"/>` +
+      `<circle cx="88" cy="42" r="4" fill="#A5B4FC"/>` +
+      `</g>`,
+  }),
+
   // 8. Hello — Warm Apple Amber-Tangerine studio tile + sculpted 3D faceted 4-point compass star
   hello: tile({
     defs:
@@ -505,6 +525,7 @@ function normalizeIconKey(raw: string): string {
   if (s.includes("video")) return "video";
   if (s.includes("prism")) return "prism";
   if (s.includes("weather") || s.includes("天气")) return "weather";
+  if (s.includes("agent") || s.includes("ceo")) return "agent";
   if (s.includes("hello")) return "hello";
   return s;
 }

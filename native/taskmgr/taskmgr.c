@@ -1524,7 +1524,7 @@ static void resize_surface(app_t* a, uint32_t nw, uint32_t nh) {
 
     desk_surface_t next;
     memset(&next, 0, sizeof(next));
-    if (desk_surface_create(a->conn, nw, nh, DESK_SURFACE_FLAG_OPAQUE, &next) != DESK_OK)
+    if (desk_surface_create(a->conn, nw, nh, DESK_SURFACE_FLAG_ALPHA, &next) != DESK_OK)
         return;
     if (desk_win_set_surface(a->conn, a->win_id, next.id) == DESK_OK) {
         desk_surface_destroy(a->conn, &a->surf);
@@ -1836,7 +1836,7 @@ int main(void) {
         init_h = (uint32_t)sh;
     }
 
-    int32_t st = desk_surface_create(a.conn, init_w, init_h, DESK_SURFACE_FLAG_OPAQUE, &a.surf);
+    int32_t st = desk_surface_create(a.conn, init_w, init_h, DESK_SURFACE_FLAG_ALPHA, &a.surf);
     if (st != DESK_OK) {
         fprintf(stderr, "taskmgr: surface_create failed (%d)\n", (int)st);
         desk_disconnect(a.conn);

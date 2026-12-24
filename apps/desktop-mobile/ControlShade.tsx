@@ -185,6 +185,14 @@ function readLocalY(ev?: SliderEvent): number | null {
   return null;
 }
 
+function readLocalX(ev?: SliderEvent): number | null {
+  if (!ev) return null;
+  if (ev.position && typeof ev.position.x === "number") return ev.position.x;
+  const t0 = ev.touches?.[0];
+  if (t0?.position && typeof t0.position.x === "number") return t0.position.x;
+  return null;
+}
+
 interface AudioTrack {
   name: string;
   title: string;
@@ -218,6 +226,7 @@ const DEFAULT_TRACKS: AudioTrack[] = Object.keys(KNOWN_AUDIO_META).map((name) =>
 export function ControlShade(props: ControlShadeProps) {
   const isLight = () => shellTokens()["--is-light"];
   const isPixel = () => shellTokens()["--is-pixel"];
+  const isFluent = () => shellTokens()["--ui-style"] === "fluent";
   const accent = () => shellTokens()["--color-accent"];
 
   const airplaneMode = signal(false);
@@ -463,6 +472,7 @@ export function ControlShade(props: ControlShadeProps) {
     bluetoothOn.set(next);
     mergeShellPrefs({ bluetoothEnabled: next } as never);
     void shellTheme.broadcast({ bluetoothEnabled: next } as never);
+    void host.call("ewok.bt.cmd", { op: next ? "open" : "close" }).catch(() => null);
   };
 
   const toggleTheme = () => {
@@ -494,6 +504,65 @@ export function ControlShade(props: ControlShadeProps) {
       sendVolumeThrottled(ratio, immediate);
     }
   };
+
+  const updateFluentSlider = (
+    which: "brightness" | "volume",
+    ev?: SliderEvent,
+    immediate = false,
+  ) => {
+    const lx = readLocalX(ev);
+    if (lx === null) return;
+    const trackW = Math.max(120, bounds().width - 62);
+    const ratio = Math.max(0, Math.min(1, lx / trackW));
+    if (which === "brightness") {
+      brightness.set(ratio);
+    } else {
+      volume.set(ratio);
+      sendVolumeThrottled(ratio, immediate);
+    }
+  };
+
+  const fluentTile = (
+    label: string,
+    active: () => boolean,
+    glyph: (color: string) => string,
+    onPress: () => void,
+  ) => (
+    <View
+      accessible={true}
+      role="button"
+      accessibilityLabel={label}
+      style={{
+        flex: 1,
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 6,
+      }}
+      onPress={onPress}
+    >
+      <View
+        hoverStyle={{ backgroundColor: active() ? accent() : "#FFFFFF1C" }}
+        style={{
+          width: "100%",
+          height: 46,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: active() ? accent() : "#FFFFFF18",
+          backgroundColor: active() ? accent() : "#FFFFFF10",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Image
+          src={glyph(active() ? "#000000" : fg())}
+          style={{ width: 18, height: 18 }}
+        />
+      </View>
+      <Text numberOfLines={1} style={{ fontSize: 11, color: fg(), textAlign: "center" }}>
+        {label}
+      </Text>
+    </View>
+  );
 
   const settingsApp = () => findRegistryApp(["com.ewokos.settings", "settings"]);
   const activityApp = () => findRegistryApp(["com.ewokos.taskmgr", "taskmgr", "activity"]);
@@ -550,7 +619,239 @@ export function ControlShade(props: ControlShadeProps) {
         if (!open) props.onClose();
       }}
     >
-      <If when={props.open()}>
+      <If when={props.open() && isFluent()}>
+        {/* Authentic Windows 11 Tablet / Phone Fluent Quick Settings Shade */}
+        <View
+          accessible={true}
+          accessibilityLabel="Quick Settings"
+          style={{
+            width: bounds().width,
+            height: bounds().height,
+            borderRadius: 8,
+            backgroundColor: isLight() ? "rgba(243,243,243,0.96)" : "rgba(32,32,32,0.96)",
+            borderWidth: 1,
+            borderColor: isLight() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.12)",
+            overflow: "hidden",
+            flexDirection: "column",
+            justifyContent: "space-between",
+          }}
+          onMouseUp={() => {
+            activeSlider = null;
+          }}
+        >
+          <View style={{ flex: 1, padding: 14, gap: 11, flexDirection: "column" }}>
+            {/* Row 1: 3 Fluent Quick Toggle Tiles */}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {fluentTile("Wi-Fi", effectiveWifi, iconWifi, toggleWifi)}
+              {fluentTile("Bluetooth", effectiveBt, iconBluetooth, toggleBluetooth)}
+              {fluentTile("Airplane", airplaneMode, iconAirplane, toggleAirplane)}
+            </View>
+
+            {/* Row 2: 3 Fluent Quick Toggle Tiles */}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              {fluentTile("Nearby sharing", airDropOn, iconAirDrop, () =>
+                airDropOn.set(!airDropOn()),
+              )}
+              {fluentTile("Touch keyboard", () => Boolean(props.keyboardOpen?.()), iconKeyboard, () => {
+                const willOpen = !(props.keyboardOpen?.() ?? false);
+                props.onToggleKeyboard?.();
+                if (willOpen) props.onClose();
+              })}
+              {fluentTile(isLight() ? "Light mode" : "Dark mode", () => !isLight(), iconNightShift, toggleTheme)}
+            </View>
+
+            {/* Compact Fluent Media Bar */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                borderRadius: 4,
+                backgroundColor: isLight() ? "rgba(0,0,0,0.05)" : "rgba(255,255,255,0.06)",
+                borderWidth: 1,
+                borderColor: isLight() ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.08)",
+              }}
+            >
+              <Button
+                accessible={true}
+                accessibilityLabel="Open Music"
+                onPress={() => {
+                  const target = musicApp();
+                  if (target) {
+                    stopAudioEngine();
+                    props.onLaunchApp(target);
+                  }
+                }}
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 4,
+                  backgroundColor: accent(),
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image src={iconMusic("#000000")} style={{ width: 16, height: 16 }} />
+              </Button>
+              <View style={{ flex: 1, gap: 1 }}>
+                <Text numberOfLines={1} style={{ fontSize: 12, fontWeight: "600", color: fg() }}>
+                  {() => (hasStarted() ? currentTrack().title : "Media Player")}
+                </Text>
+                <Text numberOfLines={1} style={{ fontSize: 10, color: muted() }}>
+                  {() => (hasStarted() ? currentTrack().artist : "Tap play for local audio")}
+                </Text>
+              </View>
+              <Button
+                accessible={true}
+                accessibilityLabel="Previous Track"
+                style={{ width: 28, height: 28, borderRadius: 4, backgroundColor: "transparent", alignItems: "center", justifyContent: "center" }}
+                onPress={() => stepTrack(-1)}
+              >
+                <Image src={iconPrev(fg())} style={{ width: 15, height: 15 }} />
+              </Button>
+              <Button
+                accessible={true}
+                accessibilityLabel="Play or Pause"
+                style={{ width: 28, height: 28, borderRadius: 4, backgroundColor: "rgba(255,255,255,0.10)", alignItems: "center", justifyContent: "center" }}
+                onPress={togglePlay}
+              >
+                <Image src={playing() ? iconPause(fg()) : iconPlay(fg())} style={{ width: 15, height: 15 }} />
+              </Button>
+              <Button
+                accessible={true}
+                accessibilityLabel="Next Track"
+                style={{ width: 28, height: 28, borderRadius: 4, backgroundColor: "transparent", alignItems: "center", justifyContent: "center" }}
+                onPress={() => stepTrack(1)}
+              >
+                <Image src={iconNext(fg())} style={{ width: 15, height: 15 }} />
+              </Button>
+            </View>
+
+            {/* Horizontal Fluent Brightness Slider */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <Image src={iconSun(fg())} style={{ width: 16, height: 16 }} />
+              <View
+                accessible={true}
+                role="slider"
+                accessibilityLabel="Display Brightness"
+                style={{ flex: 1, height: 22, justifyContent: "center" }}
+                onPressDown={(ev?: SliderEvent) => {
+                  activeSlider = "brightness";
+                  updateFluentSlider("brightness", ev, true);
+                }}
+                onMouseMove={(ev?: SliderEvent) => {
+                  if (activeSlider === "brightness") updateFluentSlider("brightness", ev);
+                }}
+                onPressUp={() => {
+                  activeSlider = null;
+                }}
+              >
+                <View style={{ height: 4, borderRadius: 2, backgroundColor: "#FFFFFF24", overflow: "hidden" }}>
+                  <View
+                    style={{
+                      width: `${Math.round(brightness() * 100)}%`,
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: accent(),
+                    }}
+                  />
+                </View>
+              </View>
+            </View>
+
+            {/* Horizontal Fluent Volume Slider */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <Image src={iconVolume(fg(), volume() <= 0.01)} style={{ width: 16, height: 16 }} />
+              <View
+                accessible={true}
+                role="slider"
+                accessibilityLabel="System Volume"
+                style={{ flex: 1, height: 22, justifyContent: "center" }}
+                onPressDown={(ev?: SliderEvent) => {
+                  activeSlider = "volume";
+                  updateFluentSlider("volume", ev, true);
+                }}
+                onMouseMove={(ev?: SliderEvent) => {
+                  if (activeSlider === "volume") updateFluentSlider("volume", ev);
+                }}
+                onPressUp={() => {
+                  activeSlider = null;
+                }}
+              >
+                <View style={{ height: 4, borderRadius: 2, backgroundColor: "#FFFFFF24", overflow: "hidden" }}>
+                  <View
+                    style={{
+                      width: `${Math.round(volume() * 100)}%`,
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: accent(),
+                    }}
+                  />
+                </View>
+              </View>
+            </View>
+          </View>
+
+          {/* Windows 11 Quick Settings Footer Bar */}
+          <View
+            style={{
+              height: 44,
+              backgroundColor: isLight() ? "#E8E8E8F8" : "#191919F8",
+              borderTopWidth: 1,
+              borderColor: isLight() ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.08)",
+              paddingHorizontal: 14,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <Text style={{ fontSize: 12, color: fg() }}>100%  ·  Battery</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <View
+                accessible={true}
+                role="button"
+                accessibilityLabel="Rotate display"
+                hoverStyle={{ backgroundColor: "#FFFFFF14" }}
+                style={{ width: 32, height: 32, borderRadius: 4, alignItems: "center", justifyContent: "center", opacity: rotationLocked() ? 0.45 : 1 }}
+                onPress={rotateDisplay}
+              >
+                <Image src={iconRotateDisplay(fg())} style={{ width: 16, height: 16 }} />
+              </View>
+              <View
+                accessible={true}
+                role="button"
+                accessibilityLabel="Task Manager"
+                hoverStyle={{ backgroundColor: "#FFFFFF14" }}
+                style={{ width: 32, height: 32, borderRadius: 4, alignItems: "center", justifyContent: "center" }}
+                onPress={() => {
+                  const target = activityApp();
+                  if (target) props.onLaunchApp(target);
+                  else props.onClose();
+                }}
+              >
+                <Image src={iconActivity(fg())} style={{ width: 16, height: 16 }} />
+              </View>
+              <View
+                accessible={true}
+                role="button"
+                accessibilityLabel="All settings"
+                hoverStyle={{ backgroundColor: "#FFFFFF14" }}
+                style={{ width: 32, height: 32, borderRadius: 4, alignItems: "center", justifyContent: "center" }}
+                onPress={() => {
+                  const target = settingsApp();
+                  if (target) props.onLaunchApp(target);
+                  else props.onClose();
+                }}
+              >
+                <Image src={iconSettings(fg())} style={{ width: 16, height: 16 }} />
+              </View>
+            </View>
+          </View>
+        </View>
+      </If>
+      <If when={props.open() && !isFluent()}>
       <View
         accessible={true}
         accessibilityLabel="Control Center"

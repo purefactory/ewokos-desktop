@@ -1,5 +1,10 @@
 {
   "name": "macos-light",
+  "hidden": true,
+  "displayName": "macOS Base",
+  "subtitle": "System Base",
+  "author": "EwokOS",
+  "version": "1.0.0",
   "tokens": {
     "--color-accent": "#6EA8FF",
     "--color-text": "#FFFFFF",

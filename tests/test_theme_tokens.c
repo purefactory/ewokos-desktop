@@ -120,10 +120,57 @@ int main(void) {
     CHECK(dui_theme_px("--win-radius") == 7);
     CHECK(dui_theme_color("--titlebar-active-top") == 0xF03A3D45u);
 
-    /* 6. missing theme file -> false, defaults restored */
+    /* 6. missing theme file -> false, atomic: previous valid theme preserved;
+     *    explicit NULL/"" reloads compiled-in defaults */
     CHECK(dui_theme_load("nope-not-here") == false);
+    CHECK(strcmp(dui_theme_name(), "orphan") == 0);
+    CHECK(dui_theme_px("--win-radius") == 7);
+    /* path traversal / invalid IDs rejected without touching active theme */
+    CHECK(!dui_theme_is_valid_id("../etc/passwd"));
+    CHECK(!dui_theme_is_valid_id("foo/bar"));
+    CHECK(!dui_theme_is_valid_id("UpperCase"));
+    CHECK(dui_theme_is_valid_id("windows-11.dark_v2"));
+    CHECK(dui_theme_load("../theme") == false);
+    CHECK(strcmp(dui_theme_name(), "orphan") == 0);
+    CHECK(dui_theme_load(NULL) == false);
     CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
     CHECK(dui_theme_px("--win-radius") == 10);
+
+    /* 6b. two-tier user-themes/ + built-in non-shadowing + v2 unit="pt" + chrome tokens */
+    {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/user-themes", g_dir);
+        CHECK(system(cmd) == 0);
+        write_file("user-themes/custom-win.json",
+            "{\n"
+            "  \"schemaVersion\": 2,\n"
+            "  \"id\": \"custom-win\",\n"
+            "  \"unit\": \"pt\",\n"
+            "  \"tokens\": {\n"
+            "    \"--win-radius\": \"8px\",\n"
+            "    \"--title-h\": \"32px\",\n"
+            "    \"--win-btn-side\": \"right\",\n"
+            "    \"--win-btn-order\": \"minimize,maximize,close\",\n"
+            "    \"--win-btn-style\": \"caption\",\n"
+            "    \"--win-title-align\": \"left\",\n"
+            "    \"--win-btn-w\": \"46px\"\n"
+            "  }\n"
+            "}\n");
+        CHECK(dui_theme_load("custom-win") == true);
+        CHECK(strcmp(dui_theme_name(), "custom-win") == 0);
+        /* unit="pt" converts 2x-baseline geometry tokens by *2 */
+        CHECK(dui_theme_px("--win-radius") == 16);
+        CHECK(dui_theme_px("--title-h") == 64);
+        CHECK(dui_theme_px("--win-btn-w") == 92);
+        CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+        CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_STYLE, ""), "caption") == 0);
+        CHECK(strcmp(dui_theme_str(T_TOK_WIN_TITLE_ALIGN, ""), "left") == 0);
+        /* user-themes cannot shadow built-in themes/ */
+        write_file("user-themes/test-basic.json",
+            "{\"id\":\"test-basic\",\"tokens\":{\"--win-radius\":\"99px\"}}");
+        CHECK(dui_theme_load("test-basic") == true);
+        CHECK(dui_theme_px("--win-radius") == 14);
+    }
 
     /* 7. selector file */
     write_file("theme.json", "{\"theme\":\"test-basic\"}");

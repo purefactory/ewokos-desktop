@@ -1,5 +1,10 @@
 {
   "name": "apple-light",
+  "displayName": "Light",
+  "subtitle": "Silver",
+  "author": "EwokOS",
+  "version": "1.0.0",
+  "order": 20,
   "extends": "macos-light",
   "tokens": {
     "--color-accent": "#007AFF",

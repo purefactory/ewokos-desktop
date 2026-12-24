@@ -173,6 +173,36 @@ static void test_ring_coalesce_and_no_tail_clobber(void) {
     CHECK(ev.u.pointer_button.button == DESK_BTN_LEFT);
     CHECK(ev.u.pointer_button.buttons == 0u);
     CHECK(!desk_evt_ring_pop(hdr, &ev));
+
+    /* Adjacent POINTER_AXIS events on the same (win_id, axis, modifiers) coalesce by summing value */
+    for (int i = 0; i < 63; i++) {
+        desk_evt_key_t k;
+        memset(&k, 0, sizeof(k));
+        k.win_id = 1;
+        k.keycode = DESK_KEY_A;
+        CHECK(desk_ring_writer_push(&w, DESK_EVT_KEY_PRESS, &k, sizeof(k), 0));
+    }
+    for (int i = 0; i < 5; i++) {
+        desk_evt_pointer_axis_t ax;
+        memset(&ax, 0, sizeof(ax));
+        ax.win_id = 1;
+        ax.axis = DESK_AXIS_VERTICAL;
+        ax.value = DESK_AXIS_UNIT;
+        ax.x = 50 + i;
+        ax.y = 80 + i;
+        desk_ring_writer_push(&w, DESK_EVT_POINTER_AXIS, &ax, sizeof(ax), DESK_EVT_FLAG_PHYSICAL);
+    }
+    CHECK(desk_ring_writer_overflow_count(&w) == 1u);
+    for (int i = 0; i < 63; i++) {
+        CHECK(desk_evt_ring_pop(hdr, &ev));
+    }
+    CHECK(desk_ring_writer_flush(&w) == 1u);
+    CHECK(desk_evt_ring_pop(hdr, &ev));
+    CHECK(ev.hdr.type == DESK_EVT_POINTER_AXIS);
+    CHECK(ev.u.pointer_axis.value == 5 * DESK_AXIS_UNIT);
+    CHECK(ev.u.pointer_axis.x == 54);
+    CHECK(ev.u.pointer_axis.y == 84);
+    CHECK(!desk_evt_ring_pop(hdr, &ev));
 }
 
 static void test_ring_evicts_motion_before_critical(void) {

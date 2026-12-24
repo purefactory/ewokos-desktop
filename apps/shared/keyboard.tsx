@@ -14,6 +14,14 @@
 
 import { cleanup, effect, host, Image, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
+import {
+  cycleImeSource,
+  imeState,
+  initImeClient,
+  pageImeCandidates,
+  pickImeCandidate,
+  sendImeKey,
+} from "./ime";
 import type { ThemeTokens } from "./theme";
 
 export type KeyboardFormFactor =
@@ -38,7 +46,105 @@ export interface VirtualKeyboardProps {
   displayWidth: () => number;
   displayHeight: () => number;
   tokens: () => ThemeTokens;
+  topInset?: () => number;
   onClose: () => void;
+}
+
+export interface VirtualKeyboardController {
+  open: () => boolean;
+  toggle: () => void;
+  close: () => void;
+  setManual: (open: boolean) => void;
+}
+
+/**
+ * Computes how many logical points to smoothly push a focused window upward so
+ * its focused `<Input>` sits cleanly above the docked virtual keyboard (matching
+ * iOS / iPadOS keyboard avoidance), while never pushing the input above `topInset`.
+ */
+export function computeKeyboardPushShift(
+  cursorRect: { x: number; y: number; w: number; h: number },
+  kb: KeyboardBounds,
+  topInset = 28,
+): number {
+  if (kb.mode === "ipados-floating") return 0;
+  if (cursorRect.h <= 0 && cursorRect.y <= 0) return 0;
+  const kbTop = kb.y;
+  const inputTop = cursorRect.y;
+  const inputBottom = cursorRect.y + Math.max(24, cursorRect.h);
+  const margin = 10;
+  const overlap = inputBottom + margin - kbTop;
+  if (overlap <= 0) return 0;
+  const maxSafeShift = Math.max(0, inputTop - (topInset + 12));
+  return Math.max(0, Math.min(Math.round(overlap), kb.height, Math.round(maxSafeShift)));
+}
+
+/**
+ * Shared reactive controller for Desktop & Mobile shells:
+ * - Auto-opens the built-in soft keyboard when an `<Input>` focuses and no
+ *   external hardware keyboard is actively in use (`softKeyboardMode === "auto"`).
+ * - Auto-hides smoothly when the `<Input>` blurs or when physical typing starts.
+ * - Supports explicit manual toggle from MenuBar / Control Center.
+ */
+export function createVirtualKeyboardController(): VirtualKeyboardController {
+  initImeClient();
+  const manualOpen = signal(false);
+  const autoOpen = signal(false);
+  let dismissedForFocus = false;
+  let prevInputActive = false;
+
+  effect(() => {
+    const st = imeState();
+    if (!st.inputActive) {
+      prevInputActive = false;
+      dismissedForFocus = false;
+      if (autoOpen()) autoOpen.set(false);
+      return;
+    }
+
+    if (!prevInputActive) {
+      prevInputActive = true;
+      dismissedForFocus = false;
+    }
+
+    const shouldAuto =
+      st.softKeyboardMode === "always"
+        ? true
+        : st.softKeyboardMode === "off"
+          ? false
+          : !st.hwKeyboardActive;
+
+    if (shouldAuto && !dismissedForFocus) {
+      if (!autoOpen()) autoOpen.set(true);
+    } else if (!shouldAuto) {
+      if (autoOpen()) autoOpen.set(false);
+    }
+  });
+
+  const isOpen = () => manualOpen() || autoOpen();
+  const close = () => {
+    dismissedForFocus = true;
+    manualOpen.set(false);
+    autoOpen.set(false);
+  };
+  const toggle = () => {
+    if (isOpen()) {
+      close();
+    } else {
+      dismissedForFocus = false;
+      manualOpen.set(true);
+    }
+  };
+  const setManual = (v: boolean) => {
+    if (v) {
+      dismissedForFocus = false;
+      manualOpen.set(true);
+    } else {
+      close();
+    }
+  };
+
+  return { open: isOpen, toggle, close, setManual };
 }
 
 export const VIRTUAL_KEYBOARD_WIN_ID = "virtual-keyboard";
@@ -402,6 +508,44 @@ function sendCharacter(ch: string, extraMods = 0): void {
   }
 
   sendTextCommit(ch);
+}
+
+// ---- Multi-Language Visual Keycap Maps (Physical QWERTY -> Localized Cap) ---
+
+const LAYOUT_KEYCAPS: Record<string, Record<string, [string, string]>> = {
+  azerty: {
+    q: ["a", "A"], w: ["z", "Z"], a: ["q", "Q"], z: ["w", "W"], m: [",", "?"],
+    ";": ["m", "M"], ",": [";", "."], ".": [":", "/"], "/": ["!", "§"],
+  },
+  qwertz: {
+    y: ["z", "Z"], z: ["y", "Y"], "[": ["ü", "Ü"], ";": ["ö", "Ö"], "'": ["ä", "Ä"],
+    "-": ["ß", "?"],
+  },
+  jcuken: {
+    q: ["й", "Й"], w: ["ц", "Ц"], e: ["у", "У"], r: ["к", "К"], t: ["е", "Е"],
+    y: ["н", "Н"], u: ["г", "Г"], i: ["ш", "Ш"], o: ["щ", "Щ"], p: ["з", "З"],
+    "[": ["х", "Х"], "]": ["ъ", "Ъ"],
+    a: ["ф", "Ф"], s: ["ы", "Ы"], d: ["в", "В"], f: ["а", "А"], g: ["п", "П"],
+    h: ["р", "Р"], j: ["о", "О"], k: ["л", "Л"], l: ["д", "Д"], ";": ["ж", "Ж"], "'": ["э", "Э"],
+    z: ["я", "Я"], x: ["ч", "Ч"], c: ["с", "С"], v: ["м", "М"], b: ["и", "И"],
+    n: ["т", "Т"], m: ["ь", "Ь"], ",": ["б", "Б"], ".": ["ю", "Ю"], "/": [".", ","],
+  },
+  "2bulsik": {
+    q: ["ㅂ", "ㅃ"], w: ["ㅈ", "ㅉ"], e: ["ㄷ", "ㄸ"], r: ["ㄱ", "ㄲ"], t: ["ㅅ", "ㅆ"],
+    y: ["ㅛ", "ㅛ"], u: ["ㅕ", "ㅕ"], i: ["ㅑ", "ㅑ"], o: ["ㅐ", "ㅒ"], p: ["ㅔ", "ㅖ"],
+    a: ["ㅁ", "ㅁ"], s: ["ㄴ", "ㄴ"], d: ["ㅇ", "ㅇ"], f: ["ㄹ", "ㄹ"], g: ["ㅎ", "ㅎ"],
+    h: ["ㅗ", "ㅗ"], j: ["ㅓ", "ㅓ"], k: ["ㅏ", "ㅏ"], l: ["ㅣ", "ㅣ"],
+    z: ["ㅋ", "ㅋ"], x: ["ㅌ", "ㅌ"], c: ["ㅊ", "ㅊ"], v: ["ㅍ", "ㅍ"], b: ["ㅠ", "ㅠ"],
+    n: ["ㅜ", "ㅜ"], m: ["ㅡ", "ㅡ"],
+  },
+};
+
+function localizedCap(layout: string, base: string, shifted: boolean): string | null {
+  const table = LAYOUT_KEYCAPS[layout];
+  if (!table) return null;
+  const entry = table[base.toLowerCase()];
+  if (!entry) return null;
+  return shifted ? entry[1] : entry[0];
 }
 
 // ---- Key Specification Types ------------------------------------------------
@@ -974,15 +1118,19 @@ function KeyButton(p: KeyButtonProps) {
 
     if (k.kind === "char") {
       const base = k.label ?? "";
+      const activeLayout = imeState().active.layout;
+      const loc = localizedCap(activeLayout, base, isUpper());
       const isLetter = base.length === 1 && base >= "a" && base <= "z";
-      const mainLabel = isLetter
-        ? isUpper()
-          ? base.toUpperCase()
-          : base
-        : isWide && p.shiftState() === "once" && k.alt
-          ? k.alt
-          : base;
-      const showSubLegend = Boolean(k.alt) && !compact;
+      const mainLabel = loc
+        ? loc
+        : isLetter
+          ? isUpper()
+            ? base.toUpperCase()
+            : base
+          : isWide && p.shiftState() === "once" && k.alt
+            ? k.alt
+            : base;
+      const showSubLegend = Boolean(k.alt) && !compact && !loc;
       const subLabel =
         isWide && p.shiftState() === "once" && k.alt ? base : (k.alt ?? "");
 
@@ -1019,6 +1167,12 @@ function KeyButton(p: KeyButtonProps) {
           {mainLabel}
         </Text>
       );
+    }
+
+    if (k.kind === "space") {
+      const st = imeState();
+      const label = st.active.kind === "passthrough" ? "space" : st.active.name;
+      return <Text style={{ fontSize: 13, fontWeight: "500", color: c }}>{label}</Text>;
     }
 
     return <Text style={{ fontSize: 13, fontWeight: "500", color: c }}>{k.label ?? ""}</Text>;
@@ -1075,66 +1229,96 @@ function KeyboardTopBar(p: {
         borderBottomColor: p.palette().divider,
       }}
     >
-      {/* Left iPadOS Shortcut Cluster (Esc, Undo, Redo) on regular/wide */}
+      {/* Left Cluster: Input Source Language Pill + iPadOS Shortcuts */}
       {() => {
         const m = p.mode();
         const pal = p.palette();
-        if (m === "ios-compact" || m === "ipados-floating") return null;
+        const st = imeState();
+        const isImeActive = st.active.kind !== "passthrough";
         return (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <View
               accessible={true}
               role="button"
-              accessibilityLabel="Key Escape"
+              accessibilityLabel="Switch Input Source"
               style={{
                 height: 26,
-                paddingHorizontal: 9,
+                paddingHorizontal: 8,
                 borderRadius: 7,
-                backgroundColor: pal.pillBg,
+                backgroundColor: isImeActive ? pal.accentBg : pal.pillBg,
+                flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
+                gap: 4,
               }}
-              onPress={() => sendHidKey(HID.ESC, 0, 0)}
+              onPress={() => cycleImeSource()}
             >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: pal.fg }}>esc</Text>
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color: isImeActive ? (pal.isPixel ? pal.fgActive : "#FFFFFF") : pal.fg,
+                }}
+              >
+                {st.active.shortLabel}
+              </Text>
             </View>
-            <View
-              accessible={true}
-              role="button"
-              accessibilityLabel="Undo"
-              style={{
-                width: 28,
-                height: 26,
-                borderRadius: 7,
-                backgroundColor: pal.pillBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-              onPress={() => sendHidKey(HID.Z, MOD.META, 0)}
-            >
-              <Image src={iconUndo(pal.fg)} style={{ width: 14, height: 14 }} />
-            </View>
-            <View
-              accessible={true}
-              role="button"
-              accessibilityLabel="Redo"
-              style={{
-                width: 28,
-                height: 26,
-                borderRadius: 7,
-                backgroundColor: pal.pillBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-              onPress={() => sendHidKey(HID.Z, MOD.META | MOD.SHIFT, 0)}
-            >
-              <Image src={iconRedo(pal.fg)} style={{ width: 14, height: 14 }} />
-            </View>
+            {m !== "ios-compact" && m !== "ipados-floating" ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <View
+                  accessible={true}
+                  role="button"
+                  accessibilityLabel="Key Escape"
+                  style={{
+                    height: 26,
+                    paddingHorizontal: 9,
+                    borderRadius: 7,
+                    backgroundColor: pal.pillBg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  onPress={() => sendHidKey(HID.ESC, 0, 0)}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: pal.fg }}>esc</Text>
+                </View>
+                <View
+                  accessible={true}
+                  role="button"
+                  accessibilityLabel="Undo"
+                  style={{
+                    width: 28,
+                    height: 26,
+                    borderRadius: 7,
+                    backgroundColor: pal.pillBg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  onPress={() => sendHidKey(HID.Z, MOD.META, 0)}
+                >
+                  <Image src={iconUndo(pal.fg)} style={{ width: 14, height: 14 }} />
+                </View>
+                <View
+                  accessible={true}
+                  role="button"
+                  accessibilityLabel="Redo"
+                  style={{
+                    width: 28,
+                    height: 26,
+                    borderRadius: 7,
+                    backgroundColor: pal.pillBg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  onPress={() => sendHidKey(HID.Z, MOD.META | MOD.SHIFT, 0)}
+                >
+                  <Image src={iconRedo(pal.fg)} style={{ width: 14, height: 14 }} />
+                </View>
+              </View>
+            ) : null}
           </View>
         );
       }}
 
-      {/* Center: QuickType Predictive Suggestions / iOS Pressed Key Preview Loupe */}
+      {/* Center: IME Candidate Strip OR QuickType Predictive Suggestions / iOS Loupe */}
       <View
         style={{
           flex: 1,
@@ -1147,6 +1331,113 @@ function KeyboardTopBar(p: {
         {() => {
           const pal = p.palette();
           const m = p.mode();
+          const st = imeState();
+          if (st.preedit.length > 0 || st.candidates.length > 0) {
+            const maxCands = m === "ios-compact" || m === "ipados-floating" ? 5 : 7;
+            const visibleCands = st.candidates.slice(0, maxCands);
+            const selFg = pal.isPixel ? pal.fgActive : "#FFFFFF";
+            return (
+              <View
+                style={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 2,
+                }}
+              >
+                {st.preedit ? (
+                  <View
+                    style={{
+                      height: 24,
+                      paddingHorizontal: 7,
+                      borderRadius: 6,
+                      backgroundColor: pal.pillBg,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 12, fontWeight: "600", color: pal.accent }}
+                    >
+                      {st.preedit}
+                    </Text>
+                  </View>
+                ) : null}
+                {visibleCands.map((cand, idx) => {
+                  const active = idx === st.selectedIndex;
+                  return (
+                    <View
+                      accessible={true}
+                      role="button"
+                      accessibilityLabel={`Candidate ${cand.text}`}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 3,
+                        height: 26,
+                        paddingHorizontal: 7,
+                        borderRadius: 6,
+                        backgroundColor: active ? pal.accentBg : "transparent",
+                      }}
+                      onPress={() => pickImeCandidate(cand.index)}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 14,
+                          fontWeight: active ? "600" : "400",
+                          color: active ? selFg : pal.fg,
+                        }}
+                      >
+                        {cand.text}
+                      </Text>
+                    </View>
+                  );
+                })}
+                {st.hasPrev || st.hasNext ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                    <View
+                      accessible={true}
+                      role="button"
+                      accessibilityLabel="IME Previous Page"
+                      style={{
+                        width: 22,
+                        height: 24,
+                        borderRadius: 5,
+                        backgroundColor: pal.pillBg,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        opacity: st.hasPrev ? 1 : 0.35,
+                      }}
+                      onPress={() => st.hasPrev && pageImeCandidates(-1)}
+                    >
+                      <Text style={{ fontSize: 12, color: pal.fg }}>‹</Text>
+                    </View>
+                    <View
+                      accessible={true}
+                      role="button"
+                      accessibilityLabel="IME Next Page"
+                      style={{
+                        width: 22,
+                        height: 24,
+                        borderRadius: 5,
+                        backgroundColor: pal.pillBg,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        opacity: st.hasNext ? 1 : 0.35,
+                      }}
+                      onPress={() => st.hasNext && pageImeCandidates(1)}
+                    >
+                      <Text style={{ fontSize: 12, color: pal.fg }}>›</Text>
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            );
+          }
+
           const prev = p.previewChar();
           if (prev && (m === "ios-compact" || m === "ipados-floating")) {
             return (
@@ -1267,6 +1558,8 @@ function KeyboardTopBar(p: {
 // ---- Main Exported Component ------------------------------------------------
 
 export function VirtualKeyboard(props: VirtualKeyboardProps) {
+  initImeClient();
+
   const page = signal<KeyboardPage>("alpha");
   const shiftState = signal<"off" | "once" | "caps">("off");
   const ctrlArmed = signal(false);
@@ -1316,13 +1609,213 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
 
   const palette = (): KeyboardPalette => resolveKeyboardPalette(props.tokens());
 
-  // Sync window geometry, frosted-glass backdrop, and Desk Protocol v1.3 keyboard insets.
+  // Smooth iOS / iPadOS slide-up entrance, slide-down exit, and synchronized
+  // focused-window push-up avoidance via deskd's 120Hz WIN_SET_TRANSFORM.
+  const ENTER_ANIM_MS = 240;
+  const EXIT_ANIM_MS = 210;
+  const mounted = signal(false);
+
   let lastBoundsKey = "";
+  let lastBackdropKey = "";
   let lastInsetH = -1;
-  let syncTimer: ReturnType<typeof setTimeout> | null = null;
-  const applyWindowSync = () => {
-    if (!props.open()) return;
+  let prevOpen = false;
+  let pushedWinId = 0;
+  let pushedShift = 0;
+  let backdropRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearBackdropRetry = () => {
+    if (backdropRetryTimer) {
+      clearTimeout(backdropRetryTimer);
+      backdropRetryTimer = null;
+    }
+  };
+
+  const restorePushedWindow = (animMs = EXIT_ANIM_MS) => {
+    if (pushedWinId <= 0) return;
+    const wid = pushedWinId;
+    pushedWinId = 0;
+    pushedShift = 0;
+    void host
+      .call("ewok.window.setTransform", {
+        winId: wid,
+        reset: true,
+        ease: animMs > 0 ? "out" : "none",
+        durationMs: animMs,
+      })
+      .catch(() => {});
+  };
+
+  const syncPushAvoidance = (isOpen: boolean, animMs: number) => {
+    const st = imeState();
     const b = bounds();
+    if (!isOpen || !st.inputActive || st.focusedWinId <= 0 || b.mode === "ipados-floating") {
+      restorePushedWindow(animMs);
+      return;
+    }
+    const shift = computeKeyboardPushShift(
+      st.cursorRect,
+      b,
+      props.topInset ? props.topInset() : 28,
+    );
+    if (pushedWinId > 0 && pushedWinId !== st.focusedWinId) {
+      restorePushedWindow(EXIT_ANIM_MS);
+    }
+    if (shift > 0) {
+      if (pushedWinId !== st.focusedWinId || Math.abs(pushedShift - shift) >= 2) {
+        pushedWinId = st.focusedWinId;
+        pushedShift = shift;
+        void host
+          .call("ewok.window.setTransform", {
+            winId: st.focusedWinId,
+            tx: 0,
+            ty: -shift,
+            scaleX: 1,
+            scaleY: 1,
+            opacity: 1,
+            ease: "out",
+            durationMs: animMs,
+          })
+          .catch(() => {});
+      }
+    } else if (pushedWinId > 0) {
+      restorePushedWindow(animMs);
+    }
+  };
+
+  const sendBackdrop = (
+    style: "none" | "acrylic",
+    tint: number,
+    cornerRadius: number,
+    attempt: number,
+  ) => {
+    if (!mounted()) return;
+    void host
+      .call("ewok.window.setBackdrop", {
+        window: VIRTUAL_KEYBOARD_WIN_ID,
+        style,
+        radius: 22,
+        tint,
+        cornerRadius,
+      })
+      .catch(() => {
+        if (!mounted() || attempt >= 3) return;
+        clearBackdropRetry();
+        backdropRetryTimer = setTimeout(() => {
+          backdropRetryTimer = null;
+          sendBackdrop(style, tint, cornerRadius, attempt + 1);
+        }, 12);
+      });
+  };
+
+  cleanup(() => {
+    clearBackdropRetry();
+    if (exitHideTimer) {
+      clearTimeout(exitHideTimer);
+      exitHideTimer = null;
+    }
+    restorePushedWindow(0);
+  });
+
+  // Effect 1: Open / close lifecycle.
+  // First-frame bottom-edge slide-in is driven atomically by deskd on the very
+  // first SURFACE_COMMIT (`pending_open_anim`), guaranteeing zero 1-frame flash
+  // or teleport. Only mid-flight exit reversals and exit slide-downs use JS IPC.
+  effect(() => {
+    const isOpen = props.open();
+
+    if (isOpen && !prevOpen) {
+      prevOpen = true;
+      if (exitHideTimer) {
+        clearTimeout(exitHideTimer);
+        exitHideTimer = null;
+      }
+      const b = bounds();
+      const insetH = b.mode === "ipados-floating" ? 0 : b.height;
+      if (insetH !== lastInsetH) {
+        lastInsetH = insetH;
+        void host
+          .call("ewok.display.setInsets", {
+            keyboardHeight: insetH,
+            keyboardAnimMs: ENTER_ANIM_MS,
+          })
+          .catch(() => {});
+      }
+
+      if (!mounted()) {
+        // Seed bounds key with the exact initial <Window> defaultPosition/defaultSize
+        // so Effect 2 does not emit a redundant setBounds() during slide-in.
+        lastBoundsKey = `${b.x},${b.y},${b.width},${b.height}`;
+        lastBackdropKey = "";
+        mounted.set(true);
+      } else {
+        // Seamlessly reverse an in-flight exit slide back to resting position.
+        void host
+          .call("ewok.window.setTransform", {
+            window: VIRTUAL_KEYBOARD_WIN_ID,
+            tx: 0,
+            ty: 0,
+            scaleX: 1,
+            scaleY: 1,
+            opacity: 1,
+            ease: "out",
+            durationMs: ENTER_ANIM_MS,
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (!isOpen && prevOpen) {
+      prevOpen = false;
+      stopBackspaceRepeat();
+      pressedId.set(null);
+      previewChar.set(null);
+      clearBackdropRetry();
+      if (lastInsetH !== 0) {
+        lastInsetH = 0;
+        void host
+          .call("ewok.display.setInsets", {
+            keyboardHeight: 0,
+            keyboardAnimMs: EXIT_ANIM_MS,
+          })
+          .catch(() => {});
+      }
+
+      restorePushedWindow(EXIT_ANIM_MS);
+
+      if (mounted()) {
+        const b = bounds();
+        const slideOutY = Math.max(b.height + 20, props.displayHeight() - b.y);
+        void host
+          .call("ewok.window.setTransform", {
+            window: VIRTUAL_KEYBOARD_WIN_ID,
+            tx: 0,
+            ty: slideOutY,
+            scaleX: 1,
+            scaleY: 1,
+            opacity: 0.72,
+            ease: "out",
+            durationMs: EXIT_ANIM_MS,
+          })
+          .catch(() => {});
+        if (exitHideTimer) clearTimeout(exitHideTimer);
+        exitHideTimer = setTimeout(() => {
+          exitHideTimer = null;
+          lastBoundsKey = "";
+          lastBackdropKey = "";
+          mounted.set(false);
+        }, EXIT_ANIM_MS + 24);
+      }
+    }
+  });
+
+  // Effect 2: Live geometry, display insets, and acrylic backdrop sync while mounted.
+  // Isolated from imeState() so typing / caret updates never trigger window bounds or backdrop IPC.
+  effect(() => {
+    if (!mounted()) return;
+    const b = bounds();
+    const tok = props.tokens();
     const key = `${b.x},${b.y},${b.width},${b.height}`;
     if (key !== lastBoundsKey) {
       lastBoundsKey = key;
@@ -1331,63 +1824,42 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
         size: { width: b.width, height: b.height },
       });
     }
-    const tok = props.tokens();
-    const isLight = tok["--is-light"];
-    const isPixel = tok["--is-pixel"];
-    void host
-      .call("ewok.window.setBackdrop", {
-        window: VIRTUAL_KEYBOARD_WIN_ID,
-        style: isPixel ? "none" : "acrylic",
-        radius: 22,
-        tint: isLight ? 0x24eef1f7 : 0x2e161922,
-        cornerRadius: b.cornerRadius,
-      })
-      .catch(() => {});
-  };
-
-  cleanup(() => {
-    if (syncTimer) {
-      clearTimeout(syncTimer);
-      syncTimer = null;
+    if (props.open()) {
+      const insetH = b.mode === "ipados-floating" ? 0 : b.height;
+      if (insetH !== lastInsetH) {
+        lastInsetH = insetH;
+        void host
+          .call("ewok.display.setInsets", {
+            keyboardHeight: insetH,
+            keyboardAnimMs: 180,
+          })
+          .catch(() => {});
+      }
+    }
+    const style = tok["--is-pixel"] ? "none" : "acrylic";
+    const tint = tok["--is-light"] ? 0x24eef1f7 : 0x2e161922;
+    const backdropKey = `${style}:${tint}:${b.cornerRadius}`;
+    if (backdropKey !== lastBackdropKey) {
+      lastBackdropKey = backdropKey;
+      clearBackdropRetry();
+      sendBackdrop(style, tint, b.cornerRadius, 0);
     }
   });
 
+  // Effect 3: Focused app window push-up avoidance (iOS/iPadOS style).
   effect(() => {
     const isOpen = props.open();
-    if (!isOpen) {
-      stopBackspaceRepeat();
-      pressedId.set(null);
-      previewChar.set(null);
-      lastBoundsKey = "";
-      if (syncTimer) {
-        clearTimeout(syncTimer);
-        syncTimer = null;
-      }
-      if (lastInsetH !== 0) {
-        lastInsetH = 0;
-        void host
-          .call("ewok.display.setInsets", { keyboardHeight: 0, keyboardAnimMs: 200 })
-          .catch(() => {});
-      }
-      return;
-    }
-
+    const st = imeState();
     const b = bounds();
-    const insetH = b.mode === "ipados-floating" ? 0 : b.height;
-    if (insetH !== lastInsetH) {
-      lastInsetH = insetH;
-      void host
-        .call("ewok.display.setInsets", { keyboardHeight: insetH, keyboardAnimMs: 220 })
-        .catch(() => {});
+    void st.inputActive;
+    void st.focusedWinId;
+    void st.cursorRect.y;
+    void st.cursorRect.h;
+    void b.y;
+    void b.mode;
+    if (isOpen) {
+      syncPushAvoidance(true, ENTER_ANIM_MS);
     }
-
-    applyWindowSync();
-    if (syncTimer) clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => {
-      syncTimer = null;
-      lastBoundsKey = "";
-      applyWindowSync();
-    }, 24);
   });
 
   // Reset floating mode automatically if display narrows to iPhone portrait.
@@ -1406,7 +1878,14 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
     if (altArmed()) altArmed.set(false);
   };
 
+  const imeEnabled = () =>
+    imeState().active.kind !== "passthrough" && extraModsMask() === 0;
+
   const fireBackspaceOnce = () => {
+    if (imeEnabled()) {
+      sendImeKey(HID.BACKSPACE, 0, 0);
+      return;
+    }
     sendHidKey(HID.BACKSPACE, extraModsMask(), 0);
     const cur = wordPrefix();
     if (cur.length > 0) wordPrefix.set(cur.slice(0, -1));
@@ -1438,14 +1917,29 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
 
   const triggerKey = (k: KeyDef, flicked = false) => {
     const mods = extraModsMask();
+    const useIme = imeEnabled();
     switch (k.kind) {
       case "char": {
         const ch = resolveCharForKey(k, flicked);
-        sendCharacter(ch, mods);
-        if (mods === 0 && /^[A-Za-z]$/.test(ch)) {
-          wordPrefix.set((wordPrefix() + ch).slice(-24));
-        } else {
+        if (useIme) {
+          const lower = ch.toLowerCase();
+          const mapped = CHAR_TO_HID[ch] ?? CHAR_TO_HID[lower];
+          const isUpper = ch >= "A" && ch <= "Z";
+          const codeByte = ch.length === 1 && ch.charCodeAt(0) < 0x7f ? ch.charCodeAt(0) : 0;
+          const keyMods = isUpper || mapped?.shifted ? MOD.SHIFT : 0;
+          if (mapped) {
+            sendImeKey(mapped.code, keyMods, codeByte, ch);
+          } else {
+            sendTextCommit(ch);
+          }
           wordPrefix.set("");
+        } else {
+          sendCharacter(ch, mods);
+          if (mods === 0 && /^[A-Za-z]$/.test(ch)) {
+            wordPrefix.set((wordPrefix() + ch).slice(-24));
+          } else {
+            wordPrefix.set("");
+          }
         }
         consumeTransientMods();
         break;
@@ -1474,7 +1968,8 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
         break;
       }
       case "return": {
-        sendHidKey(HID.ENTER, mods, 0);
+        if (useIme) sendImeKey(HID.ENTER, 0, 0);
+        else sendHidKey(HID.ENTER, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
@@ -1486,13 +1981,15 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
         break;
       }
       case "esc": {
-        sendHidKey(HID.ESC, mods, 0);
+        if (useIme) sendImeKey(HID.ESC, 0, 0);
+        else sendHidKey(HID.ESC, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
       }
       case "space": {
-        sendHidKey(HID.SPACE, mods, mods === 0 ? 0x20 : 0);
+        if (useIme) sendImeKey(HID.SPACE, 0, 0x20);
+        else sendHidKey(HID.SPACE, mods, mods === 0 ? 0x20 : 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
@@ -1506,25 +2003,29 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
         break;
       }
       case "left": {
-        sendHidKey(HID.LEFT, mods, 0);
+        if (useIme && imeState().preedit.length > 0) sendImeKey(HID.LEFT, 0, 0);
+        else sendHidKey(HID.LEFT, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
       }
       case "right": {
-        sendHidKey(HID.RIGHT, mods, 0);
+        if (useIme && imeState().preedit.length > 0) sendImeKey(HID.RIGHT, 0, 0);
+        else sendHidKey(HID.RIGHT, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
       }
       case "up": {
-        sendHidKey(HID.UP, mods, 0);
+        if (useIme && imeState().preedit.length > 0) sendImeKey(HID.UP, 0, 0);
+        else sendHidKey(HID.UP, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
       }
       case "down": {
-        sendHidKey(HID.DOWN, mods, 0);
+        if (useIme && imeState().preedit.length > 0) sendImeKey(HID.DOWN, 0, 0);
+        else sendHidKey(HID.DOWN, mods, 0);
         wordPrefix.set("");
         consumeTransientMods();
         break;
@@ -1611,26 +2112,25 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
   };
 
   return (
-    <Window
-      id={VIRTUAL_KEYBOARD_WIN_ID}
-      open={props.open()}
-      kind="overlay"
-      level="screenSaver"
-      frame="none"
-      pointerEvents="auto"
-      defaultPosition={{ x: bounds().x, y: bounds().y }}
-      defaultSize={{ width: bounds().width, height: bounds().height }}
-      transparent
-      focusable={false}
-      movable={false}
-      resizable={false}
-      minimizable={false}
-      maximizable={false}
-      closable={false}
-      taskbar={false}
-      shadow={false}
-    >
-      <If when={props.open()}>
+    <If when={mounted()}>
+      <Window
+        id={VIRTUAL_KEYBOARD_WIN_ID}
+        kind="overlay"
+        level="screenSaver"
+        frame="none"
+        pointerEvents="auto"
+        defaultPosition={{ x: bounds().x, y: bounds().y }}
+        defaultSize={{ width: bounds().width, height: bounds().height }}
+        transparent
+        focusable={false}
+        movable={false}
+        resizable={false}
+        minimizable={false}
+        maximizable={false}
+        closable={false}
+        taskbar={false}
+        shadow={false}
+      >
         <View
           accessible={true}
           accessibilityLabel={`Virtual Keyboard (${bounds().mode})`}
@@ -1912,7 +2412,7 @@ export function VirtualKeyboard(props: VirtualKeyboardProps) {
             return null;
           }}
         </View>
-      </If>
-    </Window>
+      </Window>
+    </If>
   );
 }

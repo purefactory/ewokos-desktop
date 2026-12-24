@@ -26,9 +26,10 @@
 @/bin/ipcserv /drivers/virt/g2dd /dev/g2d
 @/bin/ipcserv /drivers/virt/snd /dev/sound0
 @/bin/ipcserv /drivers/audiod /dev/audio
-# network stack (optional for future network apps).
+# network stack + SSH daemon for LAN accessibility.
 @/bin/ipcserv /drivers/virt/net /dev/eth0
 @/bin/ipcserv /drivers/netd /dev/net0 /dev/eth0
+@/bin/bgrun /sbin/sshd
 
 # Desk Protocol stack (does not touch any existing EwokOS source):
 # deskd mounts /dev/desk, takes /dev/disp0 and /dev/mouse0 + /dev/keyb0.

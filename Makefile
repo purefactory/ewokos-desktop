@@ -288,7 +288,7 @@ $(BASE_ROOTFS)/.stamp: $(HOST_RF_IMG)
 
 deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	rm -rf $(OVERLAY)
-	mkdir -p $(OVERLAY)/drivers/virt $(OVERLAY)/bin $(OVERLAY)/etc/desk/themes \
+	mkdir -p $(OVERLAY)/drivers/virt $(OVERLAY)/bin $(OVERLAY)/etc/desk/themes $(OVERLAY)/etc/desk/user-themes \
 		$(OVERLAY)/usr/system/fonts $(OVERLAY)/usr/system/wallpapers \
 		$(OVERLAY)/apps
 	cp deploy/assets/fonts/SarasaMonoSC-Regular.ttf $(OVERLAY)/usr/system/fonts/
@@ -319,7 +319,9 @@ deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	cp deploy/desk.json deploy/display.json $(OVERLAY)/etc/
 	cp deploy/fonts.json deploy/shell.json deploy/theme.json deploy/session.json deploy/apps.json $(OVERLAY)/etc/desk/
 	cp deploy/themes/*.json $(OVERLAY)/etc/desk/themes/
-	chmod 755 $(OVERLAY)/drivers/virt/fbdisplayd $(OVERLAY)/drivers/deskd $(OVERLAY)/drivers/xdeskd $(OVERLAY)/drivers/audiod $(addprefix $(OVERLAY)/bin/,nsh deskhold taskmgr desk-audio desk-video desk-3d)
+	chmod 777 $(OVERLAY)/etc/desk $(OVERLAY)/etc/desk/user-themes
+	chmod 666 $(OVERLAY)/etc/desk/theme.json $(OVERLAY)/etc/desk/fonts.json $(OVERLAY)/etc/desk/session.json
+	chmod 755 $(OVERLAY)/etc/desk/themes $(OVERLAY)/drivers/virt/fbdisplayd $(OVERLAY)/drivers/deskd $(OVERLAY)/drivers/xdeskd $(OVERLAY)/drivers/audiod $(addprefix $(OVERLAY)/bin/,nsh deskhold taskmgr desk-audio desk-video desk-3d)
 	@echo "staged $(OVERLAY)"
 
 # Fast-path: when $(DISK_IMG) already exists and no binary/font/wallpaper/base-image
@@ -350,6 +352,9 @@ deploy-image: ewokos $(BASE_ROOTFS)/.stamp
 		(cp -cR $(BASE_ROOTFS) $(STAGE) 2>/dev/null || cp -R $(BASE_ROOTFS) $(STAGE)) && \
 		rm -f $(STAGE)/.stamp && \
 		cp -R $(OVERLAY)/. $(STAGE)/ && \
+		chmod 777 $(STAGE)/etc/desk $(STAGE)/etc/desk/user-themes && \
+		chmod 666 $(STAGE)/etc/desk/theme.json $(STAGE)/etc/desk/fonts.json $(STAGE)/etc/desk/session.json && \
+		chmod 755 $(STAGE)/etc/desk/themes && \
 		if [ ! -x $(STAGE)/bin/deskhold ]; then \
 			echo "ERROR: /bin/deskhold missing in $(STAGE)" >&2; exit 1; fi && \
 		if ! grep -q '^@/bin/deskhold$$' $(STAGE)/etc/init0.rd; then \

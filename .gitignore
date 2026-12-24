@@ -19,6 +19,9 @@ apps/*/.nsh/
 apps/*/bundle.js
 apps/*/bundle.nshc
 
+# WIP apps (excluded from git until complete)
+apps/agent/
+
 # OS & editor metadata
 .DS_Store
 ._*

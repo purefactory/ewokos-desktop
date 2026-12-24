@@ -96,6 +96,7 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_TEXT_INPUT_STATE,      (int16_t)sizeof(desk_req_text_input_state_t),   0, 0, 0 },
     { DESK_REQ_IME_COMMIT,            (int16_t)sizeof(desk_req_ime_commit_t),         0, 0, 0 },
     { DESK_REQ_IME_PREEDIT,           (int16_t)sizeof(desk_req_ime_preedit_t),        0, 0, 0 },
+    { DESK_REQ_IME_SET_ACTIVE,        (int16_t)sizeof(desk_req_ime_set_active_t),     0, 0, 0 },
 
     { DESK_REQ_CAPTURE_FRAME,         (int16_t)sizeof(desk_req_capture_frame_t),      0, (int16_t)sizeof(desk_rep_capture_frame_t), 0 },
 };
@@ -137,6 +138,7 @@ static const desk_evt_info_t k_evts[] = {
     { DESK_EVT_GESTURE,            (int16_t)sizeof(desk_evt_gesture_t) },
     { DESK_EVT_GLOBAL_KEY,         (int16_t)sizeof(desk_evt_global_key_t) },
     { DESK_EVT_TEXT_INPUT_STATE,   (int16_t)sizeof(desk_evt_text_input_state_t) },
+    { DESK_EVT_IME_KEY,            (int16_t)sizeof(desk_evt_ime_key_t) },
 
     { DESK_EVT_MENU_COMMAND,       (int16_t)sizeof(desk_evt_menu_command_t) },
     { DESK_EVT_CLIPBOARD_CHANGE,   (int16_t)sizeof(desk_evt_clipboard_change_t) },

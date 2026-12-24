@@ -42,6 +42,8 @@ const ICONS = {
 // crisp EwokOS FreeType glyph rendering), dynamically switched via System Settings.
 interface HigPalette {
   isLight: boolean;
+  isFluent: boolean;
+  controlRadius: number;
   windowBg: string;
   toolbarBg: string;
   sidebarBg: string;
@@ -89,9 +91,12 @@ function higFromTokens(t: ThemeTokens): HigPalette {
   const light = t["--is-light"];
   const glass = t["--is-glass"];
   const mono = t["--is-pixel"];
+  const fluent = t["--ui-style"] === "fluent";
   const acc = t["--color-accent"];
   return {
     isLight: light,
+    isFluent: fluent,
+    controlRadius: t["--radius-control"],
     windowBg: t["--bg-window"],
     toolbarBg: t["--bg-titlebar"],
     sidebarBg: t["--bg-sidebar"],
@@ -836,7 +841,7 @@ function FinderApp() {
           style={{
             width: sidebarW,
             backgroundColor: hig.sidebarBg,
-            borderRightWidth: 1,
+            borderRightWidth: hig.isFluent ? 0 : 1,
             borderRightColor: hig.separator,
             paddingTop: 12,
             paddingBottom: 12,
@@ -857,33 +862,53 @@ function FinderApp() {
                   paddingBottom: 3,
                 }}
               >
-                Favorites
+                {hig.isFluent ? "Quick access" : "Favorites"}
               </Text>
               {() => {
                 const cur = currentPath();
                 return getFavorites().map((item) => {
                   const active = cur === item.path;
+                  const fl = hig.isFluent;
                   return (
                     <View
                       role="button"
                       onPress={() => selectSidebar(item.path)}
                       style={{
+                        position: "relative",
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 8,
-                        paddingHorizontal: 8,
+                        paddingLeft: fl ? 11 : 8,
+                        paddingRight: 8,
                         paddingVertical: 6,
-                        borderRadius: 7,
-                        backgroundColor: active ? hig.blue : "transparent",
+                        borderRadius: fl ? 4 : 7,
+                        backgroundColor: active
+                          ? fl
+                            ? "#FFFFFF10"
+                            : hig.blue
+                          : "transparent",
                       }}
                       hoverStyle={active ? undefined : { backgroundColor: hig.rowHover }}
                     >
+                      {fl && active ? (
+                        <View
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 8,
+                            width: 3,
+                            height: 16,
+                            borderRadius: 1.5,
+                            backgroundColor: hig.blue,
+                          }}
+                        />
+                      ) : null}
                       <View
                         style={{
                           width: 34,
                           height: 20,
-                          borderRadius: 5,
-                          backgroundColor: active ? hig.onAccentPill : item.fill,
+                          borderRadius: fl ? 4 : 5,
+                          backgroundColor: active && !fl ? hig.onAccentPill : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
                         }}
@@ -892,7 +917,7 @@ function FinderApp() {
                           style={{
                             fontSize: 10,
                             fontWeight: "700",
-                            color: active ? hig.onAccent : item.color,
+                            color: active && !fl ? hig.onAccent : item.color,
                           }}
                         >
                           {item.badge}
@@ -903,7 +928,7 @@ function FinderApp() {
                         style={{
                           fontSize: 13,
                           fontWeight: active ? "600" : "500",
-                          color: active ? hig.onAccent : hig.label,
+                          color: active && !fl ? hig.onAccent : hig.label,
                         }}
                       >
                         {item.label}
@@ -925,33 +950,53 @@ function FinderApp() {
                   paddingBottom: 3,
                 }}
               >
-                Locations
+                {hig.isFluent ? "This PC" : "Locations"}
               </Text>
               {() => {
                 const cur = currentPath();
                 return getLocations().map((item) => {
                   const active = cur === item.path;
+                  const fl = hig.isFluent;
                   return (
                     <View
                       role="button"
                       onPress={() => selectSidebar(item.path)}
                       style={{
+                        position: "relative",
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 8,
-                        paddingHorizontal: 8,
+                        paddingLeft: fl ? 11 : 8,
+                        paddingRight: 8,
                         paddingVertical: 6,
-                        borderRadius: 7,
-                        backgroundColor: active ? hig.blue : "transparent",
+                        borderRadius: fl ? 4 : 7,
+                        backgroundColor: active
+                          ? fl
+                            ? "#FFFFFF10"
+                            : hig.blue
+                          : "transparent",
                       }}
                       hoverStyle={active ? undefined : { backgroundColor: hig.rowHover }}
                     >
+                      {fl && active ? (
+                        <View
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 8,
+                            width: 3,
+                            height: 16,
+                            borderRadius: 1.5,
+                            backgroundColor: hig.blue,
+                          }}
+                        />
+                      ) : null}
                       <View
                         style={{
                           width: 34,
                           height: 20,
-                          borderRadius: 5,
-                          backgroundColor: active ? hig.onAccentPill : item.fill,
+                          borderRadius: fl ? 4 : 5,
+                          backgroundColor: active && !fl ? hig.onAccentPill : item.fill,
                           alignItems: "center",
                           justifyContent: "center",
                         }}
@@ -960,7 +1005,7 @@ function FinderApp() {
                           style={{
                             fontSize: 10,
                             fontWeight: "700",
-                            color: active ? hig.onAccent : item.color,
+                            color: active && !fl ? hig.onAccent : item.color,
                           }}
                         >
                           {item.badge}
@@ -971,7 +1016,7 @@ function FinderApp() {
                         style={{
                           fontSize: 13,
                           fontWeight: active ? "600" : "500",
-                          color: active ? hig.onAccent : hig.label,
+                          color: active && !fl ? hig.onAccent : hig.label,
                         }}
                       >
                         {item.label}

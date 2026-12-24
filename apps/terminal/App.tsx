@@ -7,12 +7,12 @@
 import { cleanup, host, mount, signal, Text, View } from "nsh";
 import { Terminal, type TerminalPalette, type TerminalRef } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { createResponsive } from "./shared/responsive";
 import { createThemeStore, type ThemeTokens } from "./shared/theme";
 
 interface TermTab {
   id: number;
   title: string;
+  cwd: string;
   sid: number | null;
   pid: number | null;
   dev: string;
@@ -21,6 +21,191 @@ interface TermTab {
   status: "starting" | "running" | "exited" | "error";
   exitCode: number | null;
   error: string | null;
+}
+
+/** Approximate monospace column width (CJK / wide chars count as 2, ASCII as 1). */
+function charColWidth(cp: number): number {
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function strColWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    w += charColWidth(ch.codePointAt(0) ?? 0);
+  }
+  return w;
+}
+
+/** Middle-truncate a string to <= maxCols columns (macOS NSLineBreakByTruncatingMiddle). */
+function truncateStringMiddle(s: string, maxCols: number, ellipsis = "…"): string {
+  const ellW = strColWidth(ellipsis);
+  if (maxCols <= ellW) return ellipsis;
+  if (strColWidth(s) <= maxCols) return s;
+  const chars = Array.from(s);
+  const target = maxCols - ellW;
+  const leftBudget = Math.ceil(target / 2);
+  const rightBudget = Math.floor(target / 2);
+
+  let left = "";
+  let lw = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const cw = charColWidth(chars[i].codePointAt(0) ?? 0);
+    if (lw + cw > leftBudget) break;
+    left += chars[i];
+    lw += cw;
+  }
+
+  let right = "";
+  let rw = 0;
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const cw = charColWidth(chars[i].codePointAt(0) ?? 0);
+    if (rw + cw > rightBudget) break;
+    right = chars[i] + right;
+    rw += cw;
+  }
+  return `${left}${ellipsis}${right}`;
+}
+
+/**
+ * macOS Terminal-standard middle path truncation:
+ * - Returns the complete path unchanged when it fits in `maxCols`.
+ * - Otherwise collapses intermediate path segments into `…` while preserving
+ *   the root/home prefix (`/` or `~`) and the deepest trailing directory segments
+ *   (plus the top-level anchor segment when space permits, e.g. `/usr/…/apps/terminal`).
+ * - Falls back to middle-character truncation when a single directory name itself overflows.
+ */
+function truncatePathMiddle(fullPath: string, maxCols: number, ellipsis = "…"): string {
+  if (strColWidth(fullPath) <= maxCols) return fullPath;
+  if (maxCols <= strColWidth(ellipsis) + 2) return truncateStringMiddle(fullPath, maxCols, ellipsis);
+
+  const isHome = fullPath === "~" || fullPath.startsWith("~/");
+  const isAbs = fullPath.startsWith("/");
+  if (!isHome && !isAbs) {
+    return truncateStringMiddle(fullPath, maxCols, ellipsis);
+  }
+
+  const prefix = isHome ? "~/" : "/";
+  const rest = isHome ? fullPath.slice(2) : fullPath.slice(1);
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length <= 1) {
+    return truncateStringMiddle(fullPath, maxCols, ellipsis);
+  }
+
+  const leaf = parts[parts.length - 1];
+  const minForm = `${prefix}${ellipsis}/${leaf}`;
+  if (strColWidth(minForm) > maxCols) {
+    const leadPrefix = `${prefix}${ellipsis}/`;
+    const rem = maxCols - strColWidth(leadPrefix);
+    if (rem >= strColWidth(ellipsis) + 4) {
+      return `${leadPrefix}${truncateStringMiddle(leaf, rem, ellipsis)}`;
+    }
+    return truncateStringMiddle(fullPath, maxCols, ellipsis);
+  }
+
+  // Prefer true middle compression: keep the top-level anchor (`parts[0]`) +
+  // deepest trailing segments whenever `<prefix><first>/<ellipsis>/<leaf>` fits.
+  const anchoredBase = parts.length >= 3 ? `${prefix}${parts[0]}/${ellipsis}/` : null;
+  if (anchoredBase && strColWidth(`${anchoredBase}${leaf}`) <= maxCols) {
+    const tailParts: string[] = [leaf];
+    for (let idx = parts.length - 2; idx >= 2; idx--) {
+      const candidate = `${anchoredBase}${parts[idx]}/${tailParts.join("/")}`;
+      if (strColWidth(candidate) <= maxCols) {
+        tailParts.unshift(parts[idx]);
+      } else {
+        break;
+      }
+    }
+    return `${anchoredBase}${tailParts.join("/")}`;
+  }
+
+  const tailParts: string[] = [leaf];
+  for (let idx = parts.length - 2; idx >= 1; idx--) {
+    const candidate = `${prefix}${ellipsis}/${parts[idx]}/${tailParts.join("/")}`;
+    if (strColWidth(candidate) <= maxCols) {
+      tailParts.unshift(parts[idx]);
+    } else {
+      break;
+    }
+  }
+  return `${prefix}${ellipsis}/${tailParts.join("/")}`;
+}
+
+interface TabBarChrome {
+  barBg: string;
+  activeBg: string;
+  hoverBg: string;
+  activeEdge: string;
+  divider: string;
+  bottomBorder: string;
+  closeHoverBg: string;
+  addHoverBg: string;
+  isPixel: boolean;
+}
+
+function tabBarChromeFor(tokens: ThemeTokens): TabBarChrome {
+  if (tokens["--is-pixel"]) {
+    return {
+      barBg: "#020B05",
+      activeBg: "#0B2814",
+      hoverBg: "#061B0D",
+      activeEdge: "#00FF4155",
+      divider: "#00FF4133",
+      bottomBorder: "#00FF4133",
+      closeHoverBg: "#00FF4128",
+      addHoverBg: "#00FF411E",
+      isPixel: true,
+    };
+  }
+  if (tokens["--is-light"]) {
+    return {
+      barBg: "#D8DAE0",
+      activeBg: "#F1F2F6",
+      hoverBg: "#CFD2DA",
+      activeEdge: "#C2C5CE",
+      divider: "#00000018",
+      bottomBorder: "#C6C9D2",
+      closeHoverBg: "#00000016",
+      addHoverBg: "#00000010",
+      isPixel: false,
+    };
+  }
+  if (tokens["--is-glass"]) {
+    return {
+      barBg: "#070B1466",
+      activeBg: "#FFFFFF1A",
+      hoverBg: "#FFFFFF0D",
+      activeEdge: "#FFFFFF24",
+      divider: "#FFFFFF1A",
+      bottomBorder: "#FFFFFF20",
+      closeHoverBg: "#FFFFFF22",
+      addHoverBg: "#FFFFFF16",
+      isPixel: false,
+    };
+  }
+  // Dark themes (macos-dark, midnight-ocean, emerald-noir)
+  return {
+    barBg: tokens["--bg-window"],
+    activeBg: tokens["--bg-surface"],
+    hoverBg: tokens["--bg-titlebar"],
+    activeEdge: tokens["--border-control"],
+    divider: tokens["--border-hairline"],
+    bottomBorder: tokens["--border-hairline"],
+    closeHoverBg: tokens["--bg-control-hover"],
+    addHoverBg: tokens["--bg-hover"],
+    isPixel: false,
+  };
 }
 
 interface SpawnReply {
@@ -94,7 +279,6 @@ function terminalPaletteFor(tokens: ThemeTokens): TerminalPalette {
 
 function TerminalApp() {
   const theme = createThemeStore({ syncBackdrop: true });
-  const resp = createResponsive();
 
   let nextTabId = 1;
   const termRefs = new Map<number, TerminalRef>();
@@ -104,8 +288,8 @@ function TerminalApp() {
 
   // Rewrite EwokOS `/bin/shell`'s raw prompt
   //   `\x1b[4m[/dev/term<pid>(:<user>)?]:<path>($|#)\x1b[0m `
-  // into standard Apple macOS Terminal (zsh `%n@%m %1~ %# `) style:
-  //   `ewok@EwokOS / % `  /  `ewok@EwokOS apps % `  /  `ewok@EwokOS ~ % `
+  // into standard Apple macOS Terminal style (`ewok@EwokOS ~ % ` / `ewok@EwokOS themes % `),
+  // while recording the full working directory path (`~` for home) for the session tab title.
   const EWOK_PROMPT_RE = /\x1b\[4m\[\/dev\/term\d+(?::([^\]]+))?\]:([^$#\x1b]+)([$#])\x1b\[0m /g;
 
   const formatAppleDir = (path: string, user: string): string => {
@@ -116,19 +300,30 @@ function TerminalApp() {
     return slash >= 0 ? clean.slice(slash + 1) || "/" : clean;
   };
 
+  const formatFullPath = (path: string, user: string): string => {
+    const clean = path.length > 1 ? path.replace(/\/+$/, "") : path;
+    if (clean === "/" || clean === "") return "/";
+    const home = `/home/${user}`;
+    if (clean === home || clean === "/root") return "~";
+    if (clean.startsWith(`${home}/`)) return `~${clean.slice(home.length)}`;
+    if (clean.startsWith("/root/")) return `~${clean.slice(5)}`;
+    return clean;
+  };
+
   const formatAppleOutput = (tabId: number, raw: string): string => {
     const prev = promptCarry.get(tabId) ?? "";
     const text = prev + raw;
     promptCarry.delete(tabId);
 
-    let lastDir: string | null = null;
+    let lastPath: string | null = null;
     let out = text.replace(
       EWOK_PROMPT_RE,
       (_m, userPart: string | undefined, pathPart: string, markPart: string) => {
         const user = userPart && userPart.length > 0 ? userPart : markPart === "#" ? "root" : "ewok";
         const dir = formatAppleDir(pathPart, user);
+        const fullPath = formatFullPath(pathPart, user);
         const sigil = markPart === "#" ? "#" : "%";
-        lastDir = dir;
+        lastPath = fullPath;
         return `${user}@EwokOS ${dir} ${sigil} `;
       },
     );
@@ -151,10 +346,10 @@ function TerminalApp() {
       out = out.slice(0, -3);
     }
 
-    if (lastDir !== null) {
+    if (lastPath !== null) {
       const cur = getTab(tabId);
-      if (cur && cur.title !== lastDir) {
-        updateTab(tabId, { title: lastDir });
+      if (cur && (cur.cwd !== lastPath || cur.title !== lastPath)) {
+        updateTab(tabId, { cwd: lastPath, title: lastPath });
       }
     }
     return out;
@@ -169,7 +364,8 @@ function TerminalApp() {
 
   const makeTab = (id: number): TermTab => ({
     id,
-    title: "~",
+    title: "/",
+    cwd: "/",
     sid: null,
     pid: null,
     dev: "",
@@ -193,12 +389,19 @@ function TerminalApp() {
   const tabIds = signal<number[]>([initialTab.id]);
   const tabs = signal<TermTab[]>([initialTab]);
   const activeTabId = signal<number>(initialTab.id);
+  const hoveredTabId = signal<number | null>(null);
+  const hoveredCloseId = signal<number | null>(null);
+  const tabStripWidth = signal<number>(830);
   const fontSize = signal<number>(13);
   const stageHeight = signal<number>(0);
   const bellFlash = signal<boolean>(false);
+  // Keep terminal unfocused on initial launch so opening Terminal never pops up
+  // the on-screen keyboard automatically; only carry focus across tab switches
+  // after the user has explicitly interacted with the terminal pane.
+  let userEngaged = false;
 
-  const STAGE_PAD_TOP = 4;
-  const STAGE_PAD_BOTTOM = 4;
+  const STAGE_PAD_TOP = 6;
+  const STAGE_PAD_BOTTOM = 6;
   const STAGE_PAD_X = 10;
 
   // 1.35× vertical rhythm matches macOS Terminal's crisp line spacing (18px @ 13px).
@@ -264,7 +467,7 @@ function TerminalApp() {
           error: null,
         });
         flushPendingOutput(tabId, sid);
-        if (activeTabId() === tabId) {
+        if (userEngaged && activeTabId() === tabId) {
           termRefs.get(tabId)?.focus();
         }
         syncKeepAlive();
@@ -313,9 +516,11 @@ function TerminalApp() {
     if (!owner) return;
     const code = typeof ev.code === "number" ? ev.code : 0;
     updateTab(owner.id, { status: "exited", exitCode: code });
-    termRefs
-      .get(owner.id)
-      ?.write(`\r\n\x1b[2m[Process exited with status ${code} — click Restart to start a new shell]\x1b[0m\r\n`);
+    const msg =
+      code === 0
+        ? "\r\n\x1b[2m[Process completed]\x1b[0m\r\n"
+        : `\r\n\x1b[2m[Process exited with status ${code}]\x1b[0m\r\n`;
+    termRefs.get(owner.id)?.write(msg);
     syncKeepAlive();
   });
 
@@ -334,9 +539,30 @@ function TerminalApp() {
     closeAllSessions();
   });
 
+  const restartTab = async (tabId: number) => {
+    const cur = getTab(tabId);
+    if (!cur) return;
+    if (cur.sid !== null) {
+      await host.call("ewok.term.close", { sid: cur.sid }).catch(() => {});
+    }
+    spawnedTabs.delete(cur.id);
+    promptCarry.delete(cur.id);
+    updateTab(cur.id, { sid: null, pid: null, status: "starting", exitCode: null, error: null });
+    termRefs.get(cur.id)?.reset();
+    await spawnForTab(cur.id, cur.cols, cur.rows);
+  };
+
   const sendData = (tabId: number, data: string) => {
+    userEngaged = true;
     const t = getTab(tabId);
-    if (!t || t.sid === null || t.status !== "running") return;
+    if (!t) return;
+    if (t.status === "exited" || t.status === "error") {
+      if (data === "\r") {
+        void restartTab(tabId);
+      }
+      return;
+    }
+    if (t.sid === null || t.status !== "running") return;
     void host.call("ewok.term.write", { sid: t.sid, data }).catch(() => {});
   };
 
@@ -358,8 +584,10 @@ function TerminalApp() {
 
   const selectTab = (tabId: number) => {
     activeTabId.set(tabId);
-    termRefs.get(tabId)?.focus();
-    setTimeout(() => termRefs.get(tabId)?.focus(), 10);
+    if (userEngaged) {
+      termRefs.get(tabId)?.focus();
+      setTimeout(() => termRefs.get(tabId)?.focus(), 10);
+    }
   };
 
   const addTab = () => {
@@ -376,13 +604,16 @@ function TerminalApp() {
 
   const closeTab = (tabId: number) => {
     const list = tabs();
-    const target = list.find((t) => t.id === tabId);
+    const closedIdx = list.findIndex((t) => t.id === tabId);
+    const target = closedIdx >= 0 ? list[closedIdx] : undefined;
     if (target?.sid !== null && target?.sid !== undefined) {
       void host.call("ewok.term.close", { sid: target.sid }).catch(() => {});
     }
     spawnedTabs.delete(tabId);
     promptCarry.delete(tabId);
     termRefs.delete(tabId);
+    if (hoveredTabId() === tabId) hoveredTabId.set(null);
+    if (hoveredCloseId() === tabId) hoveredCloseId.set(null);
 
     const ownerSlot = slotTabIds.find((s) => s() === tabId);
     const remaining = list.filter((t) => t.id !== tabId);
@@ -402,52 +633,11 @@ function TerminalApp() {
       tabs.set(remaining);
       tabIds.set(remaining.map((t) => t.id));
       if (activeTabId() === tabId) {
-        const nextId = remaining[remaining.length - 1].id;
-        selectTab(nextId);
+        const nextIdx = closedIdx >= 0 ? Math.min(closedIdx, remaining.length - 1) : remaining.length - 1;
+        selectTab(remaining[nextIdx].id);
       }
     }
     syncKeepAlive();
-  };
-
-  const restartActiveTab = async () => {
-    const cur = activeTab();
-    if (!cur) return;
-    if (cur.sid !== null) {
-      await host.call("ewok.term.close", { sid: cur.sid }).catch(() => {});
-    }
-    spawnedTabs.delete(cur.id);
-    promptCarry.delete(cur.id);
-    updateTab(cur.id, { sid: null, pid: null, status: "starting", exitCode: null, error: null });
-    termRefs.get(cur.id)?.reset();
-    await spawnForTab(cur.id, cur.cols, cur.rows);
-  };
-
-  const clearActiveTab = () => {
-    const cur = activeTab();
-    if (!cur) return;
-    const ref = termRefs.get(cur.id);
-    if (!ref) return;
-    ref.reset();
-    if (cur.sid !== null && cur.status === "running") {
-      void host.call("ewok.term.write", { sid: cur.sid, data: "\r" }).catch(() => {});
-    }
-    ref.focus();
-  };
-
-  const sendCtrlC = () => {
-    const cur = activeTab();
-    if (!cur) return;
-    sendData(cur.id, "\x03");
-    termRefs.get(cur.id)?.focus();
-  };
-
-  const bumpFontSize = (delta: number) => {
-    const next = Math.max(10, Math.min(22, fontSize() + delta));
-    fontSize.set(next);
-    const cur = activeTab();
-    if (cur) {
-      setTimeout(() => termRefs.get(cur.id)?.focus(), 10);
-    }
   };
 
   const triggerBell = () => {
@@ -455,35 +645,30 @@ function TerminalApp() {
     setTimeout(() => bellFlash.set(false), 140);
   };
 
-  const windowTitle = () => {
-    const cur = activeTab();
-    if (!cur) return "Terminal";
-    const base = cur.title && cur.title !== "shell" ? cur.title : "Terminal — /bin/shell";
-    return `${base} (${cur.cols}×${cur.rows})`;
-  };
+  const tabLabel = (id: number): string => {
+    const cur = getTab(id);
+    const fullPath = cur?.cwd || cur?.title || "/";
+    const suffix = cur?.status === "exited" ? " — exited" : " — shell";
+    const count = Math.max(1, tabIds().length);
+    // Reserve horizontal chrome inside each tab: 12pt outer pad + 36pt close/spacer + 8pt title pad
+    const availPx = Math.max(48, tabStripWidth() / count - 56);
+    // 12pt SarasaMonoSC advances ~7.3pt per ASCII column (2 columns per CJK glyph)
+    const maxCols = Math.max(6, Math.floor(availPx / 7.3));
 
-  const isCompact = () => resp.isCompact();
-
-  const statusText = () => {
-    const cur = activeTab();
-    if (!cur) return "Idle";
-    if (cur.status === "running") {
-      return cur.pid ? `/bin/shell · PID ${cur.pid}` : "/bin/shell";
+    const suffixCols = strColWidth(suffix);
+    if (strColWidth(fullPath) + suffixCols <= maxCols) {
+      return `${fullPath}${suffix}`;
     }
-    if (cur.status === "starting") return "Starting /bin/shell…";
-    if (cur.status === "exited") return `Exited (${cur.exitCode ?? 0})`;
-    return cur.error ?? "Error";
+    // macOS Terminal progressive priority:
+    // 1) middle-truncate path while retaining ` — shell` if >= 12 cols remain for the path
+    if (maxCols >= suffixCols + 12) {
+      return `${truncatePathMiddle(fullPath, maxCols - suffixCols)}${suffix}`;
+    }
+    // 2) on very narrow tabs (4-6 open), drop ` — shell` so the path keeps maximum width
+    return truncatePathMiddle(fullPath, maxCols);
   };
 
-  const restartHighlighted = () =>
-    activeTab()?.status === "exited" || activeTab()?.status === "error";
-
-  const dotColorFor = (id: number) => {
-    const st = getTab(id)?.status ?? "starting";
-    if (st === "running") return tok()["--color-success"];
-    if (st === "starting") return tok()["--color-warning"];
-    return tok()["--color-danger"];
-  };
+  const bar = () => tabBarChromeFor(tok());
 
   const TerminalPane = (props: { id: number }) => (
     <View
@@ -500,7 +685,7 @@ function TerminalApp() {
           if (cur?.sid !== null && cur?.sid !== undefined) {
             flushPendingOutput(props.id, cur.sid);
           }
-          if (activeTabId() === props.id) {
+          if (userEngaged && activeTabId() === props.id) {
             r.focus();
           }
         }}
@@ -521,6 +706,142 @@ function TerminalApp() {
     </View>
   );
 
+  const TabItem = (props: { id: number; index: number }) => {
+    const id = props.id;
+    const idx = props.index;
+    const isActive = () => activeTabId() === id;
+    const isHovered = () => hoveredTabId() === id;
+    const isCloseHovered = () => hoveredCloseId() === id;
+    const canClose = () => tabIds().length > 1;
+    const showClose = () => canClose() && isHovered();
+    const showInactiveDivider = () => {
+      const list = tabIds();
+      const activeId = activeTabId();
+      return idx > 0 && activeId !== id && list[idx - 1] !== activeId;
+    };
+    const showActiveLeft = () => isActive() && idx > 0;
+    const showActiveRight = () => isActive() && idx < tabIds().length - 1;
+
+    return (
+      <View
+        onPress={() => selectTab(id)}
+        onMouseEnter={() => hoveredTabId.set(id)}
+        onMouseLeave={() => {
+          if (hoveredTabId() === id) hoveredTabId.set(null);
+          if (hoveredCloseId() === id) hoveredCloseId.set(null);
+        }}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: 27,
+          position: "relative",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingLeft: 6,
+          paddingRight: 6,
+          overflow: "hidden",
+          backgroundColor: isActive()
+            ? bar().activeBg
+            : isHovered()
+              ? bar().hoverBg
+              : "transparent",
+          borderLeftWidth: showActiveLeft() ? 1 : 0,
+          borderLeftColor: bar().activeEdge,
+          borderRightWidth: showActiveRight() ? 1 : 0,
+          borderRightColor: bar().activeEdge,
+        }}
+      >
+        {/* Subtle vertical hairline between adjacent inactive tabs */}
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 6,
+            width: 1,
+            height: 15,
+            backgroundColor: bar().divider,
+            opacity: showInactiveDivider() ? 1 : 0,
+            pointerEvents: "none",
+          }}
+        />
+
+        {/* Left close button (macOS hover-reveal placement) */}
+        <View
+          style={{
+            width: 18,
+            height: 18,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <View
+            onPress={() => {
+              if (canClose()) closeTab(id);
+            }}
+            onMouseEnter={() => {
+              if (canClose()) hoveredCloseId.set(id);
+            }}
+            onMouseLeave={() => {
+              if (hoveredCloseId() === id) hoveredCloseId.set(null);
+            }}
+            style={{
+              width: 16,
+              height: 16,
+              borderRadius: bar().isPixel ? 0 : 4,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: showClose() ? 1 : 0,
+              pointerEvents: showClose() ? "auto" : "none",
+              backgroundColor: isCloseHovered() ? bar().closeHoverBg : "transparent",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: "500",
+                color: isCloseHovered()
+                  ? tok()["--text-primary"]
+                  : tok()["--text-secondary"],
+              }}
+            >
+              ×
+            </Text>
+          </View>
+        </View>
+
+        {/* Centered macOS tab title */}
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            paddingLeft: 4,
+            paddingRight: 4,
+            overflow: "hidden",
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 12,
+              fontWeight: isActive() ? "500" : "400",
+              color: isActive()
+                ? tok()["--text-primary"]
+                : tok()["--text-secondary"],
+            }}
+          >
+            {tabLabel(id)}
+          </Text>
+        </View>
+
+        {/* Right symmetry spacer so title stays dead-center */}
+        <View style={{ width: 18, height: 18 }} />
+      </View>
+    );
+  };
+
   return (
     <View
       style={{
@@ -529,344 +850,117 @@ function TerminalApp() {
         backgroundColor: tok()["--bg-window"],
       }}
     >
-        {/* Top Tab & Action Bar — compact Apple macOS Terminal chrome */}
+      {/* macOS Terminal native flush full-width session tab bar */}
+      <View
+        style={{
+          height: 28,
+          flexDirection: "row",
+          alignItems: "stretch",
+          backgroundColor: bar().barBg,
+          borderBottomWidth: 1,
+          borderBottomColor: bar().bottomBorder,
+        }}
+      >
         <View
-          style={{
-            height: isCompact() ? 34 : 30,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingLeft: 10,
-            paddingRight: 10,
-            gap: 8,
-            backgroundColor: tok()["--bg-titlebar"],
-            borderBottomWidth: 1,
-            borderBottomColor: tok()["--border-hairline"],
+          onLayout={(e: { bounds?: { size?: { width?: number } } }) => {
+            const w = Math.floor(e?.bounds?.size?.width ?? 0);
+            if (w > 0 && w !== tabStripWidth()) {
+              tabStripWidth.set(w);
+            }
           }}
+          style={{ flex: 1, flexDirection: "row", alignItems: "stretch" }}
         >
-          {/* Tab Strip */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
-            {() =>
-              tabIds().map((id) => (
-                <View
-                  key={String(id)}
-                  onPress={() => selectTab(id)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    height: 22,
-                    paddingLeft: 9,
-                    paddingRight: tabIds().length > 1 ? 5 : 9,
-                    borderRadius: 6,
-                    backgroundColor:
-                      activeTabId() === id ? tok()["--bg-control"] : "transparent",
-                    borderWidth: 1,
-                    borderColor:
-                      activeTabId() === id ? tok()["--border-hairline"] : "transparent",
-                  }}
-                >
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: dotColorFor(id),
-                    }}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: activeTabId() === id ? "600" : "400",
-                      color:
-                        activeTabId() === id
-                          ? tok()["--text-primary"]
-                          : tok()["--text-secondary"],
-                    }}
-                  >
-                    {getTab(id)?.title || "shell"}
-                  </Text>
-                  {() =>
-                    tabIds().length > 1 ? (
-                      <View
-                        onPress={() => closeTab(id)}
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 4,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          backgroundColor: tok()["--bg-hover"],
-                        }}
-                      >
-                        <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>×</Text>
-                      </View>
-                    ) : null
-                  }
-                </View>
-              ))
-            }
-
-            {() =>
-              tabIds().length < 6 ? (
-                <View
-                  onPress={addTab}
-                  style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 6,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: "transparent",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 14,
-                      fontWeight: "500",
-                      color: tok()["--text-muted"],
-                    }}
-                  >
-                    +
-                  </Text>
-                </View>
-              ) : null
-            }
-          </View>
-
-          {/* Right Utility Actions */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            {() =>
-              !isCompact() ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-                  <View
-                    onPress={() => bumpFontSize(-1)}
-                    style={{
-                      height: 22,
-                      paddingLeft: 6,
-                      paddingRight: 6,
-                      borderRadius: 5,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: "transparent",
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>A−</Text>
-                  </View>
-                  <View
-                    onPress={() => bumpFontSize(1)}
-                    style={{
-                      height: 22,
-                      paddingLeft: 6,
-                      paddingRight: 6,
-                      borderRadius: 5,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: "transparent",
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>A+</Text>
-                  </View>
-                </View>
-              ) : null
-            }
-
-            <View
-              onPress={clearActiveTab}
-              style={{
-                height: 22,
-                paddingLeft: 7,
-                paddingRight: 7,
-                borderRadius: 5,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: "transparent",
-              }}
-            >
-              <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>Clear</Text>
-            </View>
-
-            <View
-              onPress={() => void restartActiveTab()}
-              style={{
-                height: 22,
-                paddingLeft: 7,
-                paddingRight: 7,
-                borderRadius: 5,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: restartHighlighted()
-                  ? tok()["--color-accent"]
-                  : "transparent",
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: restartHighlighted() ? "600" : "400",
-                  color: restartHighlighted()
-                    ? tok()["--text-on-accent"]
-                    : tok()["--text-muted"],
-                }}
-              >
-                Restart
-              </Text>
-            </View>
-          </View>
+          {() =>
+            tabIds().map((id, idx) => (
+              <TabItem key={String(id)} id={id} index={idx} />
+            ))
+          }
         </View>
 
-        {/* Terminal Viewport — stacked fixed slots preserve 100% of every session's history */}
+        {/* Flush right-edge New Tab (+) button */}
         <View
-          onLayout={(e: { bounds?: { size?: { height?: number } } }) => {
-            const h = Math.floor(e?.bounds?.size?.height ?? 0);
-            if (h > 0 && h !== stageHeight()) {
-              stageHeight.set(h);
-            }
-          }}
+          onPress={addTab}
+          hoverStyle={
+            tabIds().length < MAX_TABS
+              ? { backgroundColor: bar().addHoverBg }
+              : undefined
+          }
           style={{
-            flex: 1,
-            position: "relative",
-            backgroundColor: bellFlash()
-              ? tok()["--color-accent-soft"]
-              : tok()["--is-light"]
-                ? "#FFFFFF"
-                : tok()["--bg-stage"],
-          }}
-        >
-          {SLOTS.map((slotIdx) => (
-            <View
-              key={`slot-${slotIdx}`}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                flexDirection: "column",
-                justifyContent: "flex-start",
-                paddingLeft: STAGE_PAD_X,
-                paddingRight: STAGE_PAD_X,
-                paddingTop: STAGE_PAD_TOP,
-                paddingBottom: STAGE_PAD_BOTTOM,
-                opacity:
-                  slotTabIds[slotIdx]() !== null && slotTabIds[slotIdx]() === activeTabId()
-                    ? 1
-                    : 0,
-                pointerEvents:
-                  slotTabIds[slotIdx]() !== null && slotTabIds[slotIdx]() === activeTabId()
-                    ? "auto"
-                    : "none",
-              }}
-            >
-              {() => {
-                const id = slotTabIds[slotIdx]();
-                return id === null ? null : <TerminalPane id={id} />;
-              }}
-            </View>
-          ))}
-        </View>
-
-        {/* Compact Touch Helper Key Strip (mobile/compact viewports) */}
-        {() =>
-          isCompact() ? (
-            <View
-              style={{
-                height: 36,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-around",
-                paddingLeft: 8,
-                paddingRight: 8,
-                gap: 6,
-                backgroundColor: tok()["--bg-sidebar"],
-                borderTopWidth: 1,
-                borderTopColor: tok()["--border-hairline"],
-              }}
-            >
-              {[
-                { label: "ESC", seq: "\x1b" },
-                { label: "TAB", seq: "\t" },
-                { label: "Ctrl+C", seq: "\x03" },
-                { label: "↑", seq: "\x1b[A" },
-                { label: "↓", seq: "\x1b[B" },
-                { label: "↵", seq: "\r" },
-              ].map((k) => (
-                <View
-                  key={k.label}
-                  onPress={() => {
-                    const cur = activeTab();
-                    if (!cur) return;
-                    sendData(cur.id, k.seq);
-                    termRefs.get(cur.id)?.focus();
-                  }}
-                  style={{
-                    flex: 1,
-                    height: 26,
-                    borderRadius: 6,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: tok()["--bg-control"],
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      fontWeight: "600",
-                      color: tok()["--text-primary"],
-                    }}
-                  >
-                    {k.label}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null
-        }
-
-        {/* Bottom Status Bar — whisper-quiet Apple footer */}
-        <View
-          style={{
-            height: 22,
-            flexDirection: "row",
+            width: 30,
+            height: 27,
             alignItems: "center",
-            justifyContent: "space-between",
-            paddingLeft: 10,
-            paddingRight: 10,
-            backgroundColor: tok()["--bg-titlebar"],
-            borderTopWidth: 1,
-            borderTopColor: tok()["--border-hairline"],
+            justifyContent: "center",
+            borderLeftWidth: 1,
+            borderLeftColor: bar().divider,
+            backgroundColor: "transparent",
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Text style={{ fontSize: 11, color: tok()["--text-secondary"] }}>
-              {statusText()}
-            </Text>
-            {() =>
-              !isCompact() && Boolean(activeTab()?.dev) ? (
-                <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>
-                  {activeTab()?.dev ?? ""}
-                </Text>
-              ) : null
-            }
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <View
-              onPress={sendCtrlC}
-              style={{
-                paddingLeft: 5,
-                paddingRight: 5,
-                borderRadius: 4,
-              }}
-            >
-              <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>^C</Text>
-            </View>
-            <Text style={{ fontSize: 11, color: tok()["--text-muted"] }}>
-              {activeTab() ? `${activeTab()!.cols}×${activeTab()!.rows} · ${fontSize()}px` : ""}
-            </Text>
-          </View>
+          <Text
+            style={{
+              fontSize: 16,
+              fontWeight: "400",
+              color:
+                tabIds().length < MAX_TABS
+                  ? tok()["--text-secondary"]
+                  : tok()["--text-disabled"],
+            }}
+          >
+            +
+          </Text>
         </View>
       </View>
+
+      {/* Terminal Viewport — stacked fixed slots preserve 100% of every session's history */}
+      <View
+        onLayout={(e: { bounds?: { size?: { height?: number } } }) => {
+          const h = Math.floor(e?.bounds?.size?.height ?? 0);
+          if (h > 0 && h !== stageHeight()) {
+            stageHeight.set(h);
+          }
+        }}
+        style={{
+          flex: 1,
+          position: "relative",
+          backgroundColor: bellFlash()
+            ? tok()["--color-accent-soft"]
+            : tok()["--is-light"]
+              ? "#FFFFFF"
+              : tok()["--bg-stage"],
+        }}
+      >
+        {SLOTS.map((slotIdx) => (
+          <View
+            key={`slot-${slotIdx}`}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              flexDirection: "column",
+              justifyContent: "flex-start",
+              paddingLeft: STAGE_PAD_X,
+              paddingRight: STAGE_PAD_X,
+              paddingTop: STAGE_PAD_TOP,
+              paddingBottom: STAGE_PAD_BOTTOM,
+              opacity:
+                slotTabIds[slotIdx]() !== null && slotTabIds[slotIdx]() === activeTabId()
+                  ? 1
+                  : 0,
+              pointerEvents:
+                slotTabIds[slotIdx]() !== null && slotTabIds[slotIdx]() === activeTabId()
+                  ? "auto"
+                  : "none",
+            }}
+          >
+            {() => {
+              const id = slotTabIds[slotIdx]();
+              return id === null ? null : <TerminalPane id={id} />;
+            }}
+          </View>
+        ))}
+      </View>
+    </View>
   );
 }
 

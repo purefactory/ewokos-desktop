@@ -1110,11 +1110,33 @@ ssize_t readlinkat(int dirfd, const char* pathname, char* buf, size_t bufsiz) {
     return __musl_readlink(pathname, buf, bufsiz);
 }
 
-int mkdirat(int dirfd, const char* pathname, mode_t mode) {
-    (void)dirfd;
+int __musl_mkdir(const char* pathname, mode_t mode) {
     int rc = mkdir(pathname, mode);
     if (rc < 0) set_musl_errno_from_ewok();
     return rc;
+}
+
+int __musl_rmdir(const char* pathname) {
+    int rc = rmdir(pathname);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_unlink(const char* pathname) {
+    int rc = unlink(pathname);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_rename(const char* oldpath, const char* newpath) {
+    int rc = rename(oldpath, newpath);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int mkdirat(int dirfd, const char* pathname, mode_t mode) {
+    (void)dirfd;
+    return __musl_mkdir(pathname, mode);
 }
 
 int faccessat(int dirfd, const char* pathname, int mode, int flags) {

@@ -848,6 +848,14 @@ int32_t desk_ime_preedit(desk_conn_t* c, int32_t win_id,
     return desk_call(c, DESK_REQ_IME_PREEDIT, &req, sizeof(req), NULL, 0, NULL);
 }
 
+int32_t desk_ime_set_active(desk_conn_t* c, bool active, uint32_t flags) {
+    desk_req_ime_set_active_t req;
+    memset(&req, 0, sizeof(req));
+    req.active = active ? 1u : 0u;
+    req.flags = flags;
+    return desk_call(c, DESK_REQ_IME_SET_ACTIVE, &req, sizeof(req), NULL, 0, NULL);
+}
+
 int32_t desk_notify(desk_conn_t* c, uint32_t flags,
         const char* title, const char* body, uint32_t* out_id) {
     uint32_t tl = title != NULL ? (uint32_t)strlen(title) : 0;
@@ -1061,6 +1069,16 @@ int32_t desk_set_wm_policy(desk_conn_t* c, uint32_t mode, uint32_t flags,
     if (min_target != NULL)
         req.min_target = *min_target;
     return desk_call(c, DESK_REQ_SET_WM_POLICY, &req, sizeof(req), NULL, 0, NULL);
+}
+
+int32_t desk_win_set_min_target(desk_conn_t* c, int32_t win_id,
+        const desk_rect_t* rect) {
+    desk_req_win_set_min_target_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    if (rect != NULL)
+        req.rect = *rect;
+    return desk_call(c, DESK_REQ_WIN_SET_MIN_TARGET, &req, sizeof(req), NULL, 0, NULL);
 }
 
 bool desk_peek_event(desk_conn_t* c, desk_event_t* ev) {

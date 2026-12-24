@@ -22,7 +22,9 @@ pub use crate::{
         DEFAULT_FONT_SCALE, EwokEnvironmentOptions, ewokos_environment, ewokos_environment_full,
         ewokos_environment_with_scale, ewokos_environment_with_ui_scale, infer_idiom,
     },
-    input::{InputController, TouchAction},
+    input::{
+        DESK_AXIS_UNIT, InputController, TouchAction, WHEEL_STEP_LOGICAL_PT, wheel_axis_to_px,
+    },
     nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
     paint::{
         DEFAULT_CLEAR_ARGB, DrawCmd, FontRole, PaintedFrame, TRANSPARENT_CLEAR_ARGB, paint_root,
@@ -30,7 +32,7 @@ pub use crate::{
     },
     raster::{DecodedImage, ImageTable, SourceImageCache},
     text::{EwokTextEngine, EwokTextLayout},
-    tree::{TreeSink, ViewNode, ViewTree},
+    tree::{FocusedInputState, TreeSink, ViewNode, ViewTree},
     windows::{Role, Surface, Surfaces},
 };
 pub use nsh_engine::{App, Bundle};

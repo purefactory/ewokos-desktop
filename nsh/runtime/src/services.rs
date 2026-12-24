@@ -177,29 +177,11 @@ pub fn dispatch_service(
             }
         }
         "settings.broadcast" => {
-            // Merge incoming partial patches into /tmp/desk-settings.json so
-            // switching themes never clobbers wallpaper or other unrelated prefs.
-            let mut merged = std::fs::read_to_string("/tmp/desk-settings.json")
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            if let Some(obj) = args.as_object() {
-                for (k, v) in obj {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged)) {
-                let _ = std::fs::write("/tmp/desk-settings.json", settings_json);
-            }
             // Push theme/accent/scheme directly to deskd via Desk Protocol v1.3 RPC.
             let theme_name = args
                 .get("theme")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
-            if let Some(nm) = theme_name {
-                let _ = std::fs::write("/tmp/desk-theme.txt", nm);
-            }
             let mut tflags = 0u32;
             let mut scheme = 0u32;
             let mut accent = 0u32;
@@ -217,8 +199,28 @@ pub fn dispatch_service(
                 accent = argb;
             }
             if runtime_is_privileged_shell {
+                // Single authoritative writer for /tmp/desk-settings.json & /tmp/desk-theme.txt
+                // BEFORE `desk.set_theme` broadcasts DESK_EVT_THEME_CHANGED to all apps.
+                let mut merged = std::fs::read_to_string("/tmp/desk-settings.json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(obj) = args.as_object() {
+                    for (k, v) in obj {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged)) {
+                    let _ = std::fs::write("/tmp/desk-settings.json", settings_json);
+                }
+                if let Some(nm) = theme_name {
+                    let _ = std::fs::write("/tmp/desk-theme.txt", nm);
+                }
                 let _ = desk.set_theme(tflags, scheme, accent, theme_name);
             } else {
+                // Forward atomically to `--shell` without writing /tmp/desk-settings.json
+                // concurrently from unprivileged app processes (prevents ramfsd races).
                 return ServiceOutcome {
                     reply: Ok(json!({ "ok": true, "delegated": true })),
                     action: Some(RuntimeAction::ForwardShellCommand {
@@ -298,6 +300,131 @@ pub fn dispatch_service(
             let rc = desk.set_theme(tflags, scheme, accent, theme_name);
             ServiceOutcome {
                 reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "theme.list" => ServiceOutcome {
+            reply: Ok(json!({
+                "ok": true,
+                "themes": crate::theme_registry::list_themes(),
+            })),
+            action: None,
+        },
+        "theme.resolve" => {
+            let theme_id = args
+                .get("theme")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| desk.get_theme().map(|(_, _, _, n)| n))
+                .unwrap_or_else(|| "macos-dark".to_string());
+            let prefs = crate::theme_registry::ThemeResolvePrefs {
+                accent: args.get("accent").and_then(Value::as_str).map(str::to_string),
+                glass_style: args
+                    .get("glassStyle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                glass_radius: args
+                    .get("glassRadius")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32),
+                glass_tint: args
+                    .get("glassTint")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            ServiceOutcome {
+                reply: Ok(crate::theme_registry::resolve_theme(&theme_id, &prefs)),
+                action: None,
+            }
+        }
+        "theme.validate" => {
+            let raw = if let Some(j) = args.get("json").and_then(Value::as_str) {
+                Ok(j.to_string())
+            } else if let Some(p) = args.get("path").and_then(Value::as_str) {
+                std::fs::read_to_string(p).map_err(|e| format!("Cannot read '{p}': {e}"))
+            } else {
+                Err("Expected 'json' or 'path'".to_string())
+            };
+            let reply = match raw {
+                Ok(txt) => {
+                    let for_install = args
+                        .get("forInstall")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let base = crate::theme_registry::theme_base_dir();
+                    let rep = crate::theme_registry::validate_theme_json_in(&base, &txt, for_install);
+                    json!({
+                        "ok": rep.errors.is_empty(),
+                        "id": rep.id,
+                        "errors": rep.errors,
+                        "warnings": rep.warnings,
+                    })
+                }
+                Err(e) => json!({ "ok": false, "errors": [e], "warnings": [] }),
+            };
+            ServiceOutcome {
+                reply: Ok(reply),
+                action: None,
+            }
+        }
+        "theme.install" => {
+            let raw = if let Some(j) = args.get("json").and_then(Value::as_str) {
+                Ok(j.to_string())
+            } else if let Some(p) = args.get("path").and_then(Value::as_str) {
+                std::fs::read_to_string(p).map_err(|e| format!("Cannot read '{p}': {e}"))
+            } else {
+                Err("Expected 'json' or 'path'".to_string())
+            };
+            let res = match raw {
+                Ok(txt) => {
+                    let base = crate::theme_registry::theme_base_dir();
+                    crate::theme_registry::install_theme_in(&base, &txt)
+                }
+                Err(e) => json!({ "ok": false, "errors": [e] }),
+            };
+            let ok = res.get("ok").and_then(Value::as_bool) == Some(true);
+            let id = res
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            ServiceOutcome {
+                reply: Ok(res),
+                action: if ok {
+                    Some(RuntimeAction::BroadcastEvent {
+                        name: "ewok.theme.catalogChanged".to_string(),
+                        payload: json!({ "action": "install", "id": id }),
+                    })
+                } else {
+                    None
+                },
+            }
+        }
+        "theme.uninstall" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let base = crate::theme_registry::theme_base_dir();
+            let res = crate::theme_registry::uninstall_theme_in(&base, id, force);
+            let ok = res.get("ok").and_then(Value::as_bool) == Some(true);
+            ServiceOutcome {
+                reply: Ok(res),
+                action: if ok {
+                    Some(RuntimeAction::BroadcastEvent {
+                        name: "ewok.theme.catalogChanged".to_string(),
+                        payload: json!({ "action": "uninstall", "id": id }),
+                    })
+                } else {
+                    None
+                },
+            }
+        }
+        "theme.export" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let base = crate::theme_registry::theme_base_dir();
+            ServiceOutcome {
+                reply: Ok(crate::theme_registry::export_theme_in(&base, id)),
                 action: None,
             }
         }
@@ -501,6 +628,30 @@ pub fn dispatch_service(
                 }
             }
             let rc = desk.set_wm_policy(mode, flags, mx, my, mw, mh);
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
+                action: None,
+            }
+        }
+        "wm.setMinTarget" => {
+            if !caller_is_shell {
+                return ServiceOutcome {
+                    reply: Err("access denied: wm.setMinTarget requires shell role".to_string()),
+                    action: None,
+                };
+            }
+            let Some(id) = args.get("id").and_then(Value::as_i64) else {
+                return ServiceOutcome {
+                    reply: Err("wm.setMinTarget: missing window id".into()),
+                    action: None,
+                };
+            };
+            let s = display_scale(display);
+            let x = (args.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let y = (args.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let w = (args.get("width").or_else(|| args.get("w")).and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let h = (args.get("height").or_else(|| args.get("h")).and_then(Value::as_f64).unwrap_or(0.0) as f32 * s).round() as i32;
+            let rc = desk.win_set_min_target(id as i32, x, y, w, h);
             ServiceOutcome {
                 reply: Ok(json!({ "ok": rc == 0, "rc": rc })),
                 action: None,
@@ -999,6 +1150,78 @@ pub fn dispatch_service(
                 action: (sid > 0).then_some(RuntimeAction::UntrackTerm { sid }),
             }
         }
+        "net.info" => ServiceOutcome {
+            reply: Ok(svc_net_info()),
+            action: None,
+        },
+        "net.probe" => ServiceOutcome {
+            reply: Ok(svc_net_probe(args)),
+            action: None,
+        },
+        "net.fetch" => ServiceOutcome {
+            reply: Ok(svc_net_fetch(args)),
+            action: None,
+        },
+        "ws.connect" => ServiceOutcome {
+            reply: Ok(svc_ws_connect(args)),
+            action: None,
+        },
+        "ws.send" => ServiceOutcome {
+            reply: Ok(svc_ws_send(args)),
+            action: None,
+        },
+        "ws.poll" => ServiceOutcome {
+            reply: Ok(svc_ws_poll(args)),
+            action: None,
+        },
+        "ws.close" => ServiceOutcome {
+            reply: Ok(svc_ws_close(args)),
+            action: None,
+        },
+        "sse.open" => ServiceOutcome {
+            reply: Ok(svc_sse_open(args)),
+            action: None,
+        },
+        "sse.poll" => ServiceOutcome {
+            reply: Ok(svc_sse_poll(args)),
+            action: None,
+        },
+        "sse.close" => ServiceOutcome {
+            reply: Ok(svc_sse_close(args)),
+            action: None,
+        },
+        "wifi.state" => ServiceOutcome {
+            reply: Ok(svc_wifi_state()),
+            action: None,
+        },
+        "wifi.scan" => ServiceOutcome {
+            reply: Ok(svc_wifi_scan()),
+            action: None,
+        },
+        "wifi.list" => ServiceOutcome {
+            reply: Ok(svc_wifi_list()),
+            action: None,
+        },
+        "wifi.connect" => ServiceOutcome {
+            reply: Ok(svc_wifi_connect(args)),
+            action: None,
+        },
+        "wifi.disconnect" => ServiceOutcome {
+            reply: Ok(svc_wifi_disconnect()),
+            action: None,
+        },
+        "bt.state" => ServiceOutcome {
+            reply: Ok(svc_bt_state()),
+            action: None,
+        },
+        "bt.devices" => ServiceOutcome {
+            reply: Ok(svc_bt_devices()),
+            action: None,
+        },
+        "bt.cmd" => ServiceOutcome {
+            reply: Ok(svc_bt_cmd(args)),
+            action: None,
+        },
         other => ServiceOutcome {
             reply: Err(format!("unknown service: ewok.{other}")),
             action: None,
@@ -1909,6 +2132,606 @@ fn parse_hex_argb(s: &str) -> Option<u32> {
         6 => u32::from_str_radix(hex, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
         8 => u32::from_str_radix(hex, 16).ok(),
         _ => None,
+    }
+}
+
+// ---- Real Network (/dev/net0), Wi-Fi (/dev/wl0), and Bluetooth (/dev/bt0) --
+
+fn svc_net_info() -> Value {
+    let has_net0 = crate::desk_ffi::dev_exists("/dev/net0");
+    let has_eth0 = crate::desk_ffi::dev_exists("/dev/eth0");
+    let has_wl0 = crate::desk_ffi::dev_exists("/dev/wl0");
+    if !has_net0 {
+        return json!({
+            "ok": true,
+            "available": false,
+            "connected": false,
+            "kind": "none",
+            "interface": "",
+            "linkDev": "",
+            "ip": "",
+            "netmask": "",
+            "gateway": "",
+            "broadcast": "",
+            "mac": "",
+            "interfaces": [],
+            "reason": "/dev/net0 not mounted",
+        });
+    }
+
+    let raw = crate::desk_ffi::dev_cmd("/dev/net0", "ip").unwrap_or_default();
+    let ifaces: Vec<Value> = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    let primary = ifaces.iter().find(|entry| {
+        let ip = entry.get("ip").and_then(Value::as_str).unwrap_or("");
+        !ip.is_empty() && ip != "0.0.0.0" && !ip.starts_with("127.")
+    });
+
+    let ip = primary
+        .and_then(|e| e.get("ip"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let netmask = primary
+        .and_then(|e| e.get("netmask"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let gateway = primary
+        .and_then(|e| e.get("gateway"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let broadcast = primary
+        .and_then(|e| e.get("broadcast"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mac = primary
+        .and_then(|e| e.get("mac"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let kind = if has_wl0 {
+        "wifi"
+    } else if has_eth0 {
+        "ethernet"
+    } else {
+        "net"
+    };
+    let link_dev = if has_wl0 {
+        "/dev/wl0"
+    } else if has_eth0 {
+        "/dev/eth0"
+    } else {
+        "/dev/net0"
+    };
+
+    json!({
+        "ok": true,
+        "available": true,
+        "connected": !ip.is_empty(),
+        "kind": kind,
+        "interface": "/dev/net0",
+        "linkDev": link_dev,
+        "ip": ip,
+        "netmask": netmask,
+        "gateway": gateway,
+        "broadcast": broadcast,
+        "mac": mac,
+        "interfaces": ifaces,
+    })
+}
+
+fn svc_net_probe(args: &Value) -> Value {
+    let host = args
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let port = args
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= 65535)
+        .unwrap_or(80) as u16;
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(2500)
+        .clamp(200, 15000) as i32;
+    if host.is_empty() {
+        return json!({ "ok": false, "reachable": false, "error": "missing host" });
+    }
+    match crate::desk_ffi::net_tcp_probe(host, port, timeout_ms) {
+        Ok(rtt_ms) => json!({
+            "ok": true,
+            "reachable": true,
+            "host": host,
+            "port": port,
+            "rttMs": rtt_ms,
+        }),
+        Err(rc) => json!({
+            "ok": true,
+            "reachable": false,
+            "host": host,
+            "port": port,
+            "error": format!("connect failed (rc={rc})"),
+        }),
+    }
+}
+
+fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (host_port, 80u16),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port, path.to_string()))
+}
+
+fn svc_net_fetch(args: &Value) -> Value {
+    let (host, port, path) = if let Some(url) = args.get("url").and_then(Value::as_str) {
+        match parse_http_url(url) {
+            Some(parts) => parts,
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": "invalid url (only http://host[:port][/path] supported)",
+                });
+            }
+        }
+    } else {
+        let host = args.get("host").and_then(Value::as_str).unwrap_or("").trim();
+        let port = args
+            .get("port")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0 && p <= 65535)
+            .unwrap_or(80) as u16;
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
+        if host.is_empty() {
+            return json!({ "ok": false, "error": "missing url or host" });
+        }
+        (host.to_string(), port, path.to_string())
+    };
+
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_uppercase();
+    let method = match method.as_str() {
+        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" => method,
+        _ => return json!({ "ok": false, "error": "unsupported HTTP method" }),
+    };
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(4000)
+        .clamp(200, 15000) as i32;
+    let body_str = args.get("body").and_then(Value::as_str);
+
+    let t0 = crate::desk_ffi::time_us();
+    match crate::desk_ffi::net_http_request(
+        &host,
+        port,
+        &method,
+        &path,
+        body_str.map(str::as_bytes),
+        timeout_ms,
+    ) {
+        Ok(raw) => {
+            let latency_ms = crate::desk_ffi::time_us().saturating_sub(t0) / 1000;
+            let (head, body) = match raw.find("\r\n\r\n") {
+                Some(pos) => (&raw[..pos], &raw[pos + 4..]),
+                None => match raw.find("\n\n") {
+                    Some(pos) => (&raw[..pos], &raw[pos + 2..]),
+                    None => (raw.as_str(), ""),
+                },
+            };
+            let mut lines = head.lines();
+            let status_line = lines.next().unwrap_or("").trim().to_string();
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut headers = serde_json::Map::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_lowercase(), Value::String(v.trim().to_string()));
+                }
+            }
+            json!({
+                "ok": status > 0,
+                "status": status,
+                "statusLine": status_line,
+                "headers": Value::Object(headers),
+                "body": body,
+                "latencyMs": latency_ms,
+            })
+        }
+        Err(rc) => json!({
+            "ok": false,
+            "error": format!("http request failed (rc={rc})"),
+        }),
+    }
+}
+
+fn svc_ws_connect(args: &Value) -> Value {
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if url.is_empty() {
+        return json!({ "ok": false, "error": "missing ws url" });
+    }
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(5000)
+        .clamp(200, 15000) as i32;
+    match crate::ws_client::ws_connect(url, timeout_ms) {
+        Ok(id) => json!({ "ok": true, "id": id }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+fn svc_ws_send(args: &Value) -> Value {
+    let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+    if id == 0 {
+        return json!({ "ok": false, "error": "missing ws id" });
+    }
+    match crate::ws_client::ws_send(id, text) {
+        Ok(()) => json!({ "ok": true }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+fn svc_ws_poll(args: &Value) -> Value {
+    let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if id == 0 {
+        return json!({ "ok": false, "connected": false, "messages": [], "closed": true, "error": "missing ws id" });
+    }
+    match crate::ws_client::ws_poll(id) {
+        Ok((messages, closed)) => json!({
+            "ok": true,
+            "connected": !closed,
+            "messages": messages,
+            "closed": closed,
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "connected": false,
+            "messages": [],
+            "closed": true,
+            "error": err,
+        }),
+    }
+}
+
+fn svc_ws_close(args: &Value) -> Value {
+    let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if id > 0 {
+        crate::ws_client::ws_close(id);
+    }
+    json!({ "ok": true })
+}
+
+fn svc_sse_open(args: &Value) -> Value {
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if url.is_empty() {
+        return json!({ "ok": false, "error": "missing sse url" });
+    }
+    let last_event_id = args
+        .get("lastEventId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(6000)
+        .clamp(200, 15000) as i32;
+    match crate::sse_client::sse_open(url, last_event_id, timeout_ms) {
+        Ok(id) => json!({ "ok": true, "id": id }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+fn svc_sse_poll(args: &Value) -> Value {
+    let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if id == 0 {
+        return json!({
+            "ok": false,
+            "connected": false,
+            "events": [],
+            "closed": true,
+            "error": "missing sse id",
+        });
+    }
+    match crate::sse_client::sse_poll(id) {
+        Ok((events, closed)) => {
+            let list: Vec<Value> = events
+                .into_iter()
+                .map(|ev| {
+                    json!({
+                        "event": ev.event,
+                        "id": ev.id,
+                        "data": ev.data,
+                    })
+                })
+                .collect();
+            json!({
+                "ok": true,
+                "connected": !closed,
+                "events": list,
+                "closed": closed,
+            })
+        }
+        Err(err) => json!({
+            "ok": false,
+            "connected": false,
+            "events": [],
+            "closed": true,
+            "error": err,
+        }),
+    }
+}
+
+fn svc_sse_close(args: &Value) -> Value {
+    let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if id > 0 {
+        crate::sse_client::sse_close(id);
+    }
+    json!({ "ok": true })
+}
+
+fn svc_wifi_state() -> Value {
+    let net = svc_net_info();
+    if !crate::desk_ffi::dev_exists("/dev/wl0") {
+        return json!({
+            "ok": true,
+            "available": false,
+            "connected": false,
+            "state": "unavailable",
+            "ssid": "",
+            "bssid": "",
+            "rssi": 0,
+            "channel": 0,
+            "auth": "",
+            "mac": "",
+            "reason": "No Wi-Fi hardware (/dev/wl0 not mounted)",
+            "net": net,
+        });
+    }
+    let raw = crate::desk_ffi::dev_cmd("/dev/wl0", "state").unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    let state = parsed
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let ssid = parsed.get("ssid").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "ok": true,
+        "available": true,
+        "connected": state == "connected" && !ssid.is_empty(),
+        "state": state,
+        "ssid": ssid,
+        "bssid": parsed.get("bssid").and_then(Value::as_str).unwrap_or(""),
+        "rssi": parsed.get("rssi").and_then(Value::as_i64).unwrap_or(0),
+        "channel": parsed.get("channel").and_then(Value::as_i64).unwrap_or(0),
+        "auth": parsed.get("auth").and_then(Value::as_str).unwrap_or(""),
+        "cipher": parsed.get("cipher").and_then(Value::as_str).unwrap_or(""),
+        "mac": parsed.get("mac").and_then(Value::as_str).unwrap_or(""),
+        "net": net,
+    })
+}
+
+fn svc_wifi_scan() -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/wl0") {
+        return json!({ "ok": false, "available": false, "error": "/dev/wl0 not mounted" });
+    }
+    match crate::desk_ffi::dev_cmd("/dev/wl0", "scan") {
+        Ok(raw) => json!({ "ok": true, "available": true, "reply": raw.trim() }),
+        Err(rc) => json!({ "ok": false, "available": true, "error": format!("scan failed rc={rc}") }),
+    }
+}
+
+fn svc_wifi_list() -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/wl0") {
+        return json!({ "ok": true, "available": false, "networks": [] });
+    }
+    let raw = crate::desk_ffi::dev_cmd("/dev/wl0", "list").unwrap_or_default();
+    let arr = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut by_ssid: HashMap<String, Value> = HashMap::new();
+    for item in arr {
+        let ssid = item
+            .get("ssid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if ssid.is_empty() {
+            continue;
+        }
+        let rssi = item.get("rssi").and_then(Value::as_i64).unwrap_or(-100);
+        let replace = by_ssid
+            .get(&ssid)
+            .and_then(|cur| cur.get("rssi").and_then(Value::as_i64))
+            .is_none_or(|cur_rssi| rssi > cur_rssi);
+        if replace {
+            by_ssid.insert(ssid, item);
+        }
+    }
+    let mut networks: Vec<Value> = by_ssid.into_values().collect();
+    networks.sort_by(|a, b| {
+        let ra = a.get("rssi").and_then(Value::as_i64).unwrap_or(-100);
+        let rb = b.get("rssi").and_then(Value::as_i64).unwrap_or(-100);
+        rb.cmp(&ra)
+    });
+    json!({ "ok": true, "available": true, "networks": networks })
+}
+
+fn svc_wifi_connect(args: &Value) -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/wl0") {
+        return json!({ "ok": false, "available": false, "error": "/dev/wl0 not mounted" });
+    }
+    let ssid = args.get("ssid").and_then(Value::as_str).unwrap_or("").trim();
+    let password = args.get("password").and_then(Value::as_str).unwrap_or("");
+    if ssid.is_empty() || ssid.chars().any(|c| c.is_control() || c == ' ') {
+        return json!({ "ok": false, "available": true, "error": "invalid ssid" });
+    }
+    if password.chars().any(|c| c.is_control()) {
+        return json!({ "ok": false, "available": true, "error": "invalid password" });
+    }
+    let cmd = if password.is_empty() {
+        format!("connect {ssid}")
+    } else {
+        format!("connect {ssid} {password}")
+    };
+    match crate::desk_ffi::dev_cmd("/dev/wl0", &cmd) {
+        Ok(reply) => json!({ "ok": true, "available": true, "reply": reply.trim() }),
+        Err(rc) => json!({ "ok": false, "available": true, "error": format!("connect failed rc={rc}") }),
+    }
+}
+
+fn svc_wifi_disconnect() -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/wl0") {
+        return json!({ "ok": false, "available": false, "error": "/dev/wl0 not mounted" });
+    }
+    match crate::desk_ffi::dev_cmd("/dev/wl0", "disconnect") {
+        Ok(reply) => json!({ "ok": true, "available": true, "reply": reply.trim() }),
+        Err(rc) => json!({ "ok": false, "available": true, "error": format!("disconnect failed rc={rc}") }),
+    }
+}
+
+fn parse_bt_kv_i64(line: &str, key: &str) -> Option<i64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let tok = rest.split_whitespace().next()?;
+    tok.parse::<i64>().ok()
+}
+
+fn parse_bt_kv_hex(line: &str, key: &str) -> Option<u32> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let tok = rest.split_whitespace().next()?;
+    let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn is_valid_bt_addr(addr: &str) -> bool {
+    let b = addr.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if i % 3 == 2 {
+            if ch != b':' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn svc_bt_state() -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/bt0") {
+        return json!({
+            "ok": true,
+            "available": false,
+            "powered": false,
+            "ready": false,
+            "scanning": false,
+            "deviceCount": 0,
+            "pending": 0,
+            "reason": "No Bluetooth adapter (/dev/bt0 not mounted)",
+        });
+    }
+    let raw = crate::desk_ffi::dev_cmd("/dev/bt0", "state").unwrap_or_default();
+    let powered = parse_bt_kv_i64(&raw, "powered=").unwrap_or(0) != 0;
+    let ready = parse_bt_kv_i64(&raw, "ready=").unwrap_or(0) != 0;
+    let scanning = parse_bt_kv_i64(&raw, "scanning=").unwrap_or(0) != 0;
+    let device_count = parse_bt_kv_i64(&raw, "devices=").unwrap_or(0);
+    let pending = parse_bt_kv_i64(&raw, "pending=").unwrap_or(0);
+    json!({
+        "ok": true,
+        "available": true,
+        "powered": powered,
+        "ready": ready,
+        "scanning": scanning,
+        "deviceCount": device_count,
+        "pending": pending,
+        "raw": raw.trim(),
+    })
+}
+
+fn svc_bt_devices() -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/bt0") {
+        return json!({ "ok": true, "available": false, "devices": [] });
+    }
+    let raw = crate::desk_ffi::dev_cmd("/dev/bt0", "devices").unwrap_or_default();
+    let mut devices = Vec::new();
+    for line in raw.lines() {
+        let Some(pos) = line.find("device ") else {
+            continue;
+        };
+        let after = &line[pos + 7..];
+        let Some(addr) = after.split_whitespace().next() else {
+            continue;
+        };
+        if !is_valid_bt_addr(addr) {
+            continue;
+        }
+        let cod = parse_bt_kv_hex(line, "class=").unwrap_or(0);
+        let rssi = parse_bt_kv_i64(line, "rssi=").unwrap_or(0);
+        let connected = parse_bt_kv_i64(line, "connected=").unwrap_or(0) != 0;
+        let paired = parse_bt_kv_i64(line, "paired=").unwrap_or(0) != 0;
+        let name = line
+            .find("name=")
+            .map(|i| line[i + 5..].trim())
+            .filter(|s| !s.is_empty() && *s != "-")
+            .unwrap_or(addr);
+        devices.push(json!({
+            "addr": addr,
+            "name": name,
+            "cod": cod,
+            "rssi": rssi,
+            "connected": connected,
+            "paired": paired,
+        }));
+    }
+    json!({ "ok": true, "available": true, "devices": devices })
+}
+
+fn svc_bt_cmd(args: &Value) -> Value {
+    if !crate::desk_ffi::dev_exists("/dev/bt0") {
+        return json!({ "ok": false, "available": false, "error": "/dev/bt0 not mounted" });
+    }
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("").trim();
+    let addr = args.get("addr").and_then(Value::as_str).unwrap_or("").trim();
+    let cmd = match op {
+        "open" | "close" | "scan" | "stop" => op.to_string(),
+        "connect" | "pair" | "disconnect" | "unpair" | "forget" => {
+            if !is_valid_bt_addr(addr) {
+                return json!({ "ok": false, "available": true, "error": "invalid bluetooth address" });
+            }
+            format!("{op} {addr}")
+        }
+        _ => return json!({ "ok": false, "available": true, "error": "unsupported bt op" }),
+    };
+    match crate::desk_ffi::dev_cmd("/dev/bt0", &cmd) {
+        Ok(reply) => json!({ "ok": true, "available": true, "reply": reply.trim() }),
+        Err(rc) => json!({ "ok": false, "available": true, "error": format!("bt cmd failed rc={rc}") }),
     }
 }
 

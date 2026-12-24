@@ -148,6 +148,8 @@ int32_t desk_set_insets(desk_conn_t* c, uint32_t display_index, uint32_t flags,
         int32_t keyboard_height, uint32_t keyboard_anim_ms);
 int32_t desk_set_wm_policy(desk_conn_t* c, uint32_t mode, uint32_t flags,
         const desk_rect_t* min_target);
+int32_t desk_win_set_min_target(desk_conn_t* c, int32_t win_id,
+        const desk_rect_t* rect);
 
 /* ---- seat / global grabs -------------------------------------------------- */
 int32_t desk_pointer_grab(desk_conn_t* c, int32_t win_id, bool enable);
@@ -175,6 +177,7 @@ int32_t desk_ime_commit(desk_conn_t* c, int32_t win_id,
         const char* text, uint32_t len);
 int32_t desk_ime_preedit(desk_conn_t* c, int32_t win_id,
         const char* text, uint32_t len, int32_t cursor_begin, int32_t cursor_end);
+int32_t desk_ime_set_active(desk_conn_t* c, bool active, uint32_t flags);
 
 /* ---- events --------------------------------------------------------------- */
 /* Pop one queued event without blocking. Returns true when an event was read. */

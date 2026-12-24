@@ -125,6 +125,8 @@ pub struct DeskSurfaceSlot {
     pub was_maximized: bool,
     /// Last opaque culling rect reported to `deskd` for `<Window transparent>` apps.
     reported_opaque: Option<[i32; 4]>,
+    /// Last focused `<Input>` state reported via `DESK_REQ_TEXT_INPUT_STATE`.
+    pub last_input_state: nsh_platform_ewokos::FocusedInputState,
 }
 
 fn surface_title(surface: &Surface) -> &str {
@@ -204,6 +206,7 @@ impl DeskSurfaceSlot {
             last_flags: wflags,
             was_maximized: conf.state == win_state::MAXIMIZED,
             reported_opaque: None,
+            last_input_state: Default::default(),
         };
 
         // If deskd clamped an oversized window to fit the active work area

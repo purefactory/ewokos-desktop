@@ -4,13 +4,19 @@ import {
   type ArTintSpec,
   DEFAULT_AR_TINT,
   DEFAULT_THEME_PREFS,
+  evictResolvedTheme,
+  fetchResolvedTheme,
+  getResolvedTheme,
   GLASS_TINTS,
   type GlassStyle,
   type GlassTintId,
   glassTintById,
+  loadThemeCatalog,
   normalizeHexColor,
+  registerResolvedTheme,
   resolveTokens,
   THEME_LIST,
+  type ThemeCatalogEntry,
 } from "./shared/theme";
 import {
   PHOTO_WALLPAPERS,
@@ -23,16 +29,23 @@ import {
 export {
   AR_TINTS,
   DEFAULT_AR_TINT,
+  evictResolvedTheme,
+  fetchResolvedTheme,
+  getResolvedTheme,
   GLASS_TINTS,
   glassTintById,
+  loadThemeCatalog,
   normalizeHexColor,
   PHOTO_WALLPAPERS,
+  registerResolvedTheme,
+  resolveTokens,
   STUDIO_WALLPAPERS,
   WALLPAPERS,
   wallpaperById,
   type ArTintSpec,
   type GlassStyle,
   type GlassTintId,
+  type ThemeCatalogEntry,
   type WallpaperPreset,
 };
 export const THEMES = THEME_LIST;
@@ -41,11 +54,12 @@ export const ACCENTS = ACCENT_LIST;
 export type SectionId =
   | "wifi"
   | "bluetooth"
+  | "general"
   | "appearance"
-  | "wallpaper"
   | "dock"
   | "display"
-  | "general"
+  | "wallpaper"
+  | "keyboard"
   | "about";
 export type DockMode = "show" | "auto-hide" | "hidden";
 
@@ -126,6 +140,9 @@ export interface Palette {
   isLight: boolean;
   isGlass: boolean;
   isPixel: boolean;
+  isFluent: boolean;
+  cardRadius: number;
+  controlRadius: number;
   bg: string;
   titlebar: string;
   sidebar: string;
@@ -203,10 +220,16 @@ export const NAV_ICONS: Record<SectionId, string> = {
       `<rect x="8" y="17" width="12" height="2.6" rx="1.3" fill="#fff"/>`,
   ),
   display: badge(
-    "#FF9F0A",
-    "#FF6B00",
+    "#0A84FF",
+    "#32ADE6",
     `<rect x="5.5" y="6.5" width="17" height="11.5" rx="2" fill="none" stroke="#fff" stroke-width="1.8"/>` +
       `<path d="M10.5 21.5h7M14 18v3.5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>`,
+  ),
+  keyboard: badge(
+    "#8E8E93",
+    "#636366",
+    `<rect x="4.5" y="8" width="19" height="12" rx="2.5" fill="none" stroke="#fff" stroke-width="1.7"/>` +
+      `<path d="M8 12h1.5M11.5 12h1.5M15 12h1.5M18.5 12H20M9.5 16h9" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>`,
   ),
   general: badge(
     "#8E8E93",
@@ -250,6 +273,10 @@ export const NAV_ICONS_GREEN: Record<SectionId, string> = {
     `<rect x="5.5" y="6.5" width="17" height="11.5" rx="2" fill="none" stroke="#00FF41" stroke-width="1.8"/>` +
       `<path d="M10.5 21.5h7M14 18v3.5" stroke="#00FF41" stroke-width="1.8" stroke-linecap="round"/>`,
   ),
+  keyboard: greenBadge(
+    `<rect x="4.5" y="8" width="19" height="12" rx="2.5" fill="none" stroke="#00FF41" stroke-width="1.7"/>` +
+      `<path d="M8 12h1.5M11.5 12h1.5M15 12h1.5M18.5 12H20M9.5 16h9" stroke="#00FF41" stroke-width="1.7" stroke-linecap="round"/>`,
+  ),
   general: greenBadge(
     `<circle cx="14" cy="14" r="5.2" fill="none" stroke="#00FF41" stroke-width="2.2" stroke-dasharray="3.2 2.2"/>` +
       `<circle cx="14" cy="14" r="2.1" fill="#00FF41"/>`,
@@ -259,11 +286,66 @@ export const NAV_ICONS_GREEN: Record<SectionId, string> = {
   ),
 };
 
+const fluentBadge = (glyph: string) =>
+  `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">${glyph}</svg>`,
+  )}`;
+
+export const NAV_ICONS_FLUENT: Record<SectionId, string> = {
+  wifi: fluentBadge(
+    `<path d="M5.5 11.8a12.5 12.5 0 0 1 17 0M8.6 15a8 8 0 0 1 10.8 0M11.6 18.2a3.8 3.8 0 0 1 4.8 0" fill="none" stroke="#F3F3F3" stroke-width="1.65" stroke-linecap="round"/><circle cx="14" cy="21.4" r="1.35" fill="#60CDFF"/>`,
+  ),
+  bluetooth: fluentBadge(
+    `<path d="M10.2 9.4 18.2 17.4 14 21.6V6.4l4.2 4.2-8 8" fill="none" stroke="#F3F3F3" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+  appearance: fluentBadge(
+    `<circle cx="14" cy="14" r="7.5" fill="none" stroke="#F3F3F3" stroke-width="1.65"/><path d="M14 6.5a7.5 7.5 0 0 1 0 15z" fill="#60CDFF"/>`,
+  ),
+  wallpaper: fluentBadge(
+    `<rect x="5.2" y="6.5" width="17.6" height="15" rx="2.4" fill="none" stroke="#F3F3F3" stroke-width="1.65"/>` +
+      `<circle cx="10.5" cy="11.4" r="1.5" fill="#60CDFF"/>` +
+      `<path d="M6.8 19.2l4.5-4.5 3.3 3.2 2.4-2.4 3.8 3.7" stroke="#F3F3F3" stroke-width="1.55" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+  dock: fluentBadge(
+    `<rect x="4.8" y="6" width="18.4" height="16" rx="2.6" fill="none" stroke="#F3F3F3" stroke-width="1.65"/>` +
+      `<rect x="8.2" y="17.6" width="11.6" height="2.4" rx="1.2" fill="#60CDFF"/>`,
+  ),
+  display: fluentBadge(
+    `<rect x="5" y="6.2" width="18" height="12" rx="2" fill="none" stroke="#F3F3F3" stroke-width="1.65"/>` +
+      `<path d="M10.2 21.8h7.6M14 18.2v3.6" stroke="#F3F3F3" stroke-width="1.65" stroke-linecap="round"/>`,
+  ),
+  keyboard: fluentBadge(
+    `<rect x="4.2" y="7.8" width="19.6" height="12.4" rx="2.4" fill="none" stroke="#F3F3F3" stroke-width="1.65"/>` +
+      `<path d="M7.8 12h1.6M11.4 12h1.6M15 12h1.6M18.6 12h1.6M9.2 16.2h9.6" stroke="#F3F3F3" stroke-width="1.55" stroke-linecap="round"/>`,
+  ),
+  general: fluentBadge(
+    `<circle cx="14" cy="14" r="5.8" fill="none" stroke="#F3F3F3" stroke-width="1.8" stroke-dasharray="3.2 2.4"/>` +
+      `<circle cx="14" cy="14" r="2.2" fill="#60CDFF"/>`,
+  ),
+  about: fluentBadge(
+    `<circle cx="14" cy="14" r="7.8" fill="none" stroke="#F3F3F3" stroke-width="1.65"/><circle cx="14" cy="10" r="1.2" fill="#60CDFF"/><path d="M14 13v5.4" stroke="#F3F3F3" stroke-width="1.8" stroke-linecap="round"/>`,
+  ),
+};
+
+export const FLUENT_SECTION_TITLES: Record<SectionId, string> = {
+  wifi: "Network & internet",
+  bluetooth: "Bluetooth & devices",
+  general: "System",
+  appearance: "Personalization",
+  dock: "Taskbar",
+  display: "Display",
+  wallpaper: "Background",
+  keyboard: "Time & language",
+  about: "About",
+};
+
 export interface SectionGroup {
   id: string;
   items: Array<{ id: SectionId; label: string }>;
 }
 
+// Canonical Apple macOS (Sonoma/Sequoia) System Settings sidebar order:
+// Wi-Fi -> Bluetooth -> General -> Appearance -> Desktop & Dock -> Displays -> Wallpaper -> Keyboard -> About
 export const SECTION_GROUPS: readonly SectionGroup[] = [
   {
     id: "connectivity",
@@ -273,18 +355,19 @@ export const SECTION_GROUPS: readonly SectionGroup[] = [
     ],
   },
   {
-    id: "personalization",
+    id: "system",
     items: [
+      { id: "general", label: "General" },
       { id: "appearance", label: "Appearance" },
-      { id: "wallpaper", label: "Wallpaper" },
       { id: "dock", label: "Desktop & Dock" },
+      { id: "display", label: "Displays" },
+      { id: "wallpaper", label: "Wallpaper" },
     ],
   },
   {
-    id: "system",
+    id: "devices",
     items: [
-      { id: "display", label: "Display & Fonts" },
-      { id: "general", label: "General" },
+      { id: "keyboard", label: "Keyboard" },
       { id: "about", label: "About" },
     ],
   },
@@ -300,10 +383,14 @@ export function paletteFor(themeId: string, accent: string, glassTint?: string):
     accent,
     glassTint: glassTint as GlassTintId | undefined,
   });
+  const isFluent = t["--ui-style"] === "fluent" || themeId === "windows-11-dark";
   return {
     isLight: t["--is-light"],
     isGlass: t["--is-glass"],
     isPixel: t["--is-pixel"],
+    isFluent,
+    cardRadius: t["--radius-card"],
+    controlRadius: t["--radius-control"],
     bg: t["--bg-window"],
     titlebar: t["--bg-titlebar"],
     sidebar: t["--bg-sidebar"],

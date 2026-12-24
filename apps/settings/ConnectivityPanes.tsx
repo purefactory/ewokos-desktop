@@ -1,6 +1,6 @@
-// Apple-style Wi-Fi, Bluetooth, and About panes for System Settings.
+// Apple-style Network / Wi-Fi (/dev/net0, /dev/wl0), Bluetooth (/dev/bt0), and About panes.
 
-import { signal, Text, View } from "nsh";
+import { host, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import {
   type DisplayInfo,
@@ -35,19 +35,144 @@ function SettingsSwitch(props: { ui: Palette; on: boolean; onToggle: () => void 
   );
 }
 
-interface WifiNetworkEntry {
-  ssid: string;
-  band: string;
-  security: string;
-  bars: 1 | 2 | 3;
+export interface LiveNetInfo {
+  available: boolean;
+  connected: boolean;
+  kind: string;
+  interface: string;
+  linkDev: string;
+  ip: string;
+  netmask: string;
+  gateway: string;
+  broadcast: string;
+  mac: string;
+  reason?: string;
 }
 
-const WIFI_NETWORKS: readonly WifiNetworkEntry[] = [
-  { ssid: "EwokNet-5G", band: "Wi-Fi 6 · 5 GHz", security: "WPA3", bars: 3 },
-  { ssid: "EwokStudio-6E", band: "Wi-Fi 6E · 6 GHz", security: "WPA3", bars: 3 },
-  { ssid: "Endor-Mesh", band: "Wi-Fi 6 · 5 GHz", security: "WPA2", bars: 2 },
-  { ssid: "Starship-Guest", band: "2.4 GHz", security: "Open", bars: 2 },
-];
+export interface LiveWifiState {
+  available: boolean;
+  connected: boolean;
+  state: string;
+  ssid: string;
+  bssid: string;
+  rssi: number;
+  channel: number;
+  auth: string;
+  mac: string;
+  reason?: string;
+  net?: LiveNetInfo;
+}
+
+export interface LiveWifiEntry {
+  ssid: string;
+  bssid?: string;
+  auth?: string;
+  cipher?: string;
+  rssi?: number;
+  channel?: number;
+  connected?: boolean;
+}
+
+export interface LiveBtState {
+  available: boolean;
+  powered: boolean;
+  ready: boolean;
+  scanning: boolean;
+  deviceCount: number;
+  pending: number;
+  reason?: string;
+}
+
+export interface LiveBtDevice {
+  addr: string;
+  name: string;
+  cod: number;
+  rssi: number;
+  connected: boolean;
+  paired: boolean;
+}
+
+export const liveNet = signal<LiveNetInfo>({
+  available: false,
+  connected: false,
+  kind: "none",
+  interface: "",
+  linkDev: "",
+  ip: "",
+  netmask: "",
+  gateway: "",
+  broadcast: "",
+  mac: "",
+});
+
+export const liveWifi = signal<LiveWifiState>({
+  available: false,
+  connected: false,
+  state: "loading",
+  ssid: "",
+  bssid: "",
+  rssi: 0,
+  channel: 0,
+  auth: "",
+  mac: "",
+});
+
+export const liveWifiList = signal<LiveWifiEntry[]>([]);
+export const liveBt = signal<LiveBtState>({
+  available: false,
+  powered: false,
+  ready: false,
+  scanning: false,
+  deviceCount: 0,
+  pending: 0,
+});
+export const liveBtDevices = signal<LiveBtDevice[]>([]);
+const connectivityLoaded = signal(false);
+const wifiBusy = signal(false);
+const btBusy = signal(false);
+const probeMsg = signal<string>("");
+
+export async function refreshConnectivity(): Promise<void> {
+  try {
+    const [wRes, nRes, bRes] = await Promise.all([
+      host.call<LiveWifiState>("ewok.wifi.state", {}).catch(() => null),
+      host.call<LiveNetInfo>("ewok.net.info", {}).catch(() => null),
+      host.call<LiveBtState>("ewok.bt.state", {}).catch(() => null),
+    ]);
+    if (nRes && typeof nRes === "object") {
+      liveNet.set(nRes);
+    } else if (wRes?.net) {
+      liveNet.set(wRes.net);
+    }
+    if (wRes && typeof wRes === "object") {
+      liveWifi.set(wRes);
+      if (wRes.available) {
+        const lRes = await host.call<{ networks?: LiveWifiEntry[] }>("ewok.wifi.list", {}).catch(() => null);
+        liveWifiList.set(Array.isArray(lRes?.networks) ? lRes.networks : []);
+      } else {
+        liveWifiList.set([]);
+      }
+    }
+    if (bRes && typeof bRes === "object") {
+      liveBt.set(bRes);
+      if (bRes.available) {
+        const dRes = await host.call<{ devices?: LiveBtDevice[] }>("ewok.bt.devices", {}).catch(() => null);
+        liveBtDevices.set(Array.isArray(dRes?.devices) ? dRes.devices : []);
+      } else {
+        liveBtDevices.set([]);
+      }
+    }
+  } finally {
+    connectivityLoaded.set(true);
+  }
+}
+
+function rssiToBars(rssi?: number): number {
+  if (typeof rssi !== "number" || rssi === 0) return 1;
+  if (rssi >= -55) return 3;
+  if (rssi >= -72) return 2;
+  return 1;
+}
 
 function SignalBars(props: { bars: number; color: string; muted: string }) {
   return (
@@ -73,14 +198,93 @@ export function WifiPane(props: {
   compact?: boolean;
   onApply: (patch: Partial<SystemPrefs>, label: string) => void;
 }) {
-  const { ui, p, compact = false, onApply } = props;
-  const wifiOn = p.wifiEnabled !== false;
-  const activeSsid = p.wifiNetwork || "EwokNet-5G";
-  const otherNetworks = WIFI_NETWORKS.filter((n) => n.ssid !== activeSsid);
+  const { ui, compact = false, onApply } = props;
+  if (!connectivityLoaded()) {
+    void refreshConnectivity();
+  }
+
+  const wifi = liveWifi();
+  const net = liveNet();
+  const networks = liveWifiList();
+  const otherNetworks = networks.filter((n) => n.ssid && n.ssid !== wifi.ssid);
+
+  const handleScan = () => {
+    if (wifiBusy()) return;
+    wifiBusy.set(true);
+    void (async () => {
+      try {
+        if (wifi.available) {
+          await host.call("ewok.wifi.scan", {}).catch(() => null);
+        }
+        await refreshConnectivity();
+        onApply({}, wifi.available ? "Scanned Wi-Fi networks" : "Refreshed network state");
+      } finally {
+        wifiBusy.set(false);
+      }
+    })();
+  };
+
+  const handleJoin = (ssid: string) => {
+    if (wifiBusy() || !wifi.available) return;
+    wifiBusy.set(true);
+    void (async () => {
+      try {
+        const res = await host
+          .call<{ ok?: boolean; error?: string }>("ewok.wifi.connect", { ssid, password: "" })
+          .catch(() => null);
+        await refreshConnectivity();
+        onApply(
+          { wifiNetwork: ssid, wifiEnabled: true },
+          res?.ok ? `Connecting to ${ssid}` : res?.error || `Failed to join ${ssid}`,
+        );
+      } finally {
+        wifiBusy.set(false);
+      }
+    })();
+  };
+
+  const handleProbe = () => {
+    const target = net.gateway || "10.0.2.2";
+    probeMsg.set(`Testing ${target}…`);
+    void (async () => {
+      const res = await host
+        .call<{ reachable?: boolean; rttMs?: number; error?: string }>("ewok.net.probe", {
+          host: target,
+          port: 80,
+          timeoutMs: 2000,
+        })
+        .catch(() => null);
+      if (res?.reachable) {
+        probeMsg.set(`Gateway ${target}:80 reachable (${res.rttMs ?? 0} ms)`);
+      } else {
+        const res2 = await host
+          .call<{ reachable?: boolean; rttMs?: number; error?: string }>("ewok.net.probe", {
+            host: target,
+            port: 22,
+            timeoutMs: 2000,
+          })
+          .catch(() => null);
+        if (res2?.reachable) {
+          probeMsg.set(`Gateway ${target}:22 reachable (${res2.rttMs ?? 0} ms)`);
+        } else {
+          probeMsg.set(`IP ${net.ip || "none"} · ${res?.error || "Gateway TCP port closed (net0 active)"}`);
+        }
+      }
+    })();
+  };
+
+  const headerTitle = wifi.available ? "Wi-Fi" : "Network (Ethernet)";
+  const headerSub = wifi.available
+    ? wifi.connected
+      ? `Connected to ${wifi.ssid}`
+      : `State: ${wifi.state || "disconnected"}`
+    : net.connected
+      ? `Connected via ${net.linkDev || "/dev/eth0"} (${net.ip})`
+      : net.reason || "No active network link";
 
   return (
     <View style={{ flexDirection: "column", gap: 18 }}>
-      {/* Main Wi-Fi switch + current network */}
+      {/* Live Network / Wi-Fi status card */}
       <View
         style={{
           backgroundColor: ui.card,
@@ -98,25 +302,31 @@ export function WifiPane(props: {
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            borderBottomWidth: wifiOn ? 1 : 0,
+            borderBottomWidth: wifi.available && wifi.connected ? 1 : 0,
             borderColor: ui.hairline,
             gap: 12,
           }}
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>Wi-Fi</Text>
-            <Text style={{ fontSize: 13, lineHeight: 18, color: ui.secondary }}>
-              {wifiOn ? `Connected to ${activeSsid}` : "Wireless networking disabled"}
-            </Text>
+            <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>{headerTitle}</Text>
+            <Text style={{ fontSize: 13, lineHeight: 18, color: ui.secondary }}>{headerSub}</Text>
           </View>
-          <SettingsSwitch
-            ui={ui}
-            on={wifiOn}
-            onToggle={() => onApply({ wifiEnabled: !wifiOn }, wifiOn ? "Wi-Fi Off" : "Wi-Fi On")}
-          />
+          <Button
+            onPress={handleScan}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: ui.control,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
+              {wifiBusy() ? "…" : wifi.available ? "Scan" : "Refresh"}
+            </Text>
+          </Button>
         </View>
 
-        {wifiOn ? (
+        {wifi.available && wifi.connected ? (
           <View
             style={{
               minHeight: 52,
@@ -132,62 +342,87 @@ export function WifiPane(props: {
               <Text style={{ fontSize: 15, fontWeight: "700", color: ui.accent }}>✓</Text>
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>
-                  {activeSsid}
+                  {wifi.ssid}
                 </Text>
                 <Text style={{ fontSize: 12, color: ui.secondary }}>
-                  {WIFI_NETWORKS.find((n) => n.ssid === activeSsid)?.band ?? "Wi-Fi 6"} · Connected
+                  {`${wifi.auth || "Wi-Fi"} · Ch ${wifi.channel || "-"} · ${wifi.rssi || 0} dBm`}
                 </Text>
               </View>
             </View>
-            <SignalBars bars={3} color={ui.accent} muted={ui.control} />
+            <SignalBars bars={rssiToBars(wifi.rssi)} color={ui.accent} muted={ui.control} />
           </View>
         ) : null}
       </View>
 
-      {wifiOn ? (
-        <View style={{ flexDirection: "column", gap: 8 }}>
-          <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary, paddingLeft: 4 }}>
-            NETWORK DETAILS
-          </Text>
-          <View
-            style={{
-              backgroundColor: ui.card,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: ui.hairline,
-              overflow: "hidden",
-            }}
-          >
-            {[
-              ["IP Address", "10.0.2.15"],
-              ["Subnet Mask", "255.255.255.0"],
-              ["Router", "10.0.2.2"],
-              ["DNS", "10.0.2.3"],
-              ["Interface", "virtio-net (/dev/net0)"],
-            ].map(([label, val], idx, arr) => (
-              <View
-                key={label}
-                style={{
-                  minHeight: 44,
-                  paddingHorizontal: compact ? 14 : 16,
-                  paddingVertical: 10,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
-                  borderColor: ui.hairline,
-                  gap: 12,
-                }}
-              >
-                <Text style={{ fontSize: 14, fontWeight: "500", color: ui.text }}>{label}</Text>
-                <Text style={{ fontSize: 14, color: ui.secondary }}>{val}</Text>
-              </View>
-            ))}
-          </View>
-        </View>
+      {!wifi.available ? (
+        <Text style={{ fontSize: 12, lineHeight: 17, color: ui.muted, paddingHorizontal: 6 }}>
+          {wifi.reason || "No Wi-Fi hardware (/dev/wl0 not mounted). Using live wired interface /dev/net0."}
+        </Text>
       ) : null}
 
-      {wifiOn ? (
+      {/* Real live NETWORK DETAILS from /dev/net0 */}
+      <View style={{ flexDirection: "column", gap: 8 }}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary, paddingLeft: 4 }}>
+          NETWORK DETAILS
+        </Text>
+        <View
+          style={{
+            backgroundColor: ui.card,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: ui.hairline,
+            overflow: "hidden",
+          }}
+        >
+          {[
+            ["Status", net.connected ? "Connected (DHCP)" : net.available ? "No IP Assigned" : "Offline"],
+            ["IP Address", net.ip || "—"],
+            ["Subnet Mask", net.netmask || "—"],
+            ["Router", net.gateway || "—"],
+            ["MAC Address", net.mac || "—"],
+            ["Interface", net.available ? `${net.linkDev || "/dev/eth0"} → ${net.interface || "/dev/net0"}` : "None"],
+          ].map(([label, val], idx, arr) => (
+            <View
+              key={label}
+              style={{
+                minHeight: 44,
+                paddingHorizontal: compact ? 14 : 16,
+                paddingVertical: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
+                borderColor: ui.hairline,
+                gap: 12,
+              }}
+            >
+              <Text style={{ fontSize: 14, fontWeight: "500", color: ui.text }}>{label}</Text>
+              <Text style={{ fontSize: 14, color: ui.secondary }}>{val}</Text>
+            </View>
+          ))}
+        </View>
+        {net.connected ? (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4, gap: 10 }}>
+            <Text style={{ fontSize: 12, color: ui.muted, flex: 1 }}>
+              {probeMsg() || "SSH daemon listening on port 22 for LAN connections."}
+            </Text>
+            <Button
+              onPress={handleProbe}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 7,
+                backgroundColor: ui.control,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: ui.text }}>Test Link</Text>
+            </Button>
+          </View>
+        ) : null}
+      </View>
+
+      {/* Nearby real Wi-Fi networks when /dev/wl0 is present */}
+      {wifi.available ? (
         <View style={{ flexDirection: "column", gap: 8 }}>
           <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary, paddingLeft: 4 }}>
             OTHER NETWORKS
@@ -201,35 +436,43 @@ export function WifiPane(props: {
               overflow: "hidden",
             }}
           >
-            {otherNetworks.map((net, idx) => (
-              <Button
-                key={net.ssid}
-                onPress={() => onApply({ wifiNetwork: net.ssid, wifiEnabled: true }, `Joined ${net.ssid}`)}
-                hoverStyle={{ backgroundColor: ui.rowHover }}
-                style={{
-                  minHeight: 50,
-                  paddingHorizontal: compact ? 14 : 16,
-                  paddingVertical: 10,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  borderBottomWidth: idx < otherNetworks.length - 1 ? 1 : 0,
-                  borderColor: ui.hairline,
-                  backgroundColor: "transparent",
-                  gap: 10,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>
-                    {net.ssid}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: ui.secondary }}>
-                    {net.band} · {net.security}
-                  </Text>
-                </View>
-                <SignalBars bars={net.bars} color={ui.secondary} muted={ui.control} />
-              </Button>
-            ))}
+            {otherNetworks.length === 0 ? (
+              <View style={{ paddingHorizontal: compact ? 14 : 16, paddingVertical: 14 }}>
+                <Text style={{ fontSize: 13, color: ui.muted }}>
+                  No other Wi-Fi networks found. Tap Scan to refresh.
+                </Text>
+              </View>
+            ) : (
+              otherNetworks.map((netItem, idx) => (
+                <Button
+                  key={netItem.bssid || netItem.ssid}
+                  onPress={() => handleJoin(netItem.ssid)}
+                  hoverStyle={{ backgroundColor: ui.rowHover }}
+                  style={{
+                    minHeight: 50,
+                    paddingHorizontal: compact ? 14 : 16,
+                    paddingVertical: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    borderBottomWidth: idx < otherNetworks.length - 1 ? 1 : 0,
+                    borderColor: ui.hairline,
+                    backgroundColor: "transparent",
+                    gap: 10,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>
+                      {netItem.ssid}
+                    </Text>
+                    <Text style={{ fontSize: 12, color: ui.secondary }}>
+                      {`${netItem.auth || "Open"} · Ch ${netItem.channel || "-"} · ${netItem.rssi ?? 0} dBm`}
+                    </Text>
+                  </View>
+                  <SignalBars bars={rssiToBars(netItem.rssi)} color={ui.secondary} muted={ui.control} />
+                </Button>
+              ))
+            )}
           </View>
         </View>
       ) : null}
@@ -237,41 +480,34 @@ export function WifiPane(props: {
   );
 }
 
-interface BtDevice {
-  id: string;
-  name: string;
-  kind: string;
-  battery: string;
-}
-
-const BT_DEVICES: readonly BtDevice[] = [
-  { id: "airpods", name: "AirPods Pro", kind: "Spatial Audio", battery: "94%" },
-  { id: "keyboard", name: "Magic Keyboard", kind: "Input Device", battery: "82%" },
-  { id: "trackpad", name: "Ewok Trackpad", kind: "Multi-Touch", battery: "76%" },
-  { id: "gamepad", name: "DualSense Wireless", kind: "Controller", battery: "68%" },
-];
-
-const btConnected = signal<Record<string, boolean>>({
-  airpods: true,
-  keyboard: true,
-  trackpad: false,
-  gamepad: false,
-});
-
 export function BluetoothPane(props: {
   ui: Palette;
   p: SystemPrefs;
   compact?: boolean;
   onApply: (patch: Partial<SystemPrefs>, label: string) => void;
 }) {
-  const { ui, p, compact = false, onApply } = props;
-  const btOn = p.bluetoothEnabled !== false;
+  const { ui, compact = false, onApply } = props;
+  if (!connectivityLoaded()) {
+    void refreshConnectivity();
+  }
 
-  const toggleDevice = (dev: BtDevice) => {
-    const cur = btConnected();
-    const nextVal = !cur[dev.id];
-    btConnected.set({ ...cur, [dev.id]: nextVal });
-    onApply({}, nextVal ? `Connected ${dev.name}` : `Disconnected ${dev.name}`);
+  const bt = liveBt();
+  const devices = liveBtDevices();
+
+  const runBtOp = (op: string, addr?: string, label?: string) => {
+    if (btBusy() || !bt.available) return;
+    btBusy.set(true);
+    void (async () => {
+      try {
+        const res = await host
+          .call<{ ok?: boolean; error?: string }>("ewok.bt.cmd", addr ? { op, addr } : { op })
+          .catch(() => null);
+        await refreshConnectivity();
+        onApply({}, res?.ok ? label || `Bluetooth: ${op}` : res?.error || `Bluetooth ${op} failed`);
+      } finally {
+        btBusy.set(false);
+      }
+    })();
   };
 
   return (
@@ -300,30 +536,65 @@ export function BluetoothPane(props: {
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>Bluetooth</Text>
               <Text style={{ fontSize: 13, lineHeight: 18, color: ui.secondary }}>
-                {btOn ? "Enabled · Ready for accessories" : "Off"}
+                {!bt.available
+                  ? "Unavailable (/dev/bt0 not mounted)"
+                  : bt.powered
+                    ? bt.scanning
+                      ? "On · Scanning nearby devices…"
+                      : bt.ready
+                        ? "On · Ready (/dev/bt0)"
+                        : "Powering on…"
+                    : "Off"}
               </Text>
             </View>
-            <SettingsSwitch
-              ui={ui}
-              on={btOn}
-              onToggle={() =>
-                onApply({ bluetoothEnabled: !btOn }, btOn ? "Bluetooth Off" : "Bluetooth On")
-              }
-            />
+            {bt.available ? (
+              <SettingsSwitch
+                ui={ui}
+                on={bt.powered}
+                onToggle={() =>
+                  runBtOp(bt.powered ? "close" : "open", undefined, bt.powered ? "Bluetooth Off" : "Bluetooth On")
+                }
+              />
+            ) : (
+              <Button
+                onPress={() => void refreshConnectivity()}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  backgroundColor: ui.control,
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>Refresh</Text>
+              </Button>
+            )}
           </View>
         </View>
-        {btOn ? (
-          <Text style={{ fontSize: 12, lineHeight: 17, color: ui.muted, paddingHorizontal: 6 }}>
-            Now discoverable as "EwokOS Device".
-          </Text>
-        ) : null}
+        <Text style={{ fontSize: 12, lineHeight: 17, color: ui.muted, paddingHorizontal: 6 }}>
+          {bt.available
+            ? 'Connected to real EwokOS btd driver (/dev/bt0).'
+            : bt.reason || "No Bluetooth controller detected (/dev/bt0 not mounted on this platform)."}
+        </Text>
       </View>
 
-      {btOn ? (
+      {bt.available && bt.powered ? (
         <View style={{ flexDirection: "column", gap: 8 }}>
-          <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary, paddingLeft: 4 }}>
-            MY DEVICES
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4 }}>
+            <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary }}>DEVICES</Text>
+            <Button
+              onPress={() => runBtOp(bt.scanning ? "stop" : "scan", undefined, bt.scanning ? "Scan stopped" : "Scanning…")}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 7,
+                backgroundColor: ui.control,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: ui.text }}>
+                {bt.scanning ? "Stop Scan" : "Scan"}
+              </Text>
+            </Button>
+          </View>
           <View
             style={{
               backgroundColor: ui.card,
@@ -333,12 +604,23 @@ export function BluetoothPane(props: {
               overflow: "hidden",
             }}
           >
-            {BT_DEVICES.map((dev, idx) => {
-              const isConn = () => Boolean(btConnected()[dev.id]);
-              return (
+            {devices.length === 0 ? (
+              <View style={{ paddingHorizontal: compact ? 14 : 16, paddingVertical: 14 }}>
+                <Text style={{ fontSize: 13, lineHeight: 18, color: ui.muted }}>
+                  {bt.scanning ? "Searching for nearby Bluetooth devices…" : "No Bluetooth devices discovered yet. Tap Scan."}
+                </Text>
+              </View>
+            ) : (
+              devices.map((dev, idx) => (
                 <Button
-                  key={dev.id}
-                  onPress={() => toggleDevice(dev)}
+                  key={dev.addr}
+                  onPress={() =>
+                    runBtOp(
+                      dev.connected ? "disconnect" : dev.paired ? "connect" : "pair",
+                      dev.addr,
+                      dev.connected ? `Disconnected ${dev.name}` : `Connecting ${dev.name}`,
+                    )
+                  }
                   hoverStyle={{ backgroundColor: ui.rowHover }}
                   style={{
                     minHeight: 52,
@@ -347,7 +629,7 @@ export function BluetoothPane(props: {
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    borderBottomWidth: idx < BT_DEVICES.length - 1 ? 1 : 0,
+                    borderBottomWidth: idx < devices.length - 1 ? 1 : 0,
                     borderColor: ui.hairline,
                     backgroundColor: "transparent",
                     gap: 10,
@@ -358,43 +640,21 @@ export function BluetoothPane(props: {
                       {dev.name}
                     </Text>
                     <Text style={{ fontSize: 12, color: ui.secondary }}>
-                      {() => (isConn() ? `${dev.kind} · Battery ${dev.battery}` : dev.kind)}
+                      {`${dev.addr}${dev.paired ? " · Paired" : ""}${dev.rssi && dev.rssi !== 127 ? ` · ${dev.rssi} dBm` : ""}`}
                     </Text>
                   </View>
                   <Text
                     style={{
                       fontSize: 13,
                       fontWeight: "500",
-                      color: isConn() ? ui.accent : ui.muted,
+                      color: dev.connected ? ui.accent : ui.muted,
                     }}
                   >
-                    {() => (isConn() ? "Connected" : "Not Connected")}
+                    {dev.connected ? "Connected" : dev.paired ? "Not Connected" : "Pair"}
                   </Text>
                 </Button>
-              );
-            })}
-          </View>
-        </View>
-      ) : null}
-
-      {btOn ? (
-        <View style={{ flexDirection: "column", gap: 8 }}>
-          <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary, paddingLeft: 4 }}>
-            OTHER DEVICES
-          </Text>
-          <View
-            style={{
-              backgroundColor: ui.card,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: ui.hairline,
-              paddingHorizontal: compact ? 14 : 16,
-              paddingVertical: 14,
-            }}
-          >
-            <Text style={{ fontSize: 13, lineHeight: 18, color: ui.muted }}>
-              Searching for nearby Bluetooth accessories…
-            </Text>
+              ))
+            )}
           </View>
         </View>
       ) : null}

@@ -651,6 +651,7 @@ static void test_validate_v10(void) {
     CHECK(desk_req_payload_size(DESK_REQ_TEXT_INPUT_STATE) == 32);
     CHECK(desk_req_payload_size(DESK_REQ_IME_COMMIT) == 72);
     CHECK(desk_req_payload_size(DESK_REQ_IME_PREEDIT) == 80);
+    CHECK(desk_req_payload_size(DESK_REQ_IME_SET_ACTIVE) == 8);
 
     /* v1.0 empty replies */
     CHECK(desk_rep_payload_size(DESK_REQ_SET_DISPLAY_CONFIG) == 0);
@@ -665,16 +666,19 @@ static void test_validate_v10(void) {
     CHECK(desk_rep_payload_size(DESK_REQ_TEXT_INPUT_STATE) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_IME_COMMIT) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_IME_PREEDIT) == 0);
+    CHECK(desk_rep_payload_size(DESK_REQ_IME_SET_ACTIVE) == 0);
 
-    /* v1.0 event payload sizes & ring slot fit */
+    /* v1.0 / v1.3 event payload sizes & ring slot fit */
     CHECK(desk_evt_payload_size(DESK_EVT_DISPLAY_CHANGED) == 48);
     CHECK(desk_evt_payload_size(DESK_EVT_IME_PREEDIT) == 80);
     CHECK(desk_evt_payload_size(DESK_EVT_GLOBAL_KEY) == 16);
     CHECK(desk_evt_payload_size(DESK_EVT_TEXT_INPUT_STATE) == 32);
+    CHECK(desk_evt_payload_size(DESK_EVT_IME_KEY) == 24);
     CHECK(DESK_MSG_HEADER_SIZE + sizeof(desk_evt_display_changed_t) <= DESK_EVENT_MAX_SIZE);
     CHECK(DESK_MSG_HEADER_SIZE + sizeof(desk_evt_ime_preedit_t) <= DESK_EVENT_MAX_SIZE);
     CHECK(DESK_MSG_HEADER_SIZE + sizeof(desk_evt_global_key_t) <= DESK_EVENT_MAX_SIZE);
     CHECK(DESK_MSG_HEADER_SIZE + sizeof(desk_evt_text_input_state_t) <= DESK_EVENT_MAX_SIZE);
+    CHECK(DESK_MSG_HEADER_SIZE + sizeof(desk_evt_ime_key_t) <= DESK_EVENT_MAX_SIZE);
 
     /* validate sample v1.0 requests and events */
     memset(&b, 0, sizeof(b));

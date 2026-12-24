@@ -1,6 +1,6 @@
 // The shell's geometry & live theme tokens (backed by unified ./shared/theme).
 
-import { glassTintById, resolveTokens } from "./shared/theme";
+import { getResolvedTheme, glassTintById, resolveTokens } from "./shared/theme";
 import { wallpaperById } from "./shared/wallpapers";
 import type { ShellPrefs } from "./system";
 
@@ -72,7 +72,11 @@ function withAlpha(hex: string, aa: string): string {
 }
 
 export function themeDisplayName(id: string): string {
+  const cachedLabel = getResolvedTheme(id)?.meta?.label;
+  if (cachedLabel) return cachedLabel;
   switch (id) {
+    case "macos-dark":
+      return "EwokOS Dark";
     case "apple-light":
       return "Apple Light";
     case "midnight-ocean":
@@ -83,12 +87,15 @@ export function themeDisplayName(id: string): string {
       return "Prism Glass";
     case "ar-green":
       return "AR Pixel HUD";
+    case "windows-11-dark":
+      return "Windows 11";
     default:
-      return "EwokOS Dark";
+      return id || "EwokOS Dark";
   }
 }
 
 export interface MenuBarPalette {
+  visible: boolean;
   isLight: boolean;
   isGlass: boolean;
   isPixel: boolean;
@@ -102,10 +109,26 @@ export interface MenuBarPalette {
   backdropTint: string;
 }
 
+export function resolveEffectiveWallpaper(p: ShellPrefs): string {
+  if (p.wallpaperPreset && p.wallpaperPreset.length > 0) return p.wallpaperPreset;
+  const shellWp = getResolvedTheme(p.theme)?.shell?.wallpaper;
+  if (shellWp && shellWp.length > 0) return shellWp;
+  if (p.theme === "windows-11-dark") return "win11-bloom";
+  return "starwars";
+}
+
+export function shouldShowDesktopTitle(p: ShellPrefs): boolean {
+  return Boolean(p.showDesktopTitle);
+}
+
 export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
   const tok = resolveTokens(p);
+  const resolved = getResolvedTheme(p.theme);
+  const mbStyle = resolved?.shell?.menuBarStyle;
+  const visible = mbStyle === "none" ? false : p.theme === "windows-11-dark" ? false : true;
   if (tok["--is-pixel"]) {
     return {
+      visible,
       isLight: false,
       isGlass: false,
       isPixel: true,
@@ -120,7 +143,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
     };
   }
   const accent = tok["--color-accent"];
-  const isLightWallpaper = wallpaperById(p.wallpaperPreset)?.isLight === true;
+  const isLightWallpaper = wallpaperById(resolveEffectiveWallpaper(p))?.isLight === true;
   const forceDarkInk = p.menuBarStyle === "light";
   const forceLightInk = p.menuBarStyle === "dark";
   // With a fully transparent, borderless menu bar, ink contrast must follow the
@@ -130,6 +153,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
 
   if (isLight) {
     return {
+      visible,
       isLight: true,
       isGlass: false,
       isPixel: false,
@@ -144,6 +168,7 @@ export function resolveMenuBarTheme(p: ShellPrefs): MenuBarPalette {
     };
   }
   return {
+    visible,
     isLight: false,
     isGlass: false,
     isPixel: false,
@@ -162,10 +187,18 @@ export interface DockPalette {
   isLight: boolean;
   isGlass: boolean;
   isPixel: boolean;
+  isFluent: boolean;
+  dockLayout: "floating-pill" | "full-taskbar";
+  dockIndicator: "dot" | "pill-bar";
+  taskbarStart: boolean;
+  taskbarTray: boolean;
+  dockRadius: number;
+  dockMarginBottom: number;
   bg: string;
   border: string;
   separator: string;
   dotColor: string;
+  dockDotActive: string;
   iconHover: string;
   tooltipBg: string;
   tooltipBorder: string;
@@ -183,10 +216,44 @@ export interface DockPalette {
   backdropTint: string;
 }
 
+const LEGACY_BUILTIN_IDS = new Set([
+  "macos-dark",
+  "apple-light",
+  "midnight-ocean",
+  "emerald-noir",
+  "prism-glass",
+  "ar-green",
+]);
+
 export function resolveDockTheme(p: ShellPrefs): DockPalette {
   const tok = resolveTokens(p);
+  const resolved = getResolvedTheme(p.theme);
+  const shell = resolved?.shell;
+  const dockLayout: "floating-pill" | "full-taskbar" =
+    shell?.dockStyle === "full-taskbar" || p.theme === "windows-11-dark"
+      ? "full-taskbar"
+      : "floating-pill";
+  const dockIndicator: "dot" | "pill-bar" =
+    shell?.dockIndicator === "pill-bar" || p.theme === "windows-11-dark"
+      ? "pill-bar"
+      : "dot";
+  const isFluent = tok["--ui-style"] === "fluent" || p.theme === "windows-11-dark";
+  const taskbarStart =
+    shell?.taskbarStart === true || (dockLayout === "full-taskbar" && p.theme === "windows-11-dark");
+  const taskbarTray =
+    shell?.taskbarTray === true || (dockLayout === "full-taskbar" && p.theme === "windows-11-dark");
+  const dockRadius =
+    dockLayout === "full-taskbar"
+      ? 0
+      : typeof shell?.dockRadius === "number" && shell.dockRadius >= 0
+        ? shell.dockRadius
+        : theme.dock.radius;
+  const dockMarginBottom = dockLayout === "full-taskbar" ? 0 : theme.dock.marginBottom;
+  const baseGeo = { isFluent, dockLayout, dockIndicator, taskbarStart, taskbarTray, dockRadius, dockMarginBottom };
+
   if (tok["--is-pixel"]) {
     return {
+      ...baseGeo,
       isLight: false,
       isGlass: false,
       isPixel: true,
@@ -194,6 +261,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
       border: "#00FF4155",
       separator: "#00FF4138",
       dotColor: "#00FF41",
+      dockDotActive: "#00FF41",
       iconHover: "#00FF4122",
       tooltipBg: "#041409F2",
       tooltipBorder: "#00FF4166",
@@ -216,8 +284,48 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
   const isLight = forceLight || (!forceDark && tok["--is-light"]);
   const isGlass = !forceLight && !forceDark && tok["--is-glass"];
 
+  // Custom & v2 declarative themes (e.g. windows-11-dark or user themes)
+  if (!forceLight && !forceDark && !LEGACY_BUILTIN_IDS.has(p.theme)) {
+    const accent = tok["--color-accent"];
+    const bg =
+      shell?.dockBg ||
+      (dockLayout === "full-taskbar"
+        ? withAlpha(tok["--bg-titlebar"], "F2")
+        : withAlpha(tok["--bg-card"], "D8"));
+    const border = shell?.dockBorder || tok["--border-hairline"];
+    const dotColor = shell?.dockDot || (isLight ? "#1D1D1F99" : "#FFFFFF9E");
+    const dockDotActive = shell?.dockDotActive || accent;
+    return {
+      ...baseGeo,
+      isLight,
+      isGlass,
+      isPixel: false,
+      bg,
+      border,
+      separator: tok["--border-hairline"],
+      dotColor,
+      dockDotActive,
+      iconHover: tok["--bg-hover"],
+      tooltipBg: withAlpha(tok["--bg-card"], "F5"),
+      tooltipBorder: tok["--border-control"],
+      tooltipText: tok["--text-primary"],
+      miniBg: withAlpha(tok["--bg-card"], "EE"),
+      miniBgHover: withAlpha(tok["--bg-surface"], "F8"),
+      miniTitleBg: tok["--bg-titlebar"],
+      miniBorder: tok["--border-control"],
+      miniBorderHover: withAlpha(accent, "99"),
+      miniDivider: tok["--border-hairline"],
+      miniLine1: isLight ? "#0000002E" : "#FFFFFF2E",
+      miniLine2: isLight ? "#0000001A" : "#FFFFFF1A",
+      backdropStyle: tok["--backdrop-style"],
+      backdropRadius: tok["--backdrop-radius"],
+      backdropTint: tok["--backdrop-tint"],
+    };
+  }
+
   if (isLight) {
     return {
+      ...baseGeo,
       isLight: true,
       isGlass: false,
       isPixel: false,
@@ -225,6 +333,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
       border: "rgba(255,255,255,0.55)",
       separator: "#00000024",
       dotColor: "#1D1D1FCC",
+      dockDotActive: tok["--color-accent"],
       iconHover: "#00000012",
       tooltipBg: "#FFFFFFF2",
       tooltipBorder: "#00000020",
@@ -244,6 +353,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
   }
   if (isGlass) {
     return {
+      ...baseGeo,
       isLight: false,
       isGlass: true,
       isPixel: false,
@@ -251,6 +361,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
       border: "rgba(255,255,255,0.26)",
       separator: "#FFFFFF38",
       dotColor: "#F8FAFC",
+      dockDotActive: tok["--color-accent"],
       iconHover: "#FFFFFF24",
       tooltipBg: "#0D1322DE",
       tooltipBorder: "#FFFFFF34",
@@ -270,6 +381,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
   }
   if (!forceDark && p.theme === "midnight-ocean") {
     return {
+      ...baseGeo,
       isLight: false,
       isGlass: false,
       isPixel: false,
@@ -277,6 +389,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
       border: "rgba(56,189,248,0.28)",
       separator: "#38BDF836",
       dotColor: "#E0F2FE",
+      dockDotActive: "#38BDF8",
       iconHover: "#FFFFFF1E",
       tooltipBg: "#111F38F2",
       tooltipBorder: "#38BDF834",
@@ -296,6 +409,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
   }
   if (!forceDark && p.theme === "emerald-noir") {
     return {
+      ...baseGeo,
       isLight: false,
       isGlass: false,
       isPixel: false,
@@ -303,6 +417,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
       border: "rgba(52,211,153,0.28)",
       separator: "#34D39936",
       dotColor: "#D1FAE5",
+      dockDotActive: "#34D399",
       iconHover: "#FFFFFF1E",
       tooltipBg: "#0F231DF2",
       tooltipBorder: "#34D39934",
@@ -321,6 +436,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     };
   }
   return {
+    ...baseGeo,
     isLight: false,
     isGlass: false,
     isPixel: false,
@@ -328,6 +444,7 @@ export function resolveDockTheme(p: ShellPrefs): DockPalette {
     border: "rgba(255,255,255,0.22)",
     separator: "rgba(255,255,255,0.26)",
     dotColor: "#FFFFFFD9",
+    dockDotActive: tok["--color-accent"],
     iconHover: "#FFFFFF1C",
     tooltipBg: "#181A20EB",
     tooltipBorder: "#FFFFFF2A",
@@ -386,6 +503,25 @@ export function resolveMenuTheme(p: ShellPrefs): MenuPalette {
     };
   }
   const accent = tok["--color-accent"];
+  if (!LEGACY_BUILTIN_IDS.has(p.theme)) {
+    return {
+      isLight: tok["--is-light"],
+      isGlass: tok["--is-glass"],
+      isPixel: false,
+      bg: withAlpha(tok["--bg-card"], "F5"),
+      border: tok["--border-control"],
+      separator: tok["--border-hairline"],
+      text: tok["--text-primary"],
+      shortcut: tok["--text-secondary"],
+      disabled: tok["--text-disabled"],
+      hoverBg: accent,
+      hoverText: tok["--text-on-accent"],
+      hoverShortcut: withAlpha(tok["--text-on-accent"], "CC"),
+      backdropStyle: tok["--backdrop-style"],
+      backdropRadius: tok["--backdrop-radius"],
+      backdropTint: tok["--backdrop-tint"],
+    };
+  }
   if (tok["--is-light"]) {
     return {
       isLight: true,

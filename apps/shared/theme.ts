@@ -12,7 +12,66 @@ export type ThemeId =
   | "midnight-ocean"
   | "emerald-noir"
   | "prism-glass"
-  | "ar-green";
+  | "ar-green"
+  | "windows-11-dark"
+  | (string & {});
+
+export interface ThemeCatalogEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly sub: string;
+  readonly author?: string;
+  readonly version?: string;
+  readonly order?: number;
+  readonly builtin?: boolean;
+  readonly removable?: boolean;
+  readonly colorScheme?: "dark" | "light";
+  readonly chrome: string;
+  readonly body: string;
+  readonly accent: string;
+  readonly glass: boolean;
+  readonly pixel: boolean;
+  readonly btnSide?: "left" | "right";
+  readonly btnStyle?: "traffic-light" | "caption" | "pill";
+  readonly dockStyle?: "floating-pill" | "full-taskbar";
+  readonly allowAccentOverride?: boolean;
+  readonly extends?: string | null;
+}
+
+export interface ThemeChromeSpec {
+  readonly btnSide: "left" | "right";
+  readonly btnOrder: string;
+  readonly btnStyle: "traffic-light" | "caption" | "pill";
+  readonly titleAlign: "center" | "left";
+  readonly titlebarHeight: number;
+  readonly windowRadius: number;
+}
+
+export interface ThemeShellSpec {
+  readonly dockStyle: "floating-pill" | "full-taskbar";
+  readonly dockAlign: "center" | "left";
+  readonly dockIndicator: "dot" | "pill-bar";
+  readonly dockBg: string;
+  readonly dockBorder: string;
+  readonly dockRadius: number;
+  readonly dockDot: string;
+  readonly dockDotActive: string;
+  readonly menuBarStyle: "transparent" | "solid" | "none";
+  readonly menuBarBg: string;
+  readonly menuBarBorder: string;
+  readonly taskbarStart?: boolean;
+  readonly taskbarTray?: boolean;
+  readonly wallpaper?: string;
+  readonly desktopTitle?: "auto" | "hidden";
+}
+
+export interface ResolvedThemePayload {
+  readonly theme: string;
+  readonly tokens: ThemeTokens;
+  readonly chrome?: ThemeChromeSpec;
+  readonly shell?: ThemeShellSpec;
+  readonly meta?: ThemeCatalogEntry;
+}
 
 export type GlassStyle = "acrylic" | "blur";
 export type GlassTintId = "obsidian" | "glacier" | "aurora" | "nebula" | "clear";
@@ -74,13 +133,14 @@ export const GLASS_TINTS: readonly GlassTintSpec[] = [
   { id: "clear", label: "Clear", argb: "0x180F172A", swatch: "#64748B", shellBg: "#0B101B12" },
 ] as const;
 
-export const THEME_LIST = [
-  { id: "macos-dark", label: "Dark", sub: "Graphite", chrome: "#24272e", body: "#16171b", accent: "#0a84ff", glass: false, pixel: false },
-  { id: "apple-light", label: "Light", sub: "Silver", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff", glass: false, pixel: false },
-  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", chrome: "#182740", body: "#0e1729", accent: "#38bdf8", glass: false, pixel: false },
-  { id: "emerald-noir", label: "Emerald", sub: "Forest", chrome: "#162a25", body: "#0d1a17", accent: "#34d399", glass: false, pixel: false },
-  { id: "prism-glass", label: "Glass", sub: "Acrylic Blur", chrome: "#1A2B48CC", body: "#0F1D3399", accent: "#38bdf8", glass: true, pixel: false },
-  { id: "ar-green", label: "AR Pixel", sub: "Green HUD", chrome: "#001406", body: "#000000", accent: "#00FF41", glass: false, pixel: true },
+export const THEME_LIST: readonly ThemeCatalogEntry[] = [
+  { id: "macos-dark", label: "Dark", sub: "Graphite", builtin: true, removable: false, colorScheme: "dark", chrome: "#24272e", body: "#16171b", accent: "#0a84ff", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
+  { id: "apple-light", label: "Light", sub: "Silver", builtin: true, removable: false, colorScheme: "light", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
+  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", builtin: true, removable: false, colorScheme: "dark", chrome: "#182740", body: "#0e1729", accent: "#38bdf8", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
+  { id: "emerald-noir", label: "Emerald", sub: "Forest", builtin: true, removable: false, colorScheme: "dark", chrome: "#162a25", body: "#0d1a17", accent: "#34d399", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
+  { id: "prism-glass", label: "Glass", sub: "Acrylic Blur", builtin: true, removable: false, colorScheme: "dark", chrome: "#1A2B48CC", body: "#0F1D3399", accent: "#38bdf8", glass: true, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
+  { id: "ar-green", label: "AR Pixel", sub: "Green HUD", builtin: true, removable: false, colorScheme: "dark", chrome: "#001406", body: "#000000", accent: "#00FF41", glass: false, pixel: true, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: false },
+  { id: "windows-11-dark", label: "Windows 11", sub: "Fluent Dark", builtin: true, removable: false, colorScheme: "dark", chrome: "#202020", body: "#1C1C1C", accent: "#60CDFF", glass: false, pixel: false, btnSide: "right", btnStyle: "caption", dockStyle: "full-taskbar", allowAccentOverride: true },
 ] as const;
 
 export const ACCENT_LIST = [
@@ -119,6 +179,7 @@ export interface ThemeTokens {
   readonly "--is-light": boolean;
   readonly "--is-glass": boolean;
   readonly "--is-pixel": boolean;
+  readonly "--ui-style"?: "macos" | "fluent";
   // Geometry & spacing tokens
   readonly "--win-radius": number;
   readonly "--win-titlebar-h": number;
@@ -172,6 +233,70 @@ export interface ThemeTokens {
   readonly "--backdrop-tint": string;
 }
 
+const resolvedThemeCache = new Map<string, ResolvedThemePayload>();
+const themeCacheVersion = signal<number>(0);
+
+export function registerResolvedTheme(raw: unknown): ResolvedThemePayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.theme === "string" && obj.theme ? obj.theme : "";
+  const tokens = obj.tokens as ThemeTokens | undefined;
+  if (!id || !tokens || typeof tokens !== "object") return null;
+  const payload: ResolvedThemePayload = {
+    theme: id,
+    tokens,
+    chrome: obj.chrome as ThemeChromeSpec | undefined,
+    shell: obj.shell as ThemeShellSpec | undefined,
+    meta: obj.meta as ThemeCatalogEntry | undefined,
+  };
+  resolvedThemeCache.set(id, payload);
+  themeCacheVersion.set(themeCacheVersion() + 1);
+  return payload;
+}
+
+export function getResolvedTheme(id: string): ResolvedThemePayload | undefined {
+  // Read version signal so reactive views re-evaluate when async resolve completes.
+  themeCacheVersion();
+  return resolvedThemeCache.get(id);
+}
+
+export function evictResolvedTheme(id: string): void {
+  if (resolvedThemeCache.delete(id)) {
+    themeCacheVersion.set(themeCacheVersion() + 1);
+  }
+}
+
+export async function loadThemeCatalog(): Promise<ThemeCatalogEntry[]> {
+  try {
+    const res = (await host.call("ewok.theme.list", {})) as {
+      ok?: boolean;
+      themes?: ThemeCatalogEntry[];
+    } | null;
+    if (res?.ok && Array.isArray(res.themes) && res.themes.length > 0) {
+      return res.themes;
+    }
+  } catch {}
+  return [...THEME_LIST];
+}
+
+export async function fetchResolvedTheme(
+  id: string,
+  prefs?: Partial<ThemePrefs>,
+): Promise<ResolvedThemePayload | null> {
+  try {
+    const res = (await host.call("ewok.theme.resolve", {
+      theme: id,
+      ...(prefs?.accent ? { accent: prefs.accent } : {}),
+      ...(prefs?.glassStyle ? { glassStyle: prefs.glassStyle } : {}),
+      ...(typeof prefs?.glassRadius === "number" ? { glassRadius: prefs.glassRadius } : {}),
+      ...(prefs?.glassTint ? { glassTint: prefs.glassTint } : {}),
+    })) as unknown;
+    return registerResolvedTheme(res);
+  } catch {
+    return null;
+  }
+}
+
 export function glassTintById(id?: string): GlassTintSpec {
   return GLASS_TINTS.find((t) => t.id === id) ?? GLASS_TINTS[0];
 }
@@ -183,6 +308,7 @@ function resolveAccent(theme: string, accent?: string): string {
   if (theme === "apple-light") return "#007aff";
   if (theme === "midnight-ocean" || theme === "prism-glass") return "#38bdf8";
   if (theme === "emerald-noir") return "#34d399";
+  if (theme === "windows-11-dark") return "#60CDFF";
   return "#0a84ff";
 }
 
@@ -192,10 +318,118 @@ function hexWithAlpha(hex: string, aa: string): string {
   return hex;
 }
 
+function bestTextOnAccent(hex: string): string {
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (clean.length < 6) return "#FFFFFF";
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  return lum > 0.42 ? "#000000" : "#FFFFFF";
+}
+
 export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
   const theme = prefs.theme ?? DEFAULT_THEME_PREFS.theme;
+  const cached = getResolvedTheme(theme);
+  if (cached?.tokens) {
+    const base = cached.tokens;
+    const allowAccent =
+      !base["--is-pixel"] && cached.meta?.allowAccentOverride !== false;
+    const liveAccent =
+      allowAccent && prefs.accent && /^#[0-9a-fA-F]{6}$/.test(prefs.accent)
+        ? prefs.accent
+        : base["--color-accent"];
+    const liveAccentSoft = hexWithAlpha(liveAccent, base["--is-pixel"] ? "2B" : "28");
+
+    if (base["--is-glass"]) {
+      const gt = prefs.glassTint ? glassTintById(prefs.glassTint) : null;
+      const bStyle =
+        prefs.glassStyle === "blur"
+          ? "blur"
+          : prefs.glassStyle === "acrylic"
+            ? "acrylic"
+            : base["--backdrop-style"];
+      const bRad =
+        typeof prefs.glassRadius === "number" && prefs.glassRadius >= 4
+          ? prefs.glassRadius
+          : base["--backdrop-radius"];
+      return {
+        ...base,
+        "--bg-window": gt ? gt.shellBg : base["--bg-window"],
+        "--bg-active": liveAccentSoft,
+        "--color-accent": liveAccent,
+        "--color-accent-soft": liveAccentSoft,
+        "--backdrop-style": bStyle,
+        "--backdrop-radius": bRad,
+        "--backdrop-tint": gt ? gt.argb : base["--backdrop-tint"],
+      };
+    }
+
+    if (liveAccent !== base["--color-accent"]) {
+      return {
+        ...base,
+        "--bg-active": liveAccentSoft,
+        "--color-accent": liveAccent,
+        "--color-accent-soft": liveAccentSoft,
+        "--text-on-accent": bestTextOnAccent(liveAccent),
+      };
+    }
+    return base;
+  }
+
   const accent = resolveAccent(theme, prefs.accent);
   const accentSoft = hexWithAlpha(accent, "28");
+
+  if (theme === "windows-11-dark") {
+    return {
+      ...WIN_METRICS,
+      "--win-radius": 8,
+      "--win-titlebar-h": 32,
+      "--radius-card": 6,
+      "--radius-control": 4,
+      "--radius-pill": 4,
+      "--is-light": false,
+      "--is-glass": false,
+      "--is-pixel": false,
+      "--ui-style": "fluent",
+      "--bg-window": "#202020",
+      "--bg-titlebar": "#202020",
+      "--bg-sidebar": "#202020",
+      "--bg-inspector": "#202020",
+      "--bg-card": "#2B2B2B",
+      "--bg-surface": "#323232",
+      "--bg-control": "#383838",
+      "--bg-control-hover": "#424242",
+      "--bg-control-active": "#4C4C4C",
+      "--bg-field": "#1F1F1F",
+      "--bg-zebra": "#FFFFFF06",
+      "--bg-hover": "#FFFFFF0D",
+      "--bg-active": accentSoft,
+      "--bg-stage": "#121212",
+      "--border-outer": "#FFFFFF24",
+      "--border-inner": "#00000000",
+      "--border-hairline": "#FFFFFF12",
+      "--border-control": "#FFFFFF1C",
+      "--text-primary": "#FFFFFF",
+      "--text-secondary": "#D2D2D2",
+      "--text-muted": "#9E9E9E",
+      "--text-disabled": "#666666",
+      "--text-on-accent": "#000000",
+      "--color-accent": accent,
+      "--color-accent-soft": accentSoft,
+      "--color-success": "#6CCB5F",
+      "--color-success-soft": "#6CCB5F24",
+      "--color-warning": "#FCE100",
+      "--color-warning-soft": "#FCE10024",
+      "--color-danger": "#FF99A4",
+      "--color-danger-soft": "#FF99A424",
+      "--color-icon": "#F3F3F3",
+      "--backdrop-style": "none",
+      "--backdrop-radius": 0,
+      "--backdrop-tint": "0x00000000",
+    };
+  }
 
   if (theme === "ar-green") {
     return {
@@ -599,15 +833,25 @@ export function createThemeStore(opts?: {
       ...(live ?? {}),
       ...(liveTheme ? { theme: liveTheme } : {}),
     });
+    await fetchResolvedTheme(merged.theme, merged);
     return commit(merged);
   };
 
   let receivedLive = false;
   host.on("ewok.settings.changed", (ev: unknown) => {
-    const raw = ev as Partial<ThemePrefs> | null;
+    const raw = ev as (Partial<ThemePrefs> & { resolvedTheme?: unknown }) | null;
     if (!raw || typeof raw !== "object") return;
     receivedLive = true;
-    commit(mergePrefs(raw));
+    if (raw.resolvedTheme) {
+      registerResolvedTheme(raw.resolvedTheme);
+    }
+    const next = mergePrefs(raw);
+    commit(next);
+    if (!raw.resolvedTheme && !getResolvedTheme(next.theme)) {
+      void fetchResolvedTheme(next.theme, next).then((res) => {
+        if (res) commit(prefsSig());
+      });
+    }
   });
 
   setTimeout(() => {

@@ -8,6 +8,12 @@ import { Window } from "nsh/desktop";
 import type { DockItem } from "./config";
 import { GLYPHS, GLYPHS_DARK, GLYPHS_GREEN } from "./icons";
 import { type MenuItem, type MenuSpec, menuSize, MenuWindow } from "./Menu";
+import {
+  imeState,
+  initImeClient,
+  selectImeSource,
+  setImeFullWidthPunct,
+} from "./shared/ime";
 import { desktopFps, display, type Rect, prefs, setWindowBackdrop, type WinInfo, windows, wm } from "./system";
 import { resolveMenuBarTheme, theme } from "./theme";
 
@@ -72,7 +78,10 @@ export function MenuBar(props: {
   onAbout: () => void;
   controlCenterOpen?: () => boolean;
   onToggleControlCenter?: () => void;
+  keyboardOpen?: () => boolean;
+  onToggleKeyboard?: () => void;
 }) {
+  initImeClient();
   const clock = useClock();
   const fps = useDesktopFps();
   const opened = signal<string | null>(null);
@@ -218,6 +227,43 @@ export function MenuBar(props: {
     },
   ];
 
+  const inputSourceMenuSpec: MenuSpec = {
+    id: "input-source",
+    label: null,
+    items: () => {
+      const st = imeState();
+      const sourceItems: MenuItem[] = st.sources.map((src) => ({
+        label: src.name,
+        shortcut: src.shortLabel,
+        checked: src.id === st.activeId,
+        onSelect: () => selectImeSource(src.id),
+      }));
+      const hasChinese = st.sources.some((s) => s.id.startsWith("zh-"));
+      return [
+        ...sourceItems,
+        { type: "separator" },
+        ...(hasChinese
+          ? [
+              {
+                label: "Chinese Punctuation (，。)",
+                checked: st.fullWidthPunct,
+                onSelect: () => setImeFullWidthPunct(!st.fullWidthPunct),
+              } as MenuItem,
+            ]
+          : []),
+        {
+          label: props.keyboardOpen?.() ? "Hide Virtual Keyboard" : "Show Virtual Keyboard",
+          onSelect: () => props.onToggleKeyboard?.(),
+        },
+        {
+          label: "Keyboard Settings…",
+          disabled: !settingsItem,
+          onSelect: () => settingsItem && props.onLaunch(settingsItem),
+        },
+      ];
+    },
+  };
+
   const toggle = (id: string) => {
     if (dismissed?.id === id && Date.now() - dismissed.at < 400) {
       dismissed = null;
@@ -259,6 +305,15 @@ export function MenuBar(props: {
     const { width } = menuSize(spec.items());
     const maxX = Math.max(a.x + 6, a.x + a.width - width - 6);
     return { x: Math.min(rawX, maxX), y: a.y + b.height };
+  };
+
+  const inputSourcePopupPos = () => {
+    const a = liveArea();
+    const { width } = menuSize(inputSourceMenuSpec.items());
+    const measured = titleX["input-source"] ?? 0;
+    const rawX = measured > a.width / 2 ? a.x + measured - width + 32 : a.x + a.width - width - 165;
+    const maxX = Math.max(a.x + 6, a.x + a.width - width - 6);
+    return { x: Math.max(a.x + 6, Math.min(rawX, maxX)), y: a.y + b.height };
   };
 
   const title = (spec: MenuSpec) => (
@@ -355,6 +410,39 @@ export function MenuBar(props: {
             <View
               accessible={true}
               role="button"
+              accessibilityLabel="Input Source Menu"
+              onLayout={(e: { bounds: { origin: { x: number } } }) =>
+                (titleX["input-source"] = e.bounds.origin.x)
+              }
+              onPressDown={() => toggle("input-source")}
+              onMouseEnter={() => {
+                hoveredId.set("input-source");
+                hoverSwitch("input-source");
+              }}
+              onMouseLeave={() => {
+                if (hoveredId() === "input-source") hoveredId.set(null);
+              }}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 3,
+                borderRadius: b.titleRadius,
+                backgroundColor:
+                  opened() === "input-source"
+                    ? barColors().titleOpen
+                    : hoveredId() === "input-source"
+                      ? barColors().titleHover
+                      : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontSize: b.fontSize, fontWeight: "600", color: barColors().text }}>
+                {imeState().active.shortLabel}
+              </Text>
+            </View>
+            <View
+              accessible={true}
+              role="button"
               accessibilityLabel="Control Center"
               onPressDown={() => {
                 opened.set(null);
@@ -397,6 +485,13 @@ export function MenuBar(props: {
           </If>
         )}
       </Each>
+      <If when={opened() === "input-source"}>
+        <MenuWindow
+          spec={inputSourceMenuSpec}
+          at={inputSourcePopupPos()}
+          onClose={(byDismiss) => close("input-source", byDismiss)}
+        />
+      </If>
     </>
   );
 }

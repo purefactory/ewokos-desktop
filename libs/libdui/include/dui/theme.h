@@ -23,9 +23,13 @@
 extern "C" {
 #endif
 
-/* Load /etc/desk/themes/<theme_name>.json (with its extends chain).
- * Returns true when the named theme file was found and applied; false
- * leaves the compiled-in defaults active. A name of NULL/"" reloads defaults. */
+/* Validate a theme identifier: non-empty, <= 63 bytes, starts with [a-z0-9],
+ * contains only [a-z0-9._-], and never contains ".." (prevents path traversal). */
+bool     dui_theme_is_valid_id(const char* id);
+
+/* Load /etc/desk/themes/<theme_name>.json (or user-themes/<theme_name>.json)
+ * with its extends chain. Atomic: on failure, the previously loaded theme is
+ * preserved untouched and false is returned. A name of NULL/"" reloads defaults. */
 bool     dui_theme_load(const char* theme_name);
 
 /* Load the active theme named by /etc/desk/theme.json, else defaults. */

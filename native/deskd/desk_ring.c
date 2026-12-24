@@ -42,6 +42,12 @@ static bool events_can_coalesce(const desk_event_t* prev, const desk_event_t* ne
         return prev->u.pointer_motion.win_id == next->u.pointer_motion.win_id &&
                prev->hdr.flags == next->hdr.flags;
     }
+    if (prev->hdr.type == DESK_EVT_POINTER_AXIS) {
+        return prev->u.pointer_axis.win_id == next->u.pointer_axis.win_id &&
+               prev->u.pointer_axis.axis == next->u.pointer_axis.axis &&
+               prev->u.pointer_axis.modifiers == next->u.pointer_axis.modifiers &&
+               prev->hdr.flags == next->hdr.flags;
+    }
     if (prev->hdr.type == DESK_EVT_TOUCH_MOTION) {
         return prev->u.touch.win_id == next->u.touch.win_id &&
                prev->u.touch.slot == next->u.touch.slot &&
@@ -65,6 +71,10 @@ static void coalesce_into(desk_event_t* dst, const desk_event_t* src) {
         *dst = *src;
         dst->u.pointer_motion.dx = sum_dx;
         dst->u.pointer_motion.dy = sum_dy;
+    } else if (dst->hdr.type == DESK_EVT_POINTER_AXIS) {
+        int32_t sum_val = dst->u.pointer_axis.value + src->u.pointer_axis.value;
+        *dst = *src;
+        dst->u.pointer_axis.value = sum_val;
     } else if (dst->hdr.type == DESK_EVT_TOUCH_MOTION ||
             dst->hdr.type == DESK_EVT_GESTURE) {
         *dst = *src;
@@ -102,11 +112,16 @@ static void build_event(desk_event_t* ev, uint16_t type,
         memcpy(&ev->u, payload, plen);
 }
 
+static bool event_is_coalesceable(const desk_event_t* ev) {
+    return desk_ring_event_is_motion(ev) ||
+           (ev != NULL && ev->hdr.type == DESK_EVT_POINTER_AXIS);
+}
+
 static bool overflow_try_coalesce_tail(desk_ring_writer_t* w, const desk_event_t* ev) {
-    if (w->overflow == NULL || w->ov_head == w->ov_tail || !desk_ring_event_is_motion(ev))
+    if (w->overflow == NULL || w->ov_head == w->ov_tail || !event_is_coalesceable(ev))
         return false;
-    /* Scan backwards across trailing motion events (stops at first non-motion
-     * event so ordering around clicks/keys/touches is strictly preserved). */
+    /* Scan backwards across trailing coalesceable events (stops at first
+     * discrete event so ordering around clicks/keys/touches is strictly preserved). */
     uint32_t count = w->ov_head - w->ov_tail;
     for (uint32_t back = 1u; back <= count; back++) {
         uint32_t idx = (w->ov_head - back) % DESK_RING_OVERFLOW_CAP;
@@ -116,7 +131,7 @@ static bool overflow_try_coalesce_tail(desk_ring_writer_t* w, const desk_event_t
             w->coalesced++;
             return true;
         }
-        if (!desk_ring_event_is_motion(cur))
+        if (!event_is_coalesceable(cur))
             break;
     }
     return false;

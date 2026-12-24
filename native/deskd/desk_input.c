@@ -478,8 +478,13 @@ void handle_mouse_event(const mouse_evt_t* m) {
                     }
                     damage_win(w);
                 } else {
-                    if ((w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
+                    if (w->type == DESK_WIN_TYPE_DESKTOP && bit == DESK_BTN_LEFT) {
+                        /* Clicking empty desktop background blurs any focused app/input
+                         * so the soft keyboard auto-hides cleanly. */
+                        set_focus(NULL);
+                    } else if ((w->flags & DESK_WIN_FLAG_NO_FOCUS) == 0) {
                         set_focus(w);
+                    }
                     win_raise(w);
                     if (bit == DESK_BTN_LEFT &&
                             w->type == DESK_WIN_TYPE_WIDGET &&
@@ -711,6 +716,14 @@ static void handle_key_event(const keyb_evt_t* ke) {
     if (hid == 0)
         return;
 
+    /* Physical key arrival from /dev/keyb*: mark external hardware keyboard as
+     * actively in use so the Shell can auto-dismiss the on-screen soft keyboard
+     * (matching iPadOS / Android / Windows Tablet Mode). */
+    if (pressed && !g_hw_keyboard_active) {
+        g_hw_keyboard_active = true;
+        ime_push_text_input_state();
+    }
+
     /* v1.0 global hotkey grabs (Shell) intercept before focused window. */
     uint32_t match_mods = g_mods & (DESK_MOD_SHIFT | DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META);
     for (int i = 0; i < DESK_MAX_KEY_GRABS; i++) {
@@ -734,6 +747,38 @@ static void handle_key_event(const keyb_evt_t* ke) {
     if (f == NULL || !f->used)
         return;
 
+    uint8_t ch = 0;
+    if (modbit == 0 && !is_special &&
+            (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
+        if (key >= 33 && key < 127) {
+            ch = shifted_char(key, (g_mods & DESK_MOD_SHIFT) != 0,
+                    (g_mods & DESK_MOD_CAPS) != 0);
+        } else if (key == KEY_SPACE) {
+            ch = ' ';
+        }
+    }
+
+    /* v1.3 active IME capture: route non-modifier, non-shortcut physical keys
+     * to the IME/Shell connection before the focused window sees them. Secure
+     * password fields always bypass IME capture (matches macOS/Windows). */
+    if (g_ime_active && modbit == 0 &&
+            g_ime_purpose != DESK_INPUT_PURPOSE_PASSWORD &&
+            (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
+        conn_t* ime = find_ime_conn();
+        if (ime != NULL) {
+            desk_evt_ime_key_t iev;
+            memset(&iev, 0, sizeof(iev));
+            iev.win_id = f->id;
+            iev.keycode = hid;
+            iev.modifiers = g_mods;
+            iev.pressed = pressed ? 1u : 0u;
+            iev.ascii = (uint32_t)ch;
+            conn_push_event(ime, DESK_EVT_IME_KEY, &iev, sizeof(iev),
+                    DESK_EVT_FLAG_PHYSICAL);
+            return;
+        }
+    }
+
     desk_evt_key_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.win_id = f->id;
@@ -743,24 +788,14 @@ static void handle_key_event(const keyb_evt_t* ke) {
     conn_push_event(f->conn, pressed ? DESK_EVT_KEY_PRESS : DESK_EVT_KEY_RELEASE,
             &ev, sizeof(ev), DESK_EVT_FLAG_PHYSICAL);
 
-    if (pressed && modbit == 0 && !is_special &&
-            (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
-        uint8_t ch = 0;
-        if (key >= 33 && key < 127) {
-            ch = shifted_char(key, (g_mods & DESK_MOD_SHIFT) != 0,
-                    (g_mods & DESK_MOD_CAPS) != 0);
-        } else if (key == KEY_SPACE) {
-            ch = ' ';
-        }
-        if (ch != 0) {
-            desk_evt_text_input_t te;
-            memset(&te, 0, sizeof(te));
-            te.win_id = f->id;
-            te.len = 1;
-            te.text[0] = (char)ch;
-            conn_push_event(f->conn, DESK_EVT_TEXT_INPUT, &te, sizeof(te),
-                    DESK_EVT_FLAG_PHYSICAL);
-        }
+    if (pressed && ch != 0) {
+        desk_evt_text_input_t te;
+        memset(&te, 0, sizeof(te));
+        te.win_id = f->id;
+        te.len = 1;
+        te.text[0] = (char)ch;
+        conn_push_event(f->conn, DESK_EVT_TEXT_INPUT, &te, sizeof(te),
+                DESK_EVT_FLAG_PHYSICAL);
     }
 }
 
@@ -941,7 +976,9 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                 }
                 if (!s->claimed_by_grab) {
                     if (win_wants_raw_touch(target)) {
-                        if ((target->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
+                        if (target->type == DESK_WIN_TYPE_DESKTOP)
+                            set_focus(NULL);
+                        else if ((target->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
                             set_focus(target);
                         win_raise(target);
                         touch_send_raw(target, DESK_EVT_TOUCH_DOWN, slot, s->id,
@@ -1074,8 +1111,12 @@ void* kbd_thread(void* arg) {
         uint64_t now_ms = kernel_tic_ms(0);
         if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
             last_probe_ms = now_ms;
+            bool any_open = false;
             for (int i = 0; i < 4; i++) {
-                if (fds[i] >= 0) continue;
+                if (fds[i] >= 0) {
+                    any_open = true;
+                    continue;
+                }
                 char path[32];
                 snprintf(path, sizeof(path), "/dev/keyb%d", i);
                 /* Non-blocking: libkeyb reports a release from a read that
@@ -1083,6 +1124,16 @@ void* kbd_thread(void* arg) {
                  * the release waits for the next press, and a short second tap
                  * of the same key is taken for the first one still held. */
                 fds[i] = open(path, O_RDONLY | O_NONBLOCK);
+                if (fds[i] >= 0)
+                    any_open = true;
+            }
+            if (any_open != g_has_hw_keyboard) {
+                pthread_mutex_lock(&g_lock);
+                g_has_hw_keyboard = any_open;
+                if (!any_open)
+                    g_hw_keyboard_active = false;
+                ime_push_text_input_state();
+                pthread_mutex_unlock(&g_lock);
             }
         }
         bool got = false;

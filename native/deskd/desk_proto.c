@@ -480,6 +480,12 @@ static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
         } else if (w->state == DESK_WIN_STATE_FULLSCREEN) {
             apply_fullscreen_geom(w);
         } else if (w->state == DESK_WIN_STATE_MAXIMIZED) {
+            if (w->has_restore && old_scale != new_scale && old_scale >= 250u && new_scale >= 250u) {
+                w->rw = (int32_t)(((int64_t)w->rw * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->rh = (int32_t)(((int64_t)w->rh * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->rx = (int32_t)(((int64_t)w->rx * (int64_t)new_scale + old_scale / 2) / old_scale);
+                w->ry = (int32_t)(((int64_t)w->ry * (int64_t)new_scale + old_scale / 2) / old_scale);
+            }
             apply_maximized_geom(w);
         } else {
             if (old_scale != new_scale && old_scale >= 250u && new_scale >= 250u) {
@@ -568,7 +574,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 }
             }
         }
-        if ((c->conn_flags & DESK_CONN_FLAG_IME) != 0)
+        if ((c->conn_flags & DESK_CONN_FLAG_IME) != 0 &&
+                (g_ime_conn == NULL || !g_ime_conn->used || conn_is_shell(c)))
             g_ime_conn = c;
         c->caps = SERVER_CAPS_V11;
         if (!g_g2d_available)
@@ -602,11 +609,13 @@ int32_t handle_request(conn_t* c, uint16_t type,
         if (r->theme_name[0] != '\0') {
             char nm[DESK_MAX_THEME_NAME];
             copy_field(nm, sizeof(nm), r->theme_name);
+            if (!dui_theme_is_valid_id(nm))
+                return DESK_ERR_INVAL;
             loaded = dui_theme_load(nm);
-            if (loaded) {
-                snprintf(g_theme_name, sizeof(g_theme_name), "%s", nm);
-                theme_apply_tokens();
-            }
+            if (!loaded)
+                return DESK_ERR_INVAL;
+            snprintf(g_theme_name, sizeof(g_theme_name), "%s", nm);
+            theme_apply_tokens();
         }
         dui_app_theme_t app_th;
         dui_theme_resolve_app_current(&app_th);
@@ -688,8 +697,16 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 if (g_gesture_grabs[i].used && g_gesture_grabs[i].conn == c)
                     g_gesture_grabs[i].used = false;
             }
+        } else if (entering_mobile && prev_mode == DESK_WM_POLICY_DESKTOP) {
+            /* Entering Mobile/Pad touch shell: start touch-first so tapping an
+             * input box auto-shows the soft keyboard until physical typing occurs. */
+            if (g_hw_keyboard_active) {
+                g_hw_keyboard_active = false;
+                ime_push_text_input_state();
+            }
         }
         desk_rect_t wa = work_area();
+        win_t* prev_focus = g_focus_win;
         for (int i = 0; i < MAX_WINDOWS; i++) {
             win_t* w = &g_srv.wins[i];
             if (!w->used) continue;
@@ -720,12 +737,19 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 w->has_restore = true;
                 w->auto_maximized = true;
                 w->prev_state = DESK_WIN_STATE_MAXIMIZED;
-            } else if (returning_desktop && w->auto_maximized) {
+            } else if (returning_desktop && (w->auto_maximized || w->mobile_minimized)) {
+                bool was_mobile_min = (!w->mapped && w->state == DESK_WIN_STATE_MINIMIZED &&
+                        w->mobile_minimized);
+                bool was_auto_max = (w->mapped && w->state == DESK_WIN_STATE_MAXIMIZED &&
+                        w->auto_maximized);
                 w->auto_maximized = false;
-                if (!w->mapped && w->state == DESK_WIN_STATE_MINIMIZED &&
+                w->mobile_minimized = false;
+                if (!was_mobile_min && !w->mapped && w->state == DESK_WIN_STATE_MINIMIZED &&
                         w->prev_state == DESK_WIN_STATE_MAXIMIZED) {
+                    /* Explicitly minimized in Desktop mode before switching to Mobile:
+                     * stay minimized, restoring to NORMAL when later clicked. */
                     w->prev_state = DESK_WIN_STATE_NORMAL;
-                } else if (w->mapped && w->state == DESK_WIN_STATE_MAXIMIZED) {
+                } else if (was_auto_max || was_mobile_min) {
                     int32_t padx   = is_decorated(w) ? WIN_BORDER : 0;
                     int32_t padtop = is_decorated(w) ? TITLE_H : 0;
                     int32_t padbot = is_decorated(w) ? WIN_BORDER : 0;
@@ -734,7 +758,19 @@ int32_t handle_request(conn_t* c, uint16_t type,
                     int32_t hard_h = i_max(160, wa.h - padtop - padbot);
                     int32_t max_w  = (hard_w > 2 * margin + 240) ? (hard_w - 2 * margin) : hard_w;
                     int32_t max_h  = (hard_h > 2 * margin + 180) ? (hard_h - 2 * margin) : hard_h;
+                    w->mapped = true;
                     w->state = DESK_WIN_STATE_NORMAL;
+                    w->prev_state = DESK_WIN_STATE_NORMAL;
+                    /* Clear any pending/invisible mobile animation so the window paints
+                     * immediately on the first Desktop frame without waiting for a click. */
+                    w->pending_open_anim = false;
+                    w->pending_genie_in = false;
+                    if (w->anim.active) {
+                        w->anim.active = false;
+                        w->anim.mode = DESK_ANIM_NONE;
+                        w->anim.opacity = 255u;
+                        win_free_title_snap(w);
+                    }
                     if (w->has_restore && w->rw >= 200 && w->rh >= 150) {
                         w->w = i_min(w->rw, max_w);
                         w->h = i_min(w->rh, max_h);
@@ -758,7 +794,40 @@ int32_t handle_request(conn_t* c, uint16_t type,
             }
         }
         refit_windows_to_work_area(true);
+        if (returning_desktop) {
+            /* Keep the active foreground window raised and focused on top of any
+             * background windows restored from Mobile/Pad mode. */
+            if (prev_focus != NULL && prev_focus->used && prev_focus->mapped &&
+                    (prev_focus->type == DESK_WIN_TYPE_NORMAL ||
+                     prev_focus->type == DESK_WIN_TYPE_DIALOG)) {
+                win_raise(prev_focus);
+                set_focus(prev_focus);
+            } else if (g_focus_win == NULL) {
+                focus_next();
+            }
+        }
+        update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
         damage_all();
+        return DESK_OK;
+    }
+    case DESK_REQ_WIN_SET_MIN_TARGET: {
+        if (!conn_is_shell(c))
+            return DESK_ERR_ACCESS;
+        if (plen < sizeof(desk_req_win_set_min_target_t))
+            return DESK_ERR_INVAL;
+        const desk_req_win_set_min_target_t* r = (const desk_req_win_set_min_target_t*)p;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL)
+            return DESK_ERR_NOSUCH;
+        if (r->rect.w > 0 && r->rect.h > 0) {
+            w->has_min_target = true;
+            w->min_target = r->rect;
+            if (w->state == DESK_WIN_STATE_MINIMIZED)
+                w->anim.genie_dst = r->rect;
+        } else {
+            w->has_min_target = false;
+            memset(&w->min_target, 0, sizeof(w->min_target));
+        }
         return DESK_OK;
     }
     case DESK_REQ_SET_DISPLAY_POWER: {
@@ -1038,7 +1107,13 @@ int32_t handle_request(conn_t* c, uint16_t type,
             } else if (w->mapped && w->pending_open_anim) {
                 w->pending_open_anim = false;
                 w->title_snap_key = 0;
-                desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                if (w->type == DESK_WIN_TYPE_NOTIFICATION &&
+                        strcmp(w->title, "virtual-keyboard") == 0) {
+                    int32_t from_ty = (g_h > w->y) ? (g_h - w->y) : (w->h + 20);
+                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, kernel_tic_ms(0));
+                } else {
+                    desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                }
                 damage_win(w);
             } else if (w->mapped && w->state != DESK_WIN_STATE_MINIMIZED &&
                     !win_is_fully_occluded(w)) {
@@ -1259,6 +1334,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
         if (show && !w->mapped) {
             bool was_min = (w->state == DESK_WIN_STATE_MINIMIZED);
             w->mapped = true;
+            w->mobile_minimized = false;
             if (was_min) {
                 w->state = w->prev_state;
                 if (w->state == DESK_WIN_STATE_MAXIMIZED)
@@ -1290,6 +1366,14 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 } else {
                     w->pending_open_anim = true;
                 }
+            } else if (w->type == DESK_WIN_TYPE_NOTIFICATION &&
+                    strcmp(w->title, "virtual-keyboard") == 0) {
+                if (w->has_committed) {
+                    int32_t from_ty = (g_h > w->y) ? (g_h - w->y) : (w->h + 20);
+                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, kernel_tic_ms(0));
+                } else {
+                    w->pending_open_anim = true;
+                }
             }
             if (was_min)
                 update_window_lifecycles(DESK_LIFECYCLE_REASON_FOCUS);
@@ -1310,6 +1394,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             if (g_focus_win == w) {
                 w->focused = false;
                 release_lock_grab(w);
+                ime_notify_inactive(w->id);
                 win_send_simple(w, DESK_EVT_WIN_FOCUS_OUT, 0);
                 g_focus_win = NULL;
                 win_info_changed(w);
@@ -2083,18 +2168,23 @@ int32_t handle_request(conn_t* c, uint16_t type,
         if (r->active && g_focus_win != w)
             return DESK_ERR_STATE;
         g_ime_win_id = r->active ? w->id : (g_ime_win_id == w->id ? 0 : g_ime_win_id);
+        g_ime_purpose = r->active ? r->purpose : DESK_INPUT_PURPOSE_TEXT;
+        desk_evt_text_input_state_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.win_id = w->id;
+        ev.active = r->active ? 1u : 0u;
+        ev.purpose = r->purpose;
+        ev.flags = (r->flags & 0xFFFFu) | ime_hw_kbd_flags();
+        ev.cursor_x = w->x + r->cursor_x;
+        ev.cursor_y = w->y + r->cursor_y;
+        ev.cursor_w = r->cursor_w;
+        ev.cursor_h = r->cursor_h;
+        if (r->active)
+            g_ime_last_ev = ev;
+        else if (g_ime_win_id == 0)
+            memset(&g_ime_last_ev, 0, sizeof(g_ime_last_ev));
         conn_t* ime = find_ime_conn();
         if (ime != NULL) {
-            desk_evt_text_input_state_t ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.win_id = w->id;
-            ev.active = r->active ? 1u : 0u;
-            ev.purpose = r->purpose;
-            ev.flags = r->flags;
-            ev.cursor_x = w->x + r->cursor_x;
-            ev.cursor_y = w->y + r->cursor_y;
-            ev.cursor_w = r->cursor_w;
-            ev.cursor_h = r->cursor_h;
             conn_push_event(ime, DESK_EVT_TEXT_INPUT_STATE, &ev, sizeof(ev), 0);
         }
         return DESK_OK;
@@ -2145,6 +2235,17 @@ int32_t handle_request(conn_t* c, uint16_t type,
             memcpy(pe.text, r->text, r->len);
         conn_push_event(target->conn, DESK_EVT_IME_PREEDIT, &pe, sizeof(pe),
                 DESK_EVT_FLAG_SYNTHETIC);
+        return DESK_OK;
+    }
+    case DESK_REQ_IME_SET_ACTIVE: {
+        if (!conn_can(c, DESK_CAP_IME))
+            return DESK_ERR_NOTSUP;
+        if ((c->conn_flags & DESK_CONN_FLAG_IME) == 0 && !conn_is_shell(c))
+            return DESK_ERR_ACCESS;
+        if (plen < sizeof(desk_req_ime_set_active_t))
+            return DESK_ERR_INVAL;
+        const desk_req_ime_set_active_t* r = (const desk_req_ime_set_active_t*)p;
+        g_ime_active = (r->active != 0u);
         return DESK_OK;
     }
     case DESK_REQ_WIN_ACK_CONFIGURE: {
@@ -2320,39 +2421,66 @@ int32_t handle_request(conn_t* c, uint16_t type,
         const desk_req_capture_frame_t* r = (const desk_req_capture_frame_t*)p;
         if (r->display_index != 0)
             return DESK_ERR_NOSUCH;
+
+        int32_t target_win_id = r->target_win_id;
+        uint32_t max_w = r->max_w;
+        uint32_t max_h = r->max_h;
+
+        bool fb_locked = false;
+        if (target_win_id <= 0) {
+            /* Acquire g_fb_lock OUTSIDE g_lock (matching compositor lock order
+             * in deskd.c) so full-screen capture never reads g_fb.px mid-compose
+             * while compose_damage() paints back-to-front off-lock. */
+            pthread_mutex_unlock(&g_lock);
+            pthread_mutex_lock(&g_fb_lock);
+            pthread_mutex_lock(&g_lock);
+            fb_locked = true;
+            if (!c->used) {
+                pthread_mutex_unlock(&g_fb_lock);
+                return DESK_ERR_STATE;
+            }
+        }
+
+        int32_t cap_rc = DESK_OK;
         const uint32_t* src_px = NULL;
         uint32_t src_w = 0, src_h = 0, src_stride_px = 0;
         uint32_t src_fmt = DESK_FORMAT_XRGB8888;
-        if (r->target_win_id <= 0) {
+        if (target_win_id <= 0) {
             src_px = g_fb.px;
             src_w = (uint32_t)g_w;
             src_h = (uint32_t)g_h;
             src_stride_px = (uint32_t)g_fb.stride_px;
         } else {
-            win_t* w = find_win(r->target_win_id);
-            if (w == NULL || !w->used)
-                return DESK_ERR_NOSUCH;
+            win_t* w = find_win(target_win_id);
+            if (w == NULL || !w->used) {
+                cap_rc = DESK_ERR_NOSUCH;
+                goto capture_done;
+            }
             surface_t* s = find_surface(w->surface_id);
-            if (s == NULL || s->format == DESK_FORMAT_NV12)
-                return DESK_ERR_NOSUCH;
+            if (s == NULL || s->format == DESK_FORMAT_NV12) {
+                cap_rc = DESK_ERR_NOSUCH;
+                goto capture_done;
+            }
             src_px = surface_front_pixels(s);
             src_w = s->w;
             src_h = s->h;
             src_stride_px = s->stride / 4u;
             src_fmt = s->format;
         }
-        if (src_px == NULL || src_w == 0 || src_h == 0)
-            return DESK_ERR_STATE;
+        if (src_px == NULL || src_w == 0 || src_h == 0) {
+            cap_rc = DESK_ERR_STATE;
+            goto capture_done;
+        }
 
         uint32_t dst_w = src_w, dst_h = src_h;
-        if (r->max_w > 0 && dst_w > r->max_w) {
-            dst_h = (uint32_t)(((uint64_t)dst_h * r->max_w) / dst_w);
-            dst_w = r->max_w;
+        if (max_w > 0 && dst_w > max_w) {
+            dst_h = (uint32_t)(((uint64_t)dst_h * max_w) / dst_w);
+            dst_w = max_w;
             if (dst_h == 0) dst_h = 1;
         }
-        if (r->max_h > 0 && dst_h > r->max_h) {
-            dst_w = (uint32_t)(((uint64_t)dst_w * r->max_h) / dst_h);
-            dst_h = r->max_h;
+        if (max_h > 0 && dst_h > max_h) {
+            dst_w = (uint32_t)(((uint64_t)dst_w * max_h) / dst_h);
+            dst_h = max_h;
             if (dst_w == 0) dst_w = 1;
         }
         uint32_t bytes = dst_w * dst_h * 4u;
@@ -2365,12 +2493,15 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 c->cap_shm_bytes = 0;
             }
             int32_t sid = shm_alloc(bytes);
-            if (sid <= 0)
-                return DESK_ERR_NOMEM;
+            if (sid <= 0) {
+                cap_rc = DESK_ERR_NOMEM;
+                goto capture_done;
+            }
             uint32_t* ptr = (uint32_t*)shmat(sid, 0, 0);
             if (ptr == NULL || ptr == (void*)-1) {
                 shm_free(sid, NULL);
-                return DESK_ERR_NOMEM;
+                cap_rc = DESK_ERR_NOMEM;
+                goto capture_done;
             }
             c->cap_shm_id = sid;
             c->cap_shm_px = ptr;
@@ -2407,7 +2538,11 @@ int32_t handle_request(conn_t* c, uint16_t type,
         out->stride = dst_w * 4u;
         out->format = src_fmt;
         *rep_len = sizeof(*out);
-        return DESK_OK;
+
+capture_done:
+        if (fb_locked)
+            pthread_mutex_unlock(&g_fb_lock);
+        return cap_rc;
     }
     case DESK_REQ_NOTIFY:
     case DESK_REQ_MENU_SET:

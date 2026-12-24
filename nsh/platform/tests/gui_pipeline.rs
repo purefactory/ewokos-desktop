@@ -2259,9 +2259,60 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
     host.handle("ewok.window.selfId", |call| call.resolve(json!({ "winId": 10 })));
     host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
     host.handle("ewok.settings.broadcast", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.net.info", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "available": true,
+            "connected": true,
+            "kind": "ethernet",
+            "interface": "/dev/net0",
+            "linkDev": "/dev/eth0",
+            "ip": "192.168.31.88",
+            "netmask": "255.255.255.0",
+            "gateway": "192.168.31.1",
+            "broadcast": "192.168.31.255",
+            "mac": "52:54:00:12:34:56",
+            "interfaces": []
+        }));
+    });
+    host.handle("ewok.wifi.state", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "available": false,
+            "connected": false,
+            "state": "unavailable",
+            "ssid": "",
+            "reason": "No Wi-Fi hardware (/dev/wl0 not mounted)"
+        }));
+    });
+    host.handle("ewok.wifi.list", |call| {
+        call.resolve(json!({ "ok": true, "available": false, "networks": [] }));
+    });
+    host.handle("ewok.bt.state", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "available": false,
+            "powered": false,
+            "ready": false,
+            "scanning": false,
+            "deviceCount": 0,
+            "pending": 0,
+            "reason": "No Bluetooth adapter (/dev/bt0 not mounted)"
+        }));
+    });
+    host.handle("ewok.bt.devices", |call| {
+        call.resolve(json!({ "ok": true, "available": false, "devices": [] }));
+    });
 
-    let mut caps = nsh_core::access::Capabilities::all();
-    caps.host = vec!["ewok.*".into()];
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/settings/nsh.json"))
+        .expect("read apps/settings/nsh.json");
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse apps/settings/nsh.json");
+    let (caps, dropped) = nsh_core::access::Capabilities::from_json_lenient(
+        manifest_json.get("capabilities").expect("capabilities block"),
+    )
+    .expect("parse settings capabilities");
+    assert!(dropped.is_empty(), "settings capabilities must have no dropped keys: {dropped:?}");
     let policy = nsh_engine::Policy {
         harden: false,
         declared: Some(caps),
@@ -2338,9 +2389,9 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
     };
     let wifi_texts = all_texts(&frame_wifi);
     assert!(
-        wifi_texts.iter().any(|s| s.contains("EwokNet-5G"))
+        wifi_texts.iter().any(|s| s.contains("192.168.31.88"))
             && wifi_texts.iter().any(|s| s.contains("NETWORK DETAILS")),
-        "tapping Wi-Fi must push Wi-Fi detail view; got {wifi_texts:?}"
+        "tapping Wi-Fi must push live network detail view; got {wifi_texts:?}"
     );
 
     // 3. Tap back button ("Settings" in top nav bar) -> pop back to root list.
@@ -3446,11 +3497,88 @@ fn terminal_app_mounts_spawns_writes_reads_and_routes_keys() {
         "overlay scrollbar must remain hidden by default at rest"
     );
 
+    // Verify resizing / maximizing the terminal keeps the top prompt anchored
+    // at the top IMMEDIATELY (even before the 80ms RESIZE_SETTLE timer fires),
+    // preventing the bottom-aligned row list from dropping text downward.
+    control.set_root_size(win_root, Size::new(Points(1376.0), Points(972.0)), EdgeInsets::default());
+    pump_with_actions(&tree, &control, &mut engine);
+    let max_frame = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (1376.0, 972.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let max_prompt_y = max_frame
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            nsh_platform_ewokos::DrawCmd::Text { y, text, .. }
+                if text.contains("ewok@EwokOS") =>
+            {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .expect("Apple prompt text op should remain painted immediately on maximize");
+    assert!(
+        max_prompt_y <= 46,
+        "maximized terminal prompt must stay anchored at top before RESIZE_SETTLE (<= 46px), got y={max_prompt_y}"
+    );
+    // And restoring back to normal size must also keep the top prompt visible
+    // at the top rather than blanking out during RESIZE_SETTLE.
+    control.set_root_size(win_root, Size::new(Points(860.0), Points(540.0)), EdgeInsets::default());
+    pump_with_actions(&tree, &control, &mut engine);
+    let restore_frame = {
+        let t = tree.lock().unwrap();
+        paint_root(
+            &t,
+            win_root,
+            (860.0, 540.0),
+            false,
+            &text_engine,
+            None,
+            &mut src_cache,
+            &mut images,
+        )
+    };
+    let restore_prompt_y = restore_frame
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            nsh_platform_ewokos::DrawCmd::Text { y, text, .. }
+                if text.contains("ewok@EwokOS") =>
+            {
+                Some(*y)
+            }
+            _ => None,
+        })
+        .expect("Apple prompt text op should remain visible immediately on restore");
+    assert!(
+        restore_prompt_y <= 46,
+        "restored terminal prompt must stay anchored at top before RESIZE_SETTLE (<= 46px), got y={restore_prompt_y}"
+    );
+
+    // Terminal intentionally stays unfocused on initial launch so opening it
+    // never pops up the virtual keyboard; click the viewport first to focus it.
+    let mut input = InputController::new();
+    input.set_root(win_root);
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, 200, 120, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, 200, 120, 1, WireModifiers::default());
+    }
+    pump_with_actions(&tree, &control, &mut engine);
+
     // Now test keyboard input routing mirroring `deskd`'s exact split stream:
     // KEY_PRESS (text = None) + TEXT_INPUT (code = "", text = Some(ch)) for printable chars,
     // plus special keys (Backspace, Enter, ArrowUp, Ctrl+C).
-    let mut input = InputController::new();
-    input.set_root(win_root);
     let mut send_event = |input: &mut InputController,
                           code: &str,
                           text: Option<&str>,
@@ -3562,9 +3690,9 @@ fn terminal_app_mounts_spawns_writes_reads_and_routes_keys() {
         "Tab 2 should display its own output, got: {tab2_text:?}"
     );
 
-    // Now switch BACK to Tab 1 (whose title updated to 'apps') and verify its
+    // Now switch BACK to Tab 1 (whose title updated to '/apps — shell') and verify its
     // full original session output is still rendered intact!
-    click_label(&mut input, &frame_tab2, "apps", &mut engine);
+    click_label(&mut input, &frame_tab2, "/apps — shell", &mut engine);
     let frame_back_tab1 = {
         let t = tree.lock().unwrap();
         paint_root(

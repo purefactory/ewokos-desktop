@@ -87,6 +87,71 @@ void theme_apply_tokens(void) {
     if (g_th.tl_hit < g_th.tl_d + 4) g_th.tl_hit = g_th.tl_d + 4;
     g_th.tl_hover_pct = dui_theme_px(T_TOK_TRAFFIC_HOVER_PCT);
     g_th.tl_glyph_alpha_disabled = dui_theme_px(T_TOK_TRAFFIC_GLYPH_DISABLED_ALPHA);
+    const char* mono_s = dui_theme_str(T_TOK_TRAFFIC_MONO, "false");
+    g_th.tl_mono = (mono_s != NULL && (strcmp(mono_s, "true") == 0 || strcmp(mono_s, "1") == 0)) ||
+                   (((g_th.tl_close >> 8) & 0xFFu) > ((g_th.tl_close >> 16) & 0xFFu) + 40u);
+
+    /* v2 parameterized window chrome layout & button style */
+    const char* side_s = dui_theme_str(T_TOK_WIN_BTN_SIDE, "left");
+    g_th.btn_side = (side_s != NULL && strcmp(side_s, "right") == 0) ? 1u : 0u;
+    const char* style_s = dui_theme_str(T_TOK_WIN_BTN_STYLE, "traffic-light");
+    if (style_s != NULL && strcmp(style_s, "caption") == 0)
+        g_th.btn_style = 1u;
+    else if (style_s != NULL && strcmp(style_s, "pill") == 0)
+        g_th.btn_style = 2u;
+    else
+        g_th.btn_style = 0u;
+    const char* align_s = dui_theme_str(T_TOK_WIN_TITLE_ALIGN, "center");
+    g_th.title_align = (align_s != NULL && strcmp(align_s, "left") == 0) ? 1u : 0u;
+
+    /* Parse comma-separated button order; always guarantee HIT_CLOSE is present. */
+    g_th.btn_order[0] = (g_th.btn_side == 1u) ? HIT_MINIMIZE : HIT_CLOSE;
+    g_th.btn_order[1] = (g_th.btn_side == 1u) ? HIT_MAXIMIZE : HIT_MINIMIZE;
+    g_th.btn_order[2] = (g_th.btn_side == 1u) ? HIT_CLOSE    : HIT_MAXIMIZE;
+    const char* ord_s = dui_theme_str(T_TOK_WIN_BTN_ORDER, "");
+    if (ord_s != NULL && ord_s[0] != 0) {
+        int parsed[3] = { 0, 0, 0 };
+        int np = 0;
+        bool has_close = false, has_min = false, has_max = false;
+        const char* q = ord_s;
+        while (*q != 0 && np < 3) {
+            while (*q == ' ' || *q == ',') q++;
+            if (strncmp(q, "close", 5) == 0 && !has_close) {
+                parsed[np++] = HIT_CLOSE; has_close = true; q += 5;
+            } else if (strncmp(q, "minimize", 8) == 0 && !has_min) {
+                parsed[np++] = HIT_MINIMIZE; has_min = true; q += 8;
+            } else if (strncmp(q, "maximize", 8) == 0 && !has_max) {
+                parsed[np++] = HIT_MAXIMIZE; has_max = true; q += 8;
+            } else {
+                while (*q != 0 && *q != ',') q++;
+            }
+        }
+        if (np == 3 && has_close && has_min && has_max) {
+            g_th.btn_order[0] = parsed[0];
+            g_th.btn_order[1] = parsed[1];
+            g_th.btn_order[2] = parsed[2];
+        }
+    }
+    int32_t bw_raw = dui_theme_px(T_TOK_WIN_BTN_W);
+    int32_t bh_raw = dui_theme_px(T_TOK_WIN_BTN_H);
+    g_th.btn_w = (bw_raw > 0) ? scale_tok_px(bw_raw) : g_th.tl_hit;
+    g_th.btn_h = (bh_raw > 0) ? scale_tok_px(bh_raw) : g_th.title_h;
+    if (g_th.btn_style == 1u) {
+        if (g_th.btn_w < scale_tok_px(48)) g_th.btn_w = scale_tok_px(48);
+        if (g_th.btn_h > g_th.title_h) g_th.btn_h = g_th.title_h;
+        if (g_th.btn_h < scale_tok_px(32)) g_th.btn_h = g_th.title_h;
+    } else if (g_th.btn_style == 2u) {
+        if (g_th.btn_w < scale_tok_px(32)) g_th.btn_w = scale_tok_px(32);
+        if (g_th.btn_h < scale_tok_px(28)) g_th.btn_h = scale_tok_px(28);
+        if (g_th.btn_h > g_th.title_h - 4) g_th.btn_h = g_th.title_h - 4;
+    }
+    g_th.btn_fg = dui_theme_color(T_TOK_WIN_BTN_FG);
+    g_th.btn_fg_inactive = dui_theme_color(T_TOK_WIN_BTN_FG_INACTIVE);
+    g_th.btn_hover_bg = dui_theme_color(T_TOK_WIN_BTN_HOVER_BG);
+    g_th.btn_pressed_bg = dui_theme_color(T_TOK_WIN_BTN_PRESSED_BG);
+    g_th.btn_close_hover_bg = dui_theme_color(T_TOK_WIN_BTN_CLOSE_HOVER_BG);
+    g_th.btn_close_hover_fg = dui_theme_color(T_TOK_WIN_BTN_CLOSE_HOVER_FG);
+
     g_th.title_font_px = scale_tok_px(dui_theme_px(T_TOK_TEXT_TITLE_PX));
     if (g_th.title_font_px < DUI_FONT_MIN_PX) g_th.title_font_px = DUI_FONT_MIN_PX;
     const char* tf = dui_theme_str(T_TOK_FONT_UI, "title");
@@ -256,6 +321,8 @@ void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
 desk_rotation_t g_rotation = DESK_ROTATE_0;
 /* g_scale is declared above theme_apply_tokens() */
 bool g_has_touch = false;
+bool g_has_hw_keyboard = false;
+bool g_hw_keyboard_active = false;
 desk_shape_t g_shape;
 bool g_shape_nonrect;
 desk_rect_t g_safe;
@@ -330,8 +397,11 @@ static conn_t* find_conn(int fd, int from_pid) {
 
 static void teardown_conn(conn_t* c) {
     bool need_focus = false;
-    if (g_ime_conn == c)
+    if (g_ime_conn == c) {
         g_ime_conn = NULL;
+        g_ime_active = false;
+        g_ime_purpose = DESK_INPUT_PURPOSE_TEXT;
+    }
     if (g_dnd_active && g_dnd_src_conn == c)
         dnd_cancel();
     for (int i = 0; i < DESK_MAX_KEY_GRABS; i++) {

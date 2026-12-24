@@ -7,9 +7,12 @@
 import { host, signal } from "nsh";
 import {
   DEFAULT_THEME_PREFS,
+  fetchResolvedTheme,
+  getResolvedTheme,
   GLASS_TINTS,
   type GlassStyle,
   type GlassTintId,
+  type ResolvedTheme,
   resolveTokens,
   type ThemeTokens,
 } from "./theme";
@@ -148,13 +151,16 @@ export const shellInsets = signal<InsetsInfo>({
 });
 
 let cachedPrefsRef: ShellPrefs | null = null;
+let cachedResolvedRef: ResolvedTheme | null = null;
 let cachedTokens: ThemeTokens | null = null;
 
 export const shellTokens = (): ThemeTokens => {
   const p = shellPrefs();
-  if (p !== cachedPrefsRef || cachedTokens === null) {
+  const resolved = getResolvedTheme();
+  if (p !== cachedPrefsRef || resolved !== cachedResolvedRef || cachedTokens === null) {
     cachedPrefsRef = p;
-    cachedTokens = resolveTokens(p);
+    cachedResolvedRef = resolved;
+    cachedTokens = resolveTokens(p, resolved);
   }
   return cachedTokens;
 };
@@ -208,6 +214,9 @@ export function mergeShellPrefs(raw: Partial<ShellPrefs> | null | undefined): Sh
       typeof raw.bluetoothEnabled === "boolean" ? raw.bluetoothEnabled : cur.bluetoothEnabled,
   };
   shellPrefs.set(next);
+  if (next.theme !== cur.theme || !getResolvedTheme()) {
+    void fetchResolvedTheme(next.theme);
+  }
   return next;
 }
 
@@ -274,6 +283,7 @@ export function connectShell(opts?: {
     }
     if (!bootstrapped) {
       bootstrapped = true;
+      void fetchResolvedTheme(shellPrefs().theme);
       void refreshShellWindows();
       const ff =
         typeof opts?.formFactor === "function"
@@ -289,6 +299,14 @@ export function connectShell(opts?: {
   });
   host.on("ewok.settings.changed", (data) => {
     mergeShellPrefs(data as Partial<ShellPrefs>);
+  });
+  host.on("ewok.theme.changed", (data) => {
+    const raw = (data ?? {}) as { theme?: string };
+    if (typeof raw.theme === "string" && raw.theme) {
+      mergeShellPrefs({ theme: raw.theme });
+    } else {
+      void fetchResolvedTheme(shellPrefs().theme);
+    }
   });
   host.on("ewok.insets.changed", (data) => {
     shellInsets.set(data as InsetsInfo);
@@ -383,6 +401,9 @@ export function launchApp(app: AppEntry): Promise<void> {
         w.app.toLowerCase() === app.id.toLowerCase(),
     );
     if (existing) {
+      if (existing.state === "minimized") {
+        return shellWm.restore(existing.id).then(() => shellWm.activate(existing.id));
+      }
       return shellWm.activate(existing.id).then(() => {});
     }
   }

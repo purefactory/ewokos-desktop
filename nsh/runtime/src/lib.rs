@@ -14,14 +14,22 @@ pub mod app_host;
 pub mod desk_ffi;
 /// Deep background process hibernation (state snapshot + tombstone store).
 pub mod hibernate;
+/// Standard OS multi-language Input Source & IME framework.
+pub mod ime;
 /// Direct-to-shm `PaintedFrame` renderer via `libdui`.
 pub mod renderer;
 /// In-process `ewok.*` system services (`fs`, `wm`, `display`, `window`, `sys.launch`).
 pub mod services;
+/// Non-blocking HTTP/1.1 Server-Sent Events (`text/event-stream`) client.
+pub mod sse_client;
 /// Live `deskd` window and shared-memory surface lifecycle manager.
 pub mod surface_mgr;
+/// Unified theme registry, validator, and single-source-of-truth resolver.
+pub mod theme_registry;
 /// Native multi-file `.tsx`/`.ts` compiler (`oxc`) + manifest & cache loader.
 pub mod tsx_loader;
+/// Lightweight non-blocking RFC 6455 WebSocket client over EwokOS `libsocket`.
+pub mod ws_client;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::{Arc, Mutex};

@@ -46,6 +46,8 @@ pub mod evt {
     pub const KEY_RELEASE: u16 = 0x8021;
     /// UTF-8 text input from layout/IME.
     pub const TEXT_INPUT: u16 = 0x8022;
+    /// IME uncommitted composition preedit text.
+    pub const IME_PREEDIT: u16 = 0x8023;
 
     /// Multi-touch contact pressed.
     pub const TOUCH_DOWN: u16 = 0x8024;
@@ -57,6 +59,12 @@ pub mod evt {
     pub const TOUCH_CANCEL: u16 = 0x8027;
     /// Recognised touch gesture (phased in v1.3).
     pub const GESTURE: u16 = 0x8028;
+    /// Grabbed global hotkey event (`DESK_EVT_GLOBAL_KEY`).
+    pub const GLOBAL_KEY: u16 = 0x8029;
+    /// App text-input cursor/purpose state (`DESK_EVT_TEXT_INPUT_STATE`).
+    pub const TEXT_INPUT_STATE: u16 = 0x802A;
+    /// Physical key intercepted for active IME (`DESK_EVT_IME_KEY`).
+    pub const IME_KEY: u16 = 0x802B;
 }
 
 /// Desk connection HELLO role flags (`libs/protocol/include/desk/protocol.h`).
@@ -94,14 +102,14 @@ pub mod wm_policy {
     /// Fullscreen kiosk mode.
     pub const KIOSK: u32 = 2;
 
-    /// Strip server-side titlebar decorations.
-    pub const FLAG_STRIP_DECORATIONS: u32 = 1 << 0;
-    /// Suppress implicit desktop menubar reservation.
-    pub const FLAG_NO_IMPLICIT_MENUBAR: u32 = 1 << 1;
-    /// Auto-maximize normal windows to fill work area.
-    pub const FLAG_AUTO_MAXIMIZE: u32 = 1 << 2;
-    /// Honor explicit minimize animation target rect.
-    pub const FLAG_HAS_MIN_TARGET: u32 = 1 << 3;
+    /// Suppress implicit desktop menubar reservation (`DESK_WM_POLICY_FLAG_NO_IMPLICIT_MENUBAR`).
+    pub const FLAG_NO_IMPLICIT_MENUBAR: u32 = 1 << 0;
+    /// Honor explicit minimize animation target rect (`DESK_WM_POLICY_FLAG_HAS_MIN_TARGET`).
+    pub const FLAG_HAS_MIN_TARGET: u32 = 1 << 1;
+    /// Strip server-side titlebar decorations (`DESK_WM_POLICY_FLAG_HIDE_DECORATIONS`).
+    pub const FLAG_STRIP_DECORATIONS: u32 = 1 << 2;
+    /// Auto-maximize normal windows to fill work area (`DESK_WM_POLICY_FLAG_AUTO_MAXIMIZE`).
+    pub const FLAG_AUTO_MAXIMIZE: u32 = 1 << 3;
 }
 
 /// Desk Protocol v1.3 gesture kinds & phases (`libs/protocol/include/desk/input.h`).
@@ -514,6 +522,14 @@ unsafe extern "C" {
         min_w: i32,
         min_h: i32,
     ) -> i32;
+    fn ewok_desk_win_set_min_target(
+        conn: *mut c_void,
+        win_id: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> i32;
     fn ewok_desk_gesture_grab(
         conn: *mut c_void,
         kind: u32,
@@ -533,6 +549,32 @@ unsafe extern "C" {
         win_id: i32,
         utf8: *const u8,
         len: u32,
+    ) -> i32;
+    fn ewok_desk_ime_preedit(
+        conn: *mut c_void,
+        win_id: i32,
+        utf8: *const u8,
+        len: u32,
+        cursor_begin: i32,
+        cursor_end: i32,
+    ) -> i32;
+    fn ewok_desk_ime_set_active(conn: *mut c_void, active: u32, flags: u32) -> i32;
+    fn ewok_desk_text_input_state(
+        conn: *mut c_void,
+        win_id: i32,
+        active: u32,
+        purpose: u32,
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+    ) -> i32;
+    fn ewok_desk_key_grab(
+        conn: *mut c_void,
+        keycode: u32,
+        modifiers: u32,
+        enable: u32,
+        grab_id: u32,
     ) -> i32;
     fn ewok_desk_query_gpu(conn: *mut c_void, out: *mut EwokGpuInfo) -> i32;
 
@@ -819,6 +861,31 @@ unsafe extern "C" {
         cw: i32,
         ch: i32,
     );
+    fn ewok_dev_exists(dev_path: *const c_char) -> i32;
+    fn ewok_dev_cmd(dev_path: *const c_char, cmd: *const c_char, out: *mut u8, cap: u32) -> i32;
+    fn ewok_net_tcp_probe(
+        host: *const c_char,
+        port: u16,
+        timeout_ms: i32,
+        out_rtt_ms: *mut i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ewok_net_http_request(
+        host: *const c_char,
+        port: u16,
+        method: *const c_char,
+        path: *const c_char,
+        req_body: *const u8,
+        req_body_len: u32,
+        timeout_ms: i32,
+        out: *mut u8,
+        out_cap: u32,
+    ) -> i32;
+    fn ewok_tcp_connect(host: *const c_char, port: u16, timeout_ms: i32) -> i32;
+    fn ewok_tcp_set_nonblock(fd: i32, enable: i32) -> i32;
+    fn ewok_tcp_send(fd: i32, data: *const u8, len: u32) -> i32;
+    fn ewok_tcp_recv(fd: i32, out: *mut u8, cap: u32) -> i32;
+    fn ewok_tcp_close(fd: i32);
 }
 
 /// Logs a line to EwokOS serial `klog`.
@@ -1064,6 +1131,11 @@ impl DeskConn {
         unsafe { ewok_desk_set_wm_policy(self.raw, mode, flags, min_x, min_y, min_w, min_h) }
     }
 
+    /// Sets per-window Genie minimize/restore target rect (Shell only).
+    pub fn win_set_min_target(&self, win_id: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+        unsafe { ewok_desk_win_set_min_target(self.raw, win_id, x, y, w, h) }
+    }
+
     /// Grabs a system-wide touch gesture (Shell only). Returns `Some(grab_id)` on success.
     pub fn gesture_grab(&self, kind: u32, fingers: u32) -> Option<u32> {
         let mut gid = 0u32;
@@ -1116,6 +1188,69 @@ impl DeskConn {
             offset = end;
         }
         last_rc
+    }
+
+    /// Sends uncommitted IME preedit text to `win_id` (or focused window when `win_id <= 0`).
+    pub fn ime_preedit(
+        &self,
+        win_id: i32,
+        text: &str,
+        cursor_begin: usize,
+        cursor_end: usize,
+    ) -> i32 {
+        let mut end = text.len().min(64);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = &text.as_bytes()[..end];
+        let cb = cursor_begin.min(end) as i32;
+        let ce = cursor_end.min(end) as i32;
+        unsafe {
+            ewok_desk_ime_preedit(self.raw, win_id, slice.as_ptr(), slice.len() as u32, cb, ce)
+        }
+    }
+
+    /// Enables or disables physical keyboard interception into `DESK_EVT_IME_KEY`.
+    pub fn ime_set_active(&self, active: bool, flags: u32) -> i32 {
+        unsafe { ewok_desk_ime_set_active(self.raw, if active { 1 } else { 0 }, flags) }
+    }
+
+    /// Reports the focused text field's active state, purpose, and window-local caret rect.
+    pub fn text_input_state(
+        &self,
+        win_id: i32,
+        active: bool,
+        purpose: u32,
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+    ) -> i32 {
+        unsafe {
+            ewok_desk_text_input_state(
+                self.raw,
+                win_id,
+                if active { 1 } else { 0 },
+                purpose,
+                cx,
+                cy,
+                cw,
+                ch,
+            )
+        }
+    }
+
+    /// Registers or unregisters a global hotkey grab on `deskd`.
+    pub fn key_grab(&self, keycode: u32, modifiers: u32, enable: bool, grab_id: u32) -> i32 {
+        unsafe {
+            ewok_desk_key_grab(
+                self.raw,
+                keycode,
+                modifiers,
+                if enable { 1 } else { 0 },
+                grab_id,
+            )
+        }
     }
 
     /// Queries Desk Protocol v1.1 GPU / G2D / Subsurface capabilities.
@@ -1863,4 +1998,137 @@ pub fn term_dev_path() -> String {
         return String::new();
     }
     String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+}
+
+// ---- Real EwokOS Devices (/dev/net0, /dev/wl0, /dev/bt0) & Sockets ---------
+
+/// Returns `true` if `dev_path` is currently mounted in EwokOS VFS.
+pub fn dev_exists(dev_path: &str) -> bool {
+    let Ok(cpath) = CString::new(dev_path) else {
+        return false;
+    };
+    unsafe { ewok_dev_exists(cpath.as_ptr()) != 0 }
+}
+
+/// Sends a `dev_cmd` control verb to a mounted EwokOS vdevice (e.g. `/dev/net0`,
+/// `/dev/wl0`, `/dev/bt0`) and returns its UTF-8 reply text.
+pub fn dev_cmd(dev_path: &str, cmd: &str) -> Result<String, i32> {
+    let cpath = CString::new(dev_path).map_err(|_| -1)?;
+    let ccmd = CString::new(cmd).map_err(|_| -1)?;
+    let mut buf = vec![0u8; 16_384];
+    let n = unsafe {
+        ewok_dev_cmd(
+            cpath.as_ptr(),
+            ccmd.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Performs a real TCP connect probe via EwokOS `libsocket` (`/dev/net0`),
+/// returning the measured round-trip handshake time in milliseconds.
+pub fn net_tcp_probe(host: &str, port: u16, timeout_ms: i32) -> Result<i32, i32> {
+    let chost = CString::new(host).map_err(|_| -1)?;
+    let mut rtt_ms: i32 = -1;
+    let rc = unsafe { ewok_net_tcp_probe(chost.as_ptr(), port, timeout_ms, &mut rtt_ms) };
+    if rc == 0 { Ok(rtt_ms) } else { Err(rc) }
+}
+
+/// Performs a real HTTP/1.0 request over EwokOS `libsocket` (`/dev/net0`),
+/// returning the raw response buffer (up to 512 KiB).
+pub fn net_http_request(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout_ms: i32,
+) -> Result<String, i32> {
+    let chost = CString::new(host).map_err(|_| -1)?;
+    let cmethod = CString::new(method).map_err(|_| -1)?;
+    let cpath = CString::new(path).map_err(|_| -1)?;
+    let (body_ptr, body_len) = match body {
+        Some(b) if !b.is_empty() => (b.as_ptr(), b.len() as u32),
+        _ => (std::ptr::null(), 0),
+    };
+    let mut buf = vec![0u8; 524_288];
+    let n = unsafe {
+        ewok_net_http_request(
+            chost.as_ptr(),
+            port,
+            cmethod.as_ptr(),
+            cpath.as_ptr(),
+            body_ptr,
+            body_len,
+            timeout_ms,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    if n < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Connects a raw TCP socket via EwokOS `libsocket` (`/dev/net0`).
+pub fn tcp_connect(host: &str, port: u16, timeout_ms: i32) -> Result<i32, i32> {
+    let chost = CString::new(host).map_err(|_| -1)?;
+    let fd = unsafe { ewok_tcp_connect(chost.as_ptr(), port, timeout_ms) };
+    if fd >= 0 { Ok(fd) } else { Err(fd) }
+}
+
+/// Toggles `O_NONBLOCK` on an open TCP socket fd.
+pub fn tcp_set_nonblock(fd: i32, enable: bool) -> i32 {
+    unsafe { ewok_tcp_set_nonblock(fd, if enable { 1 } else { 0 }) }
+}
+
+/// Sends all bytes on a TCP socket fd.
+pub fn tcp_send(fd: i32, data: &[u8]) -> Result<usize, i32> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let rc = unsafe { ewok_tcp_send(fd, data.as_ptr(), data.len() as u32) };
+    if rc >= 0 { Ok(rc as usize) } else { Err(rc) }
+}
+
+/// Outcome of a single TCP `recv` call.
+pub enum TcpRecv {
+    /// Received `usize` bytes into the caller's buffer.
+    Data(usize),
+    /// Non-blocking socket had no data ready (`EAGAIN` / `EWOULDBLOCK`).
+    WouldBlock,
+    /// Remote peer closed the connection gracefully.
+    Eof,
+    /// Socket read error code.
+    Err(i32),
+}
+
+/// Performs one `recv` call on a TCP socket fd.
+pub fn tcp_recv(fd: i32, out: &mut [u8]) -> TcpRecv {
+    if out.is_empty() {
+        return TcpRecv::Data(0);
+    }
+    let rc = unsafe { ewok_tcp_recv(fd, out.as_mut_ptr(), out.len() as u32) };
+    if rc > 0 {
+        TcpRecv::Data(rc as usize)
+    } else if rc == 0 {
+        TcpRecv::Eof
+    } else if rc == -2 {
+        TcpRecv::WouldBlock
+    } else {
+        TcpRecv::Err(rc)
+    }
+}
+
+/// Closes a TCP socket fd.
+pub fn tcp_close(fd: i32) {
+    unsafe { ewok_tcp_close(fd) };
 }

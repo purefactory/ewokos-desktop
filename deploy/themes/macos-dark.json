@@ -1,5 +1,10 @@
 {
   "name": "macos-dark",
+  "displayName": "Dark",
+  "subtitle": "Graphite",
+  "author": "EwokOS",
+  "version": "1.0.0",
+  "order": 10,
   "extends": "macos-light",
   "tokens": {
     "--color-accent": "#0A84FF",

@@ -9,10 +9,14 @@
 //    (tap any dot or scrub across the pill to jump pages smoothly)
 //  - Floating translucent bottom Dock with unified AppIconTile (EwokOS + native X apps)
 
-import { cleanup, effect, signal, Text, View } from "nsh";
+import { cleanup, effect, Image, signal, Text, View } from "nsh";
 import { AppIconTile } from "./shared/AppIcon";
 import { type AppEntry, shellApps, shellPrefs, shellTokens, shellWindows } from "./shared/shell";
 import { isPhotoWallpaper, wallpaperById } from "./shared/wallpapers";
+
+const WIN11_START_ICON = `data:image/svg+xml;utf8,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="9.2" height="9.2" rx="1.4" fill="#60CDFF"/><rect x="12.8" y="2" width="9.2" height="9.2" rx="1.4" fill="#47B5F8"/><rect x="2" y="12.8" width="9.2" height="9.2" rx="1.4" fill="#2A9DF4"/><rect x="12.8" y="12.8" width="9.2" height="9.2" rx="1.4" fill="#0078D4"/></svg>`,
+)}`;
 
 function formatHeroTime(d: Date): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -445,14 +449,31 @@ export function HomeScreen(props: HomeScreenProps) {
     );
 
   // ---- Theme & Wallpaper palette ----
+  const isFluent = () => shellTokens()["--ui-style"] === "fluent";
   const dockIsLight = () => {
     const ds = shellPrefs().dockStyle;
     if (ds === "light") return true;
     if (ds === "dark") return false;
     return shellTokens()["--is-light"];
   };
-  const dockBg = () => (dockIsLight() ? "rgba(255,255,255,0.38)" : "rgba(255,255,255,0.16)");
-  const dockBorder = () => (dockIsLight() ? "rgba(255,255,255,0.55)" : "rgba(255,255,255,0.24)");
+  const dockBg = () =>
+    isFluent()
+      ? dockIsLight()
+        ? "rgba(243,243,243,0.92)"
+        : "rgba(32,32,32,0.92)"
+      : dockIsLight()
+        ? "rgba(255,255,255,0.38)"
+        : "rgba(255,255,255,0.16)";
+  const dockBorder = () =>
+    isFluent()
+      ? dockIsLight()
+        ? "rgba(0,0,0,0.10)"
+        : "rgba(255,255,255,0.12)"
+      : dockIsLight()
+        ? "rgba(255,255,255,0.55)"
+        : "rgba(255,255,255,0.24)";
+  const tileRadius = () =>
+    isFluent() ? 10 : isPhonePortrait() && !isNarrowPhone() ? 18 : 16;
 
   const isPhoto = () => isPhotoWallpaper(shellPrefs().wallpaperPreset);
   const activeWallpaper = () => wallpaperById(shellPrefs().wallpaperPreset);
@@ -592,7 +613,7 @@ export function HomeScreen(props: HomeScreenProps) {
                           iconFile={app().iconFile}
                           accent={app().accent}
                           size={iconSize()}
-                          borderRadius={isPhonePortrait() && !isNarrowPhone() ? 18 : 16}
+                          borderRadius={tileRadius()}
                         />
                         <Text
                           numberOfLines={1}
@@ -606,10 +627,14 @@ export function HomeScreen(props: HomeScreenProps) {
                         </Text>
                         <View
                           style={{
-                            width: 5,
-                            height: 5,
-                            borderRadius: 3,
-                            backgroundColor: isRunning(app()) ? heroColor() : "rgba(0,0,0,0)",
+                            width: isFluent() ? 14 : 5,
+                            height: isFluent() ? 3 : 5,
+                            borderRadius: isFluent() ? 2 : 3,
+                            backgroundColor: isRunning(app())
+                              ? isFluent()
+                                ? shellTokens()["--color-accent"]
+                                : heroColor()
+                              : "rgba(0,0,0,0)",
                           }}
                         />
                       </View>
@@ -667,10 +692,10 @@ export function HomeScreen(props: HomeScreenProps) {
             paddingHorizontal: isNarrowPhone() ? 12 : 14,
             paddingVertical: isNarrowPhone() ? 7 : 8,
             marginBottom: isPhoneLandscape() ? 8 : 14,
-            borderRadius: 14,
-            backgroundColor: pillBg(),
+            borderRadius: isFluent() ? 6 : 14,
+            backgroundColor: isFluent() ? "rgba(32,32,32,0.78)" : pillBg(),
             borderWidth: 1,
-            borderColor: pillBorder(),
+            borderColor: isFluent() ? "rgba(255,255,255,0.12)" : pillBorder(),
           }}
         >
           <Each of={pages()}>
@@ -681,10 +706,19 @@ export function HomeScreen(props: HomeScreenProps) {
                 accessibilityLabel={`Go to page ${idx() + 1}`}
                 onPress={() => goToPage(idx(), true)}
                 style={{
-                  width: dotSize(),
-                  height: dotSize(),
-                  borderRadius: dotSize() / 2,
-                  backgroundColor: currentPage() === idx() ? dotActiveColor() : dotIdleColor(),
+                  width: isFluent()
+                    ? currentPage() === idx()
+                      ? 18
+                      : 6
+                    : dotSize(),
+                  height: isFluent() ? 5 : dotSize(),
+                  borderRadius: isFluent() ? 3 : dotSize() / 2,
+                  backgroundColor:
+                    currentPage() === idx()
+                      ? isFluent()
+                        ? shellTokens()["--color-accent"]
+                        : dotActiveColor()
+                      : dotIdleColor(),
                 }}
               />
             )}
@@ -692,21 +726,77 @@ export function HomeScreen(props: HomeScreenProps) {
         </View>
       </If>
 
-      {/* Floating Translucent iOS / iPadOS Dock (icons strictly vertically centered) */}
+      {/* Bottom Dock (iOS/iPadOS Floating Glass Dock OR Windows 11 Mica Touch Taskbar) */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: isNarrowPhone() ? 18 : isPhonePortrait() ? 24 : 26,
-          paddingHorizontal: isNarrowPhone() ? 20 : isPhonePortrait() ? 28 : 28,
-          paddingVertical: isPhoneLandscape() ? 11 : 14,
-          borderRadius: isPhonePortrait() && !isNarrowPhone() ? 32 : 28,
+          gap: isFluent()
+            ? isNarrowPhone()
+              ? 12
+              : 18
+            : isNarrowPhone()
+              ? 18
+              : isPhonePortrait()
+                ? 24
+                : 26,
+          paddingHorizontal: isFluent()
+            ? isNarrowPhone()
+              ? 14
+              : 20
+            : isNarrowPhone()
+              ? 20
+              : isPhonePortrait()
+                ? 28
+                : 28,
+          paddingVertical: isFluent()
+            ? isPhoneLandscape()
+              ? 8
+              : 11
+            : isPhoneLandscape()
+              ? 11
+              : 14,
+          borderRadius: isFluent()
+            ? 10
+            : isPhonePortrait() && !isNarrowPhone()
+              ? 32
+              : 28,
           backgroundColor: dockBg(),
           borderWidth: 1,
           borderColor: dockBorder(),
         }}
       >
+        <If when={isFluent()}>
+          <View
+            accessible={true}
+            role="button"
+            accessibilityLabel="Start — Switch App Pages"
+            hoverStyle={{ backgroundColor: "rgba(255,255,255,0.12)" }}
+            style={{
+              width: dockIconSize() - 6,
+              height: dockIconSize() - 6,
+              borderRadius: 8,
+              backgroundColor: "rgba(255,255,255,0.06)",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+            onPress={() => {
+              const total = pageCount();
+              if (total > 1) {
+                goToPage((currentPage() + 1) % total, true);
+              }
+            }}
+          >
+            <Image
+              src={WIN11_START_ICON}
+              style={{
+                width: Math.round((dockIconSize() - 6) * 0.56),
+                height: Math.round((dockIconSize() - 6) * 0.56),
+              }}
+            />
+          </View>
+        </If>
         <Each of={dockApps()}>
           {(app) => (
             <View
@@ -725,18 +815,18 @@ export function HomeScreen(props: HomeScreenProps) {
                 name={app().name}
                 iconFile={app().iconFile}
                 accent={app().accent}
-                size={dockIconSize()}
-                borderRadius={isPhonePortrait() && !isNarrowPhone() ? 18 : 16}
+                size={isFluent() ? dockIconSize() - 6 : dockIconSize()}
+                borderRadius={tileRadius()}
               />
               {() =>
                 isRunning(app()) ? (
                   <View
                     style={{
                       position: "absolute",
-                      bottom: -9,
-                      width: 5,
-                      height: 5,
-                      borderRadius: 3,
+                      bottom: isFluent() ? -7 : -9,
+                      width: isFluent() ? 16 : 5,
+                      height: isFluent() ? 3 : 5,
+                      borderRadius: isFluent() ? 2 : 3,
                       backgroundColor: shellTokens()["--color-accent"],
                     }}
                   />

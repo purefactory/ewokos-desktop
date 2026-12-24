@@ -147,9 +147,12 @@ uint64_t g_last_resize_cfg_ms;
 key_grab_t g_key_grabs[DESK_MAX_KEY_GRABS];
 gesture_grab_t g_gesture_grabs[DESK_MAX_GESTURE_GRABS];
 
-/* v1.0 IME / virtual keyboard routing */
+/* v1.0 / v1.3 IME / virtual keyboard routing */
 conn_t* g_ime_conn;
 int32_t g_ime_win_id;
+bool g_ime_active;
+uint32_t g_ime_purpose;
+desk_evt_text_input_state_t g_ime_last_ev;
 
 /* v1.0 drag-and-drop (DND) state */
 bool g_dnd_active;
@@ -777,10 +780,32 @@ conn_t* find_ime_conn(void) {
     return NULL;
 }
 
+uint32_t ime_hw_kbd_flags(void) {
+    uint32_t f = 0u;
+    if (g_has_hw_keyboard) f |= DESK_TEXT_INPUT_FLAG_HW_KBD_PRESENT;
+    if (g_hw_keyboard_active) f |= DESK_TEXT_INPUT_FLAG_HW_KBD_ACTIVE;
+    return f;
+}
+
+void ime_push_text_input_state(void) {
+    conn_t* ime = find_ime_conn();
+    if (ime == NULL)
+        return;
+    desk_evt_text_input_state_t ev = g_ime_last_ev;
+    ev.flags = (ev.flags & 0xFFFFu) | ime_hw_kbd_flags();
+    if (g_ime_win_id <= 0) {
+        ev.win_id = 0;
+        ev.active = 0;
+    }
+    conn_push_event(ime, DESK_EVT_TEXT_INPUT_STATE, &ev, sizeof(ev), 0);
+}
+
 void ime_notify_inactive(int32_t win_id) {
     if (g_ime_win_id != win_id || win_id <= 0)
         return;
     g_ime_win_id = 0;
+    g_ime_purpose = DESK_INPUT_PURPOSE_TEXT;
+    memset(&g_ime_last_ev, 0, sizeof(g_ime_last_ev));
     conn_t* ime = find_ime_conn();
     if (ime == NULL)
         return;
@@ -788,6 +813,7 @@ void ime_notify_inactive(int32_t win_id) {
     memset(&ev, 0, sizeof(ev));
     ev.win_id = win_id;
     ev.active = 0;
+    ev.flags = ime_hw_kbd_flags();
     conn_push_event(ime, DESK_EVT_TEXT_INPUT_STATE, &ev, sizeof(ev), 0);
 }
 
@@ -970,7 +996,9 @@ void win_start_genie_restore(win_t* w) {
     else {
         g_src.x = w->x; g_src.y = w->y; g_src.w = w->w; g_src.h = w->h;
     }
-    if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
+    if (w->has_min_target && w->min_target.w > 0 && w->min_target.h > 0)
+        g_dst = w->min_target;
+    else if (w->anim.genie_dst.w > 0 && w->anim.genie_dst.h > 0)
         g_dst = w->anim.genie_dst;
     else
         find_dock_genie_target(w, &g_dst);
@@ -997,6 +1025,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         uint32_t restored = w->prev_state;
         was_minimized = true;
         w->mapped = true;
+        w->mobile_minimized = false;
         if (req == DESK_WIN_STATE_NORMAL) {
             ns = restored;
         } else {
@@ -1031,6 +1060,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         }
         w->prev_state = old;
         w->state = DESK_WIN_STATE_MINIMIZED;
+        w->mobile_minimized = (g_wm_policy.mode != DESK_WM_POLICY_DESKTOP);
         w->mapped = false;          /* unmapped: no hit test / focus */
         w->pending_open_anim = false;
         w->pending_genie_in = false;
@@ -1038,6 +1068,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         if (had_focus) {
             w->focused = false;
             release_lock_grab(w);
+            ime_notify_inactive(w->id);
             win_send_simple(w, DESK_EVT_WIN_FOCUS_OUT, 0);
             g_focus_win = NULL;
         }
@@ -1178,31 +1209,81 @@ static uint32_t resize_edges_at(const win_t* w, int32_t x, int32_t y) {
     return edges;
 }
 
-/* Traffic lights (spec §1): left to right CLOSE, MINIMIZE, MAXIMIZE/GREEN.
- * d=12, pitch 20, left pad 14 from the outer (window) left edge, vertically
- * centred in the 38px titlebar. Hit boxes are 20x20 centred on each circle,
- * computed from the exact same centre as the drawing. */
+/* Window control buttons (v1 macOS traffic lights + v2 parameterized layout):
+ * respects g_th.btn_side (left/right), g_th.btn_order[3], and g_th.btn_style
+ * (0=traffic-light, 1=caption, 2=pill). Hit boxes and drawing share this exact
+ * geometry so clicks, hover, and pressed states always match pixel-for-pixel. */
 const int k_tl_parts[3] = { HIT_CLOSE, HIT_MINIMIZE, HIT_MAXIMIZE };
 
 void button_center(const win_t* w, int part, int32_t* cx, int32_t* cy) {
     int idx = 0;
-    for (int i = 0; i < 3; i++)
-        if (k_tl_parts[i] == part) idx = i;
+    for (int i = 0; i < 3; i++) {
+        if (g_th.btn_order[i] == part) {
+            idx = i;
+            break;
+        }
+    }
     int32_t ox = w->x - WIN_BORDER;
-    int32_t oy = w->y - WIN_BORDER - TITLE_H; /* outer top */
-    (void)oy;
+    int32_t ow = w->w + 2 * WIN_BORDER;
     int32_t title_y = w->y - TITLE_H;
-    *cx = ox + g_th.tl_pad + idx * g_th.tl_pitch;
     *cy = title_y + g_th.title_h / 2;
+
+    if (g_th.btn_style == 1u) {
+        /* Flush rectangular caption buttons (Windows 11 / Fluent style) */
+        int32_t bw = g_th.btn_w > 0 ? g_th.btn_w : scale_tok_px(76);
+        if (g_th.btn_side == 1u) {
+            *cx = ox + ow - (3 - idx) * bw + bw / 2;
+        } else {
+            *cx = ox + idx * bw + bw / 2;
+        }
+        return;
+    }
+
+    if (g_th.btn_style == 2u) {
+        /* Rounded pill buttons with modest inset & spacing */
+        int32_t bw = g_th.btn_w > 0 ? g_th.btn_w : scale_tok_px(44);
+        int32_t gap = scale_tok_px(8);
+        int32_t pad = scale_tok_px(12);
+        int32_t pitch = bw + gap;
+        if (g_th.btn_side == 1u) {
+            *cx = ox + ow - pad - (2 - idx) * pitch - bw / 2;
+        } else {
+            *cx = ox + pad + idx * pitch + bw / 2;
+        }
+        return;
+    }
+
+    /* Default: macOS circular traffic lights (left or right) */
+    if (g_th.btn_side == 1u) {
+        *cx = ox + ow - g_th.tl_pad - (2 - idx) * g_th.tl_pitch;
+    } else {
+        *cx = ox + g_th.tl_pad + idx * g_th.tl_pitch;
+    }
 }
 
 void button_rect(const win_t* w, int part, desk_rect_t* r) {
     int32_t cx, cy;
     button_center(w, part, &cx, &cy);
-    r->x = cx - g_th.tl_hit / 2;
-    r->y = cy - g_th.tl_hit / 2;
-    r->w = g_th.tl_hit;
-    r->h = g_th.tl_hit;
+    if (g_th.btn_style == 1u) {
+        int32_t bw = g_th.btn_w > 0 ? g_th.btn_w : scale_tok_px(76);
+        int32_t bh = g_th.btn_h > 0 && g_th.btn_h <= g_th.title_h ? g_th.btn_h : g_th.title_h;
+        r->x = cx - bw / 2;
+        r->y = (w->y - TITLE_H) + (g_th.title_h - bh) / 2;
+        r->w = bw;
+        r->h = bh;
+    } else if (g_th.btn_style == 2u) {
+        int32_t bw = g_th.btn_w > 0 ? g_th.btn_w : scale_tok_px(44);
+        int32_t bh = g_th.btn_h > 0 ? g_th.btn_h : scale_tok_px(32);
+        r->x = cx - bw / 2;
+        r->y = cy - bh / 2;
+        r->w = bw;
+        r->h = bh;
+    } else {
+        r->x = cx - g_th.tl_hit / 2;
+        r->y = cy - g_th.tl_hit / 2;
+        r->w = g_th.tl_hit;
+        r->h = g_th.tl_hit;
+    }
 }
 
 /* Point-in-rounded-rect for hit testing (integer pixels). Pixels outside the

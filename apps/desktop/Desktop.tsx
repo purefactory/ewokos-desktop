@@ -7,7 +7,7 @@ import { Window } from "nsh/desktop";
 import type { ShellConfig } from "./config";
 import { isPhotoWallpaper } from "./shared/wallpapers";
 import { type Display, display, prefs } from "./system";
-import { theme } from "./theme";
+import { resolveEffectiveWallpaper, shouldShowDesktopTitle, theme } from "./theme";
 
 export const DESKTOP_WINDOW = "desktop";
 
@@ -21,8 +21,9 @@ const BACKDROPS: Record<string, { bg: string; glow: string; text: string; subtle
 };
 
 export function Desktop(props: { display: Display; config: ShellConfig }) {
-  const isPhoto = () => isPhotoWallpaper(prefs().wallpaperPreset);
-  const bd = () => BACKDROPS[prefs().wallpaperPreset] ?? BACKDROPS["deep-space"];
+  const activeWp = () => resolveEffectiveWallpaper(prefs());
+  const isPhoto = () => isPhotoWallpaper(activeWp());
+  const bd = () => BACKDROPS[activeWp()] ?? BACKDROPS["deep-space"];
   const fg = () => (isPhoto() ? t.text : bd().text);
   const sub = () => (isPhoto() ? t.subtle : bd().subtle);
 
@@ -64,7 +65,7 @@ export function Desktop(props: { display: Display; config: ShellConfig }) {
           backgroundColor: isPhoto() ? "transparent" : bd().bg,
         }}
       >
-        <If when={prefs().showDesktopTitle}>
+        <If when={shouldShowDesktopTitle(prefs())}>
           <Text style={{ fontSize: t.title, fontWeight: "bold", color: fg() }}>
             {prefs().desktopTitle || props.config.desktop.title}
           </Text>

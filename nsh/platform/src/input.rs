@@ -1,7 +1,7 @@
 //! Pixel-accurate hit-testing, hover/press/focus state tracking, scrolling,
 //! and keyboard / `<TextInput>` handling for [`ViewTree`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nsh_core::{
     ContextMenuEvent, EventKind, EventPayload, KeyEvent, MouseButton, MouseEvent, NodeId,
@@ -18,6 +18,76 @@ use crate::{
     nsp::{KeyAction, PointerAction, WireModifiers},
     tree::{ViewNode, ViewTree},
 };
+
+/// Protocol unit for one full mouse wheel detent (`DESK_AXIS_UNIT` in `desk/input.h`).
+pub const DESK_AXIS_UNIT: f32 = 120.0;
+
+/// Canonical scale-independent scroll step per full wheel detent in logical points
+/// (~3 lines of body text / ~1.3 list rows, matching macOS desktop scroll cadence).
+pub const WHEEL_STEP_LOGICAL_PT: f32 = 54.0;
+
+/// Converts a protocol `DESK_EVT_POINTER_AXIS` value (in 1/120th-detent units)
+/// into surface physical pixels for the active HiDPI `ui_scale`.
+///
+/// Guarantees every display resolution and scale (`1.0x`, `1.5x`, `2.0x`, `3.0x`)
+/// scrolls the exact same number of logical points per wheel detent.
+pub fn wheel_axis_to_px(axis_value: i32, ui_scale: f32) -> i32 {
+    if axis_value == 0 {
+        return 0;
+    }
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let px = (axis_value as f32 / DESK_AXIS_UNIT) * WHEEL_STEP_LOGICAL_PT * scale;
+    let rounded = px.round() as i32;
+    if rounded == 0 {
+        axis_value.signum()
+    } else {
+        rounded
+    }
+}
+
+/// Target frame cadence for smooth wheel interpolation and drag inertia (~60 Hz).
+const SCROLL_ANIM_FRAME: Duration = Duration::from_millis(16);
+/// Exponential ease-out time constant for smooth wheel scrolling (seconds).
+const WHEEL_EASE_TAU_S: f32 = 0.055;
+/// Immediate first-frame fraction applied on wheel arrival so latency feels 0ms.
+const WHEEL_INITIAL_STEP_FRAC: f32 = 0.28;
+/// Exponential deceleration time constant for drag/touch inertial fling (seconds).
+const MOMENTUM_DECAY_TAU_S: f32 = 0.28;
+/// Minimum release velocity (logical pt/s) required to launch inertial coasting.
+const MOMENTUM_MIN_START_PT_S: f32 = 180.0;
+/// Stop velocity threshold (logical pt/s) for inertial coasting.
+const MOMENTUM_STOP_PT_S: f32 = 18.0;
+/// Maximum clamped fling velocity (logical pt/s) for predictable control.
+const MOMENTUM_MAX_VEL_PT_S: f32 = 3200.0;
+/// Maximum idle gap (ms) before finger/pointer release still counts as a fling.
+const MOMENTUM_STALE_MS: u128 = 85;
+
+/// Active scroll animation driven by `InputController::tick_scroll`.
+#[derive(Debug, Clone, Copy)]
+enum ScrollAnim {
+    /// Smoothly easing a `<Scroll>` node toward `target` (surface physical px).
+    Wheel {
+        root: NodeId,
+        node: NodeId,
+        horizontal: bool,
+        target: f32,
+        last_tick: Instant,
+    },
+    /// Inertial momentum coasting after a pointer/touch drag flick.
+    /// Velocity is stored in **logical pt/s** so fling distance is invariant
+    /// across `1.0x`, `1.5x`, `2.0x`, and `3.0x` displays.
+    Momentum {
+        root: NodeId,
+        node: NodeId,
+        horizontal: bool,
+        vel_pt_s: f32,
+        last_tick: Instant,
+    },
+}
 
 /// Discrete touch contact transitions delivered by `deskd` v1.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +112,8 @@ struct ActiveTouch {
     pressure: f32,
     scroll_node: Option<NodeId>,
     scrolling: bool,
+    vel_pt_s: (f32, f32),
+    last_move_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +124,8 @@ struct PointerScrollDrag {
     start: Point<Points>,
     last: Point<Points>,
     active: bool,
+    vel_pt_s: (f32, f32),
+    last_move_at: Instant,
 }
 
 /// Interaction controller that translates raw NSP pointer/wheel/key/touch messages
@@ -86,6 +160,19 @@ pub struct InputController {
     touches: Vec<ActiveTouch>,
     /// Key code currently held down (for keymap auto-repeat detection).
     held_key: Option<String>,
+    /// Active HiDPI scale factor (`1.0`, `1.5`, `2.0`, `3.0`) used to keep
+    /// drag slop, double-click distance, wheel easing, and fling velocity
+    /// identical in logical points across all screen resolutions.
+    ui_scale: f32,
+    /// Enables 60 Hz smooth wheel easing and drag/touch inertial momentum.
+    /// Defaults to `false` so headless unit tests remain immediate/deterministic;
+    /// enabled by the live `/bin/nsh` runtime.
+    smooth_scroll: bool,
+    /// Active smooth-wheel or inertial-momentum scroll animation (if any).
+    scroll_anim: Option<ScrollAnim>,
+    /// Recent wheel tick timestamp, direction sign, and node for gentle
+    /// macOS-style consecutive-tick acceleration.
+    last_wheel: Option<(Instant, NodeId, f32, u32)>,
 }
 
 impl Default for InputController {
@@ -111,6 +198,183 @@ impl InputController {
             last_down_interactive: false,
             touches: Vec::new(),
             held_key: None,
+            ui_scale: 1.0,
+            smooth_scroll: false,
+            scroll_anim: None,
+            last_wheel: None,
+        }
+    }
+
+    /// Updates the display HiDPI scale factor (`1.0`, `1.5`, `2.0`, `3.0`).
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        if (clamped - self.ui_scale).abs() > 1e-4 {
+            self.ui_scale = clamped;
+            self.scroll_anim = None;
+        }
+    }
+
+    /// Returns the active display HiDPI scale factor.
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    /// Enables or disables 60 Hz smooth wheel interpolation and drag momentum.
+    pub fn set_smooth_scroll(&mut self, enabled: bool) {
+        self.smooth_scroll = enabled;
+        if !enabled {
+            self.scroll_anim = None;
+        }
+    }
+
+    /// Stops any in-flight smooth wheel or inertial momentum animation.
+    pub fn stop_scroll_anim(&mut self) {
+        self.scroll_anim = None;
+    }
+
+    /// Advances active smooth-wheel easing or inertial drag momentum.
+    ///
+    /// Returns the next wakeup deadline while an animation is active, or `None`
+    /// when completely at rest (zero idle CPU cost).
+    pub fn tick_scroll(
+        &mut self,
+        tree: &mut ViewTree,
+        control: &EngineControl,
+        now: Instant,
+    ) -> Option<Instant> {
+        let anim = self.scroll_anim?;
+        match anim {
+            ScrollAnim::Wheel {
+                root,
+                node,
+                horizontal,
+                target,
+                last_tick,
+            } => {
+                let next_due = last_tick + SCROLL_ANIM_FRAME;
+                if now < next_due {
+                    return Some(next_due);
+                }
+                let dt = now
+                    .saturating_duration_since(last_tick)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1);
+                let Some(snode) = tree.nodes.get_mut(&node) else {
+                    self.scroll_anim = None;
+                    return None;
+                };
+                let max_off = if horizontal {
+                    (snode.scroll.content_size.width.0 - snode.frame.size.width.0).max(0.0)
+                } else {
+                    (snode.scroll.content_size.height.0 - snode.frame.size.height.0).max(0.0)
+                };
+                let clamped_target = target.clamp(0.0, max_off);
+                let cur = if horizontal {
+                    snode.scroll.offset.x.0
+                } else {
+                    snode.scroll.offset.y.0
+                };
+                let rem = clamped_target - cur;
+                let snap_eps = 0.5 * self.ui_scale;
+                let (next, done) = if rem.abs() <= snap_eps {
+                    (clamped_target, true)
+                } else {
+                    let alpha = 1.0 - (-dt / WHEEL_EASE_TAU_S).exp();
+                    let candidate = cur + rem * alpha;
+                    if (clamped_target - candidate).abs() <= snap_eps {
+                        (clamped_target, true)
+                    } else {
+                        (candidate, false)
+                    }
+                };
+                if horizontal {
+                    snode.scroll.offset.x = Points(next.clamp(0.0, max_off));
+                } else {
+                    snode.scroll.offset.y = Points(next.clamp(0.0, max_off));
+                }
+                snode.scroll.note_user_scroll();
+                let offset = snode.scroll.offset;
+                let applied = snode.scroll.applied;
+                tree.mark_root_dirty(root);
+                control.scroll(node, offset, applied);
+                if done {
+                    self.scroll_anim = None;
+                    None
+                } else {
+                    self.scroll_anim = Some(ScrollAnim::Wheel {
+                        root,
+                        node,
+                        horizontal,
+                        target: clamped_target,
+                        last_tick: now,
+                    });
+                    Some(now + SCROLL_ANIM_FRAME)
+                }
+            }
+            ScrollAnim::Momentum {
+                root,
+                node,
+                horizontal,
+                vel_pt_s,
+                last_tick,
+            } => {
+                let next_due = last_tick + SCROLL_ANIM_FRAME;
+                if now < next_due {
+                    return Some(next_due);
+                }
+                let dt = now
+                    .saturating_duration_since(last_tick)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1);
+                let Some(snode) = tree.nodes.get_mut(&node) else {
+                    self.scroll_anim = None;
+                    return None;
+                };
+                let max_off = if horizontal {
+                    (snode.scroll.content_size.width.0 - snode.frame.size.width.0).max(0.0)
+                } else {
+                    (snode.scroll.content_size.height.0 - snode.frame.size.height.0).max(0.0)
+                };
+                let cur = if horizontal {
+                    snode.scroll.offset.x.0
+                } else {
+                    snode.scroll.offset.y.0
+                };
+                let decay = (-dt / MOMENTUM_DECAY_TAU_S).exp();
+                let next_vel = vel_pt_s * decay;
+                // Exact integral of v0 * exp(-t / tau) over [0, dt] in physical px.
+                let dist_px = vel_pt_s * MOMENTUM_DECAY_TAU_S * (1.0 - decay) * self.ui_scale;
+                let next = (cur + dist_px).clamp(0.0, max_off);
+                let hit_edge = (next <= 0.0 && next_vel < 0.0)
+                    || (next >= max_off && next_vel > 0.0);
+                if horizontal {
+                    snode.scroll.offset.x = Points(next);
+                } else {
+                    snode.scroll.offset.y = Points(next);
+                }
+                snode.scroll.note_user_scroll();
+                let offset = snode.scroll.offset;
+                let applied = snode.scroll.applied;
+                tree.mark_root_dirty(root);
+                control.scroll(node, offset, applied);
+                if hit_edge || next_vel.abs() < MOMENTUM_STOP_PT_S {
+                    self.scroll_anim = None;
+                    None
+                } else {
+                    self.scroll_anim = Some(ScrollAnim::Momentum {
+                        root,
+                        node,
+                        horizontal,
+                        vel_pt_s: next_vel,
+                        last_tick: now,
+                    });
+                    Some(now + SCROLL_ANIM_FRAME)
+                }
+            }
         }
     }
 
@@ -138,6 +402,7 @@ impl InputController {
     /// takes over an interactive window move/resize and consumes the mouse-up).
     pub fn cancel_press(&mut self, tree: &mut ViewTree, control: &EngineControl) {
         self.pointer_scroll = None;
+        self.scroll_anim = None;
         if let Some((pressed_id, _)) = self.pressed.take() {
             set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
         }
@@ -170,25 +435,29 @@ impl InputController {
                 if let Some(mut ps) = self.pointer_scroll
                     && ps.root == self.root
                 {
+                    let now = Instant::now();
                     let dx = page.x.0 - ps.last.x.0;
                     let dy = page.y.0 - ps.last.y.0;
                     let total_dx = page.x.0 - ps.start.x.0;
                     let total_dy = page.y.0 - ps.start.y.0;
+                    let slop = 6.0 * self.ui_scale;
+                    let cross_slop = 10.0 * self.ui_scale;
                     let mut delta_to_apply: Option<(f32, f32)> = None;
 
                     if !ps.active {
                         let crossed = if ps.horizontal {
-                            total_dx.abs() >= 6.0 && total_dx.abs() >= total_dy.abs() * 0.75
+                            total_dx.abs() >= slop && total_dx.abs() >= total_dy.abs() * 0.75
                         } else {
-                            total_dy.abs() >= 6.0 && total_dy.abs() >= total_dx.abs() * 0.75
+                            total_dy.abs() >= slop && total_dy.abs() >= total_dx.abs() * 0.75
                         };
                         let cross_axis = if ps.horizontal {
-                            total_dy.abs() >= 10.0 && total_dy.abs() > total_dx.abs() * 1.15
+                            total_dy.abs() >= cross_slop && total_dy.abs() > total_dx.abs() * 1.15
                         } else {
-                            total_dx.abs() >= 10.0 && total_dx.abs() > total_dy.abs() * 1.15
+                            total_dx.abs() >= cross_slop && total_dx.abs() > total_dy.abs() * 1.15
                         };
                         if crossed {
                             ps.active = true;
+                            self.scroll_anim = None;
                             if let Some((pid, _)) = self.pressed.take() {
                                 set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
                             }
@@ -204,7 +473,18 @@ impl InputController {
                     }
 
                     if self.pointer_scroll.is_some() {
+                        let dt = now
+                            .saturating_duration_since(ps.last_move_at)
+                            .as_secs_f32()
+                            .clamp(0.004, 0.1);
+                        if ps.active {
+                            let vx = (-dx / self.ui_scale) / dt;
+                            let vy = (-dy / self.ui_scale) / dt;
+                            ps.vel_pt_s.0 = ps.vel_pt_s.0 * 0.45 + vx * 0.55;
+                            ps.vel_pt_s.1 = ps.vel_pt_s.1 * 0.45 + vy * 0.55;
+                        }
                         ps.last = page;
+                        ps.last_move_at = now;
                         self.pointer_scroll = Some(ps);
                     }
 
@@ -259,6 +539,7 @@ impl InputController {
             PointerAction::Down => {
                 self.last_down_interactive = false;
                 self.pointer_scroll = None;
+                self.scroll_anim = None;
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
@@ -300,11 +581,12 @@ impl InputController {
                 {
                     self.last_down_interactive = true;
                     let now = Instant::now();
+                    let dbl_slop = 6.0 * self.ui_scale;
                     let is_dbl = self.last_input_click.is_some_and(|(t, prev_id, p)| {
                         prev_id == fid
                             && now.duration_since(t).as_millis() <= 450
-                            && (p.x.0 - page.x.0).abs() <= 6.0
-                            && (p.y.0 - page.y.0).abs() <= 6.0
+                            && (p.x.0 - page.x.0).abs() <= dbl_slop
+                            && (p.y.0 - page.y.0).abs() <= dbl_slop
                     });
                     if is_dbl {
                         node.input.select_all();
@@ -351,6 +633,8 @@ impl InputController {
                                     start: page,
                                     last: page,
                                     active: false,
+                                    vel_pt_s: (0.0, 0.0),
+                                    last_move_at: Instant::now(),
                                 });
                                 break;
                             }
@@ -383,14 +667,32 @@ impl InputController {
                 }
             }
             PointerAction::Up => {
-                let was_scrolling = self
-                    .pointer_scroll
-                    .take()
-                    .map(|ps| ps.active)
-                    .unwrap_or(false);
-                if was_scrolling {
+                if let Some(ps) = self.pointer_scroll.take()
+                    && ps.active
+                {
                     if let Some((pressed_id, _)) = self.pressed.take() {
                         set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
+                    }
+                    if self.smooth_scroll {
+                        let now = Instant::now();
+                        if now.saturating_duration_since(ps.last_move_at).as_millis()
+                            <= MOMENTUM_STALE_MS
+                        {
+                            let v = if ps.horizontal {
+                                ps.vel_pt_s.0
+                            } else {
+                                ps.vel_pt_s.1
+                            };
+                            if v.abs() >= MOMENTUM_MIN_START_PT_S {
+                                self.scroll_anim = Some(ScrollAnim::Momentum {
+                                    root: ps.root,
+                                    node: ps.scroll_node,
+                                    horizontal: ps.horizontal,
+                                    vel_pt_s: v.clamp(-MOMENTUM_MAX_VEL_PT_S, MOMENTUM_MAX_VEL_PT_S),
+                                    last_tick: now,
+                                });
+                            }
+                        }
                     }
                     return;
                 }
@@ -496,11 +798,81 @@ impl InputController {
                     continue;
                 }
                 if let Some(snode) = tree.nodes.get_mut(&nid) {
-                    if horizontal {
-                        let step = if dx != 0 { dx as f32 } else { dy as f32 };
-                        snode.scroll.offset.x = Points((snode.scroll.offset.x.0 + step).clamp(0.0, max_x));
+                    let raw_step = if horizontal {
+                        if dx != 0 { dx as f32 } else { dy as f32 }
                     } else {
-                        snode.scroll.offset.y = Points((snode.scroll.offset.y.0 + dy as f32).clamp(0.0, max_y));
+                        dy as f32
+                    };
+                    if raw_step.abs() < 0.01 {
+                        return;
+                    }
+                    let max_off = if horizontal { max_x } else { max_y };
+                    let cur = if horizontal {
+                        snode.scroll.offset.x.0
+                    } else {
+                        snode.scroll.offset.y.0
+                    };
+                    if self.smooth_scroll {
+                        let now = Instant::now();
+                        let dir = raw_step.signum();
+                        let streak = match self.last_wheel {
+                            Some((prev_t, prev_nid, prev_dir, n))
+                                if prev_nid == nid
+                                    && prev_dir == dir
+                                    && now.saturating_duration_since(prev_t).as_millis() <= 95 =>
+                            {
+                                (n + 1).min(8)
+                            }
+                            _ => 0,
+                        };
+                        self.last_wheel = Some((now, nid, dir, streak));
+                        // Gentle macOS-style consecutive wheel boost (1.0x -> up to 1.8x)
+                        // applied uniformly in physical pixels (already scaled by ui_scale).
+                        let accel = 1.0 + (streak as f32 * 0.1).min(0.8);
+                        let base_target = match self.scroll_anim {
+                            Some(ScrollAnim::Wheel {
+                                node: anim_node,
+                                horizontal: anim_h,
+                                target: prev_target,
+                                ..
+                            }) if anim_node == nid
+                                && anim_h == horizontal
+                                && (prev_target - cur) * dir >= 0.0 =>
+                            {
+                                prev_target
+                            }
+                            _ => cur,
+                        };
+                        let target = (base_target + raw_step * accel).clamp(0.0, max_off);
+                        let rem = target - cur;
+                        let snap_eps = 0.5 * self.ui_scale;
+                        let (next, still_animating) = if rem.abs() <= snap_eps {
+                            (target, false)
+                        } else {
+                            (cur + rem * WHEEL_INITIAL_STEP_FRAC, true)
+                        };
+                        if horizontal {
+                            snode.scroll.offset.x = Points(next.clamp(0.0, max_off));
+                        } else {
+                            snode.scroll.offset.y = Points(next.clamp(0.0, max_off));
+                        }
+                        if still_animating {
+                            self.scroll_anim = Some(ScrollAnim::Wheel {
+                                root: self.root,
+                                node: nid,
+                                horizontal,
+                                target,
+                                last_tick: now,
+                            });
+                        } else {
+                            self.scroll_anim = None;
+                        }
+                    } else {
+                        if horizontal {
+                            snode.scroll.offset.x = Points((cur + raw_step).clamp(0.0, max_off));
+                        } else {
+                            snode.scroll.offset.y = Points((cur + raw_step).clamp(0.0, max_off));
+                        }
                     }
                     snode.scroll.note_user_scroll();
                     let offset = snode.scroll.offset;
@@ -543,6 +915,7 @@ impl InputController {
 
         match action {
             TouchAction::Down => {
+                self.scroll_anim = None;
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 let target = hit.unwrap_or(self.root);
@@ -582,6 +955,8 @@ impl InputController {
                     },
                     scroll_node,
                     scrolling: false,
+                    vel_pt_s: (0.0, 0.0),
+                    last_move_at: Instant::now(),
                 });
 
                 self.dispatch_touch_event(tree, control, TouchPhase::Start, touch_id, timestamp, mods);
@@ -616,17 +991,24 @@ impl InputController {
                 let mut scroll_update: Option<(NodeId, f32, f32)> = None;
                 let mut cancel_press = false;
                 if let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id) {
+                    let now = Instant::now();
                     let dx = page.x.0 - t.pos.x.0;
                     let dy = page.y.0 - t.pos.y.0;
                     let total_dx = page.x.0 - t.start.x.0;
                     let total_dy = page.y.0 - t.start.y.0;
+                    let touch_slop = 8.0 * self.ui_scale;
+                    let dt = now
+                        .saturating_duration_since(t.last_move_at)
+                        .as_secs_f32()
+                        .clamp(0.004, 0.1);
                     t.pos = page;
+                    t.last_move_at = now;
                     t.pressure = if norm_pressure > 0.0 {
                         norm_pressure
                     } else {
                         0.5
                     };
-                    if !t.scrolling && (total_dx.abs() >= 10.0 || total_dy.abs() >= 10.0) {
+                    if !t.scrolling && (total_dx.abs() >= touch_slop || total_dy.abs() >= touch_slop) {
                         if let Some(sn) = t.scroll_node {
                             let horiz = tree
                                 .nodes
@@ -634,12 +1016,13 @@ impl InputController {
                                 .map(|n| n.scroll.horizontal)
                                 .unwrap_or(false);
                             let matches_axis = if horiz {
-                                total_dx.abs() >= 10.0 && total_dx.abs() >= total_dy.abs() * 0.75
+                                total_dx.abs() >= touch_slop && total_dx.abs() >= total_dy.abs() * 0.75
                             } else {
-                                total_dy.abs() >= 10.0 && total_dy.abs() >= total_dx.abs() * 0.75
+                                total_dy.abs() >= touch_slop && total_dy.abs() >= total_dx.abs() * 0.75
                             };
                             if matches_axis {
                                 t.scrolling = true;
+                                self.scroll_anim = None;
                             } else {
                                 // Cross-axis swipe (e.g. vertical swipe-up inside a horizontal
                                 // card deck): relinquish scroll ownership for this touch.
@@ -651,6 +1034,10 @@ impl InputController {
                     if t.scrolling
                         && let Some(sn) = t.scroll_node
                     {
+                        let vx = (-dx / self.ui_scale) / dt;
+                        let vy = (-dy / self.ui_scale) / dt;
+                        t.vel_pt_s.0 = t.vel_pt_s.0 * 0.45 + vx * 0.55;
+                        t.vel_pt_s.1 = t.vel_pt_s.1 * 0.45 + vy * 0.55;
                         scroll_update = Some((sn, -dx, -dy));
                     }
                 }
@@ -683,15 +1070,37 @@ impl InputController {
             }
             TouchAction::Up | TouchAction::Cancel => {
                 let cancelled = action == TouchAction::Cancel;
-                let was_scrolling = self
+                let released_scroll = self
                     .touches
                     .iter()
                     .find(|t| t.id == touch_id)
-                    .map(|t| t.scrolling)
-                    .unwrap_or(false);
+                    .filter(|t| t.scrolling)
+                    .and_then(|t| t.scroll_node.map(|sn| (sn, t.vel_pt_s, t.last_move_at)));
+                let was_scrolling = released_scroll.is_some();
                 if let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id) {
                     t.pos = page;
                     t.pressure = 0.0;
+                }
+                if !cancelled
+                    && self.smooth_scroll
+                    && let Some((sn, vel_pt_s, last_move_at)) = released_scroll
+                {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_move_at).as_millis() <= MOMENTUM_STALE_MS
+                        && let Some(snode) = tree.nodes.get(&sn)
+                    {
+                        let horizontal = snode.scroll.horizontal;
+                        let v = if horizontal { vel_pt_s.0 } else { vel_pt_s.1 };
+                        if v.abs() >= MOMENTUM_MIN_START_PT_S {
+                            self.scroll_anim = Some(ScrollAnim::Momentum {
+                                root: self.root,
+                                node: sn,
+                                horizontal,
+                                vel_pt_s: v.clamp(-MOMENTUM_MAX_VEL_PT_S, MOMENTUM_MAX_VEL_PT_S),
+                                last_tick: now,
+                            });
+                        }
+                    }
                 }
                 self.dispatch_touch_event(
                     tree,
@@ -965,7 +1374,7 @@ impl InputController {
         }
     }
 
-    /// Clears hover / press states when the window loses focus.
+    /// Clears hover / press states when pointer leaves or window loses focus.
     pub fn handle_window_focus(
         &mut self,
         tree: &mut ViewTree,
@@ -978,6 +1387,114 @@ impl InputController {
             if let Some((pid, _)) = self.pressed.take() {
                 set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
             }
+            if let Some(fid) = tree.focused
+                && let Some(node) = tree.nodes.get_mut(&fid)
+                && node.kind == ViewKind::Input
+                && node.input.clear_preedit()
+            {
+                tree.mark_root_dirty(self.root);
+            }
+        }
+    }
+
+    /// Clears transient pointer/key state AND blurs any focused node when the
+    /// window itself loses keyboard focus (`DESK_EVT_WIN_FOCUS_OUT`).
+    pub fn handle_window_blur(&mut self, tree: &mut ViewTree, control: &EngineControl) {
+        self.handle_window_focus(tree, control, false);
+        self.set_focus(tree, control, None);
+    }
+
+    /// Updates the uncommitted IME composition preedit text on the focused `<Input>`.
+    pub fn handle_ime_preedit(
+        &mut self,
+        tree: &mut ViewTree,
+        text: &str,
+        cursor_begin: usize,
+        cursor_end: usize,
+    ) -> bool {
+        let Some(fid) = tree.focused else {
+            return false;
+        };
+        let Some(node) = tree.nodes.get_mut(&fid) else {
+            return false;
+        };
+        if node.kind != ViewKind::Input {
+            return false;
+        }
+        let secure = node.input.config.as_ref().is_some_and(|c| c.secure);
+        let editable = node.input.config.as_ref().is_none_or(|c| c.editable);
+        if secure || !editable {
+            return node.input.clear_preedit();
+        }
+        let cb = cursor_begin.min(text.len());
+        let ce = cursor_end.min(text.len());
+        if node.input.preedit == text && node.input.preedit_cursor == (cb, ce) {
+            return false;
+        }
+        node.input.preedit.clear();
+        node.input.preedit.push_str(text);
+        node.input.preedit_cursor = (cb, ce);
+        tree.mark_root_dirty(self.root);
+        true
+    }
+
+    /// Computes the focused `<Input>`'s state and surface-local caret rect for
+    /// reporting to `deskd` via `DESK_REQ_TEXT_INPUT_STATE`.
+    pub fn focused_input_state(
+        &self,
+        tree: &ViewTree,
+        root: NodeId,
+        text_engine: &crate::text::EwokTextEngine,
+    ) -> crate::tree::FocusedInputState {
+        let Some(fid) = tree.focused else {
+            return Default::default();
+        };
+        if tree.owning_root(fid) != root {
+            return Default::default();
+        }
+        let Some(node) = tree.nodes.get(&fid) else {
+            return Default::default();
+        };
+        if node.kind != ViewKind::Input {
+            return Default::default();
+        }
+        let Some(cfg) = &node.input.config else {
+            return Default::default();
+        };
+        if !cfg.editable {
+            return Default::default();
+        }
+        let origin = tree.absolute_origin(fid);
+        let box_x = origin.x.0 + node.input.content.origin.x.0;
+        let box_w = if node.input.content.size.width.0 > 0.0 {
+            node.input.content.size.width.0
+        } else {
+            (node.frame.size.width.0 - 16.0).max(1.0)
+        };
+        let px = cfg.style.font_size.0.round().clamp(8.0, 128.0);
+        let caret = node.input.caret.min(node.input.value.len());
+        let mut prefix = String::with_capacity(caret + node.input.preedit.len());
+        if cfg.secure {
+            for _ in node.input.value[..caret].chars() {
+                prefix.push('•');
+            }
+        } else {
+            prefix.push_str(&node.input.value[..caret]);
+            prefix.push_str(&node.input.preedit);
+        }
+        let caret_offset = text_engine.measure_plain(&prefix, px).min(box_w);
+        let m = text_engine.vertical_metrics(px);
+        let caret_h = (m.cap_height + 4.0).max(14.0);
+        // Report the full `<Input>` vertical bounds so IME candidate popups and
+        // soft-keyboard push-up avoidance clear the entire input box cleanly.
+        let field_h = node.frame.size.height.0.max(caret_h);
+        crate::tree::FocusedInputState {
+            active: true,
+            purpose: if cfg.secure { 2 } else { 0 },
+            cursor_x: (box_x + caret_offset).round() as i32,
+            cursor_y: origin.y.0.round() as i32,
+            cursor_w: 2,
+            cursor_h: field_h.round() as i32,
         }
     }
 
@@ -1000,6 +1517,7 @@ impl InputController {
         let listen_keypress = node.events.contains(EventKind::KeyPress);
         let primary = mods.ctrl || mods.cmd;
         node.input.clamp_caret();
+        let preedit_cleared = node.input.clear_preedit();
 
         let emit_keypress = |key_label: &str| {
             if listen_keypress {
@@ -1012,7 +1530,7 @@ impl InputController {
         };
 
         let mut changed = false;
-        let mut caret_dirty = false;
+        let mut caret_dirty = preedit_cleared;
         match code {
             // Select All: Ctrl+A / Cmd+A (allowed even when read-only).
             "a" | "A" if primary && !mods.alt => {
@@ -1384,6 +1902,7 @@ impl InputController {
                 && node.kind == ViewKind::Input
             {
                 node.input.clear_selection();
+                node.input.clear_preedit();
             }
             set_node_state_bit(
                 tree,
@@ -1424,11 +1943,12 @@ impl InputController {
 
     fn register_click(&mut self, page: Point<Points>) -> u32 {
         let now = Instant::now();
+        let slop = 6.0 * self.ui_scale;
         let clicks = match self.last_click {
             Some((t, p, count))
                 if now.duration_since(t).as_millis() <= 450
-                    && (p.x.0 - page.x.0).abs() <= 6.0
-                    && (p.y.0 - page.y.0).abs() <= 6.0 =>
+                    && (p.x.0 - page.x.0).abs() <= slop
+                    && (p.y.0 - page.y.0).abs() <= slop =>
             {
                 count + 1
             }
@@ -1747,4 +2267,215 @@ fn next_word_boundary(s: &str, pos: usize) -> usize {
         iter.next();
     }
     s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::EwokTextEngine;
+    use crate::tree::{ScrollState, TreeSink, ViewNode};
+    use nsh_core::{Bounds, Size};
+    use nsh_engine::{App, Bundle, CacheOptions, EngineConfig, LocalEngine};
+    use std::sync::{Arc, Mutex};
+
+    fn make_scroll_tree(scale: f32) -> (ViewTree, NodeId, EngineControl, LocalEngine<EwokTextEngine>) {
+        let viewport = Size {
+            width: Points(400.0 * scale),
+            height: Points(300.0 * scale),
+        };
+        let mut tree = ViewTree::new(viewport);
+        let scroll_id: NodeId = 2;
+        let mut snode = ViewNode::new(scroll_id, ViewKind::Scroll);
+        snode.parent = Some(ROOT_ID);
+        snode.frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: viewport,
+        };
+        snode.scroll = ScrollState {
+            content_size: Size {
+                width: Points(400.0 * scale),
+                height: Points(2000.0 * scale),
+            },
+            ..ScrollState::default()
+        };
+        tree.nodes.insert(scroll_id, snode);
+        if let Some(root) = tree.nodes.get_mut(&ROOT_ID) {
+            root.frame = Bounds {
+                origin: Point {
+                    x: Points(0.0),
+                    y: Points(0.0),
+                },
+                size: viewport,
+            };
+            root.children.push(scroll_id);
+        }
+        let dummy_tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+        let sink = TreeSink::new(dummy_tree, Arc::new(|| {}));
+        let mut cfg =
+            EngineConfig::new(App::Js(Bundle::source("export default () => null;".to_string())));
+        cfg.viewport = viewport;
+        cfg.cache = CacheOptions::off();
+        let engine = LocalEngine::start(cfg, EwokTextEngine::new(None), sink).expect("start");
+        let control = engine.control();
+        (tree, scroll_id, control, engine)
+    }
+
+    #[test]
+    fn wheel_axis_to_px_is_scale_invariant_in_logical_points() {
+        let unit = DESK_AXIS_UNIT as i32;
+        for &scale in &[1.0_f32, 1.5, 2.0, 3.0] {
+            let px = wheel_axis_to_px(unit, scale);
+            let logical_pt = px as f32 / scale;
+            assert!(
+                (logical_pt - WHEEL_STEP_LOGICAL_PT).abs() <= 0.6,
+                "scale={scale}: px={px}, logical_pt={logical_pt}"
+            );
+            assert_eq!(wheel_axis_to_px(-unit, scale), -px);
+        }
+        assert_eq!(wheel_axis_to_px(0, 2.0), 0);
+        // Tiny sub-detent delta still moves at least 1px in the right direction.
+        assert_eq!(wheel_axis_to_px(1, 1.0), 1);
+        assert_eq!(wheel_axis_to_px(-1, 1.0), -1);
+    }
+
+    #[test]
+    fn smooth_wheel_converges_to_identical_logical_distance_across_scales() {
+        let unit = DESK_AXIS_UNIT as i32;
+        for &scale in &[1.0_f32, 1.5, 2.0, 3.0] {
+            let (mut tree, sid, control, _engine) = make_scroll_tree(scale);
+            let mut input = InputController::new();
+            input.set_ui_scale(scale);
+            input.set_smooth_scroll(true);
+
+            let dy = wheel_axis_to_px(unit, scale);
+            input.handle_wheel(
+                &mut tree,
+                &control,
+                (100.0 * scale) as i32,
+                (100.0 * scale) as i32,
+                0,
+                dy,
+                WireModifiers::default(),
+            );
+            // Immediate first-frame step (~28% of target) for zero perceived latency.
+            let initial_pt = tree.nodes[&sid].scroll.offset.y.0 / scale;
+            assert!(
+                initial_pt > 10.0 && initial_pt < WHEEL_STEP_LOGICAL_PT,
+                "scale={scale}: unexpected initial_pt={initial_pt}"
+            );
+
+            // Advance 60 Hz animation frames until settled.
+            let mut now = Instant::now();
+            let mut frames = 0;
+            while let Some(next_dl) = input.tick_scroll(&mut tree, &control, now) {
+                now = next_dl;
+                frames += 1;
+                assert!(frames < 60, "scale={scale}: wheel anim failed to converge");
+            }
+            let final_pt = tree.nodes[&sid].scroll.offset.y.0 / scale;
+            assert!(
+                (final_pt - WHEEL_STEP_LOGICAL_PT).abs() <= 0.6,
+                "scale={scale}: final_pt={final_pt}, expected={WHEEL_STEP_LOGICAL_PT}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_drag_slop_and_momentum_scale_consistently() {
+        for &scale in &[1.0_f32, 2.0, 3.0] {
+            let (mut tree, sid, control, _engine) = make_scroll_tree(scale);
+            let mut input = InputController::new();
+            input.set_ui_scale(scale);
+            input.set_smooth_scroll(true);
+
+            let x = (100.0 * scale) as i32;
+            let y0 = (220.0 * scale) as i32;
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Down,
+                x,
+                y0,
+                1,
+                WireModifiers::default(),
+            );
+            // Move 4 logical pt (< 6pt slop): must NOT engage scroll yet even at @3x.
+            let y_sub_slop = ((220.0 - 4.0) * scale) as i32;
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Move,
+                x,
+                y_sub_slop,
+                1,
+                WireModifiers::default(),
+            );
+            assert_eq!(
+                tree.nodes[&sid].scroll.offset.y.0, 0.0,
+                "scale={scale}: sub-slop drag should not scroll"
+            );
+
+            // Fast upward swipe across 90 logical pt engages drag + momentum.
+            let y1 = ((220.0 - 90.0) * scale) as i32;
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Move,
+                x,
+                y1,
+                1,
+                WireModifiers::default(),
+            );
+            let y2 = ((220.0 - 150.0) * scale) as i32;
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Move,
+                x,
+                y2,
+                1,
+                WireModifiers::default(),
+            );
+            let before_up_pt = tree.nodes[&sid].scroll.offset.y.0 / scale;
+            assert!((before_up_pt - 150.0).abs() <= 2.0);
+
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Up,
+                x,
+                y2,
+                1,
+                WireModifiers::default(),
+            );
+            // Should coast further via Momentum, then tap-to-catch stops it cleanly.
+            let mut now = Instant::now() + SCROLL_ANIM_FRAME;
+            let dl = input.tick_scroll(&mut tree, &control, now);
+            assert!(dl.is_some(), "scale={scale}: expected active momentum");
+            let coasted_pt = tree.nodes[&sid].scroll.offset.y.0 / scale;
+            assert!(
+                coasted_pt > before_up_pt + 5.0,
+                "scale={scale}: momentum should advance offset"
+            );
+
+            // PointerDown catches/stops momentum immediately.
+            input.handle_pointer(
+                &mut tree,
+                &control,
+                PointerAction::Down,
+                x,
+                y2,
+                1,
+                WireModifiers::default(),
+            );
+            now += SCROLL_ANIM_FRAME;
+            assert!(
+                input.tick_scroll(&mut tree, &control, now).is_none(),
+                "scale={scale}: PointerDown must stop momentum"
+            );
+        }
+    }
 }

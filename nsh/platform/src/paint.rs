@@ -1100,11 +1100,20 @@ impl<'a> PaintCtx<'a> {
         };
 
         let px = cfg.style.font_size.0.round().clamp(8.0, 128.0) as u32;
-        let is_empty = node.input.value.is_empty();
+        let is_focused = self.tree.focused == Some(node.id);
+        let has_preedit = is_focused && !cfg.secure && !node.input.preedit.is_empty();
+        let is_empty = node.input.value.is_empty() && !has_preedit;
+        let caret_clamped = node.input.caret.min(node.input.value.len());
         let display: String = if is_empty {
             cfg.placeholder.clone()
         } else if cfg.secure {
             "•".repeat(node.input.value.chars().count())
+        } else if has_preedit {
+            let mut s = String::with_capacity(node.input.value.len() + node.input.preedit.len());
+            s.push_str(&node.input.value[..caret_clamped]);
+            s.push_str(&node.input.preedit);
+            s.push_str(&node.input.value[caret_clamped..]);
+            s
         } else {
             node.input.value.clone()
         };
@@ -1126,11 +1135,10 @@ impl<'a> PaintCtx<'a> {
             _ => box_x,
         };
 
-        let is_focused = self.tree.focused == Some(node.id);
         let sel_top = ty + (m.ascent - m.cap_height - 3.0).round() as i32;
         let sel_h = (m.cap_height + 6.0).round().max(14.0) as i32;
 
-        if is_focused && !is_empty && let Some((start, end)) = node.input.selection_range() {
+        if is_focused && !is_empty && !has_preedit && let Some((start, end)) = node.input.selection_range() {
             let prefix = if cfg.secure {
                 "•".repeat(node.input.value[..start].chars().count())
             } else {
@@ -1145,6 +1153,23 @@ impl<'a> PaintCtx<'a> {
             let sw = self.text_engine.measure_plain(&selected, px as f32).round().max(2.0) as i32;
             let fill = nsp::color_to_argb(Color::rgba(0x0a, 0x84, 0xff, 0x66), opacity);
             self.push_op(DrawCmd::Rect { x: sx, y: sel_top, w: sw, h: sel_h, fill, radius: 3 });
+        }
+
+        if has_preedit {
+            let prefix_w = self
+                .text_engine
+                .measure_plain(&node.input.value[..caret_clamped], px as f32);
+            let preedit_w = self.text_engine.measure_plain(&node.input.preedit, px as f32);
+            let ux = (tx + prefix_w).round() as i32;
+            let uw = preedit_w.round().max(4.0) as i32;
+            let bg = nsp::color_to_argb(Color::rgba(0x0a, 0x84, 0xff, 0x24), opacity);
+            self.push_op(DrawCmd::Rect { x: ux, y: sel_top, w: uw, h: sel_h, fill: bg, radius: 3 });
+            let underline_y = ty + (m.ascent + 2.0).round() as i32;
+            let ucol = nsp::color_to_argb(
+                cfg.caret_color.unwrap_or(Color::rgba(0x4f, 0x8c, 0xff, 0xff)),
+                opacity,
+            );
+            self.push_op(DrawCmd::Rect { x: ux, y: underline_y, w: uw, h: 2, fill: ucol, radius: 1 });
         }
 
         if !display.is_empty() && !color.is_transparent() {
@@ -1163,14 +1188,22 @@ impl<'a> PaintCtx<'a> {
             });
         }
 
-        if is_focused && !cfg.caret_hidden && node.input.selection_range().is_none() {
+        if is_focused && !cfg.caret_hidden && (has_preedit || node.input.selection_range().is_none()) {
             let before_caret = if cfg.secure {
-                let n = node.input.value[..node.input.caret.min(node.input.value.len())]
-                    .chars()
-                    .count();
+                let n = node.input.value[..caret_clamped].chars().count();
                 "•".repeat(n)
+            } else if has_preedit {
+                let pe_end = node.input.preedit_cursor.1.min(node.input.preedit.len());
+                let mut pe_end = pe_end;
+                while pe_end > 0 && !node.input.preedit.is_char_boundary(pe_end) {
+                    pe_end -= 1;
+                }
+                let mut s = String::with_capacity(caret_clamped + pe_end);
+                s.push_str(&node.input.value[..caret_clamped]);
+                s.push_str(&node.input.preedit[..pe_end]);
+                s
             } else {
-                node.input.value[..node.input.caret.min(node.input.value.len())].to_owned()
+                node.input.value[..caret_clamped].to_owned()
             };
             let caret_offset = self.text_engine.measure_plain(&before_caret, px as f32);
             let cx = (tx + caret_offset).round() as i32;

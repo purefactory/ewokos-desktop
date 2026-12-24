@@ -29,6 +29,12 @@
       "ewok.display.setConfig",
       "ewok.theme.get",
       "ewok.theme.set",
+      "ewok.theme.list",
+      "ewok.theme.resolve",
+      "ewok.theme.validate",
+      "ewok.theme.install",
+      "ewok.theme.uninstall",
+      "ewok.theme.export",
       "ewok.gpu.info",
       "ewok.settings.broadcast",
       "ewok.session.info",
@@ -44,7 +50,22 @@
       "ewok.window.startMove",
       "ewok.window.startResize",
       "ewok.state.save",
-      "ewok.state.load"
+      "ewok.state.load",
+      "ewok.net.info",
+      "ewok.net.probe",
+      "ewok.net.fetch",
+      "ewok.wifi.state",
+      "ewok.wifi.scan",
+      "ewok.wifi.list",
+      "ewok.wifi.connect",
+      "ewok.wifi.disconnect",
+      "ewok.bt.state",
+      "ewok.bt.devices",
+      "ewok.bt.cmd",
+      "ewok.ime.catalog",
+      "ewok.ime.state",
+      "ewok.ime.selectSource",
+      "ewok.ime.setSources"
     ]
   }
 }

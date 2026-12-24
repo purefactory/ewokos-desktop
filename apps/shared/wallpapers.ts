@@ -248,6 +248,16 @@ export const WALLPAPERS: readonly WallpaperPreset[] = [
     bot: "#101a1d",
   },
   {
+    id: "win11-bloom",
+    label: "Windows 11 Bloom",
+    sub: "Fluent · Dark",
+    image: "/usr/system/wallpapers/win11_bloom.jpg",
+    thumb: "asset:/wp_win11_bloom.jpg",
+    top: "#030814",
+    mid: "#103A88",
+    bot: "#050E22",
+  },
+  {
     id: "deep-space",
     label: "Deep Space",
     sub: "Obsidian Studio",

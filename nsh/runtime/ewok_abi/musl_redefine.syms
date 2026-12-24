@@ -91,3 +91,7 @@ pwrite64 __musl_pwrite64
 lseek64 __musl_lseek64
 ftruncate64 __musl_ftruncate64
 truncate64 __musl_truncate64
+mkdir __musl_mkdir
+rmdir __musl_rmdir
+unlink __musl_unlink
+rename __musl_rename

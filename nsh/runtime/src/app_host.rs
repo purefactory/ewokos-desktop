@@ -29,7 +29,7 @@ use nsh_platform_ewokos::{
     EwokEnvironmentOptions, EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
     Role, SourceImageCache, Surface, Surfaces, TouchAction, TreeSink, ViewTree, WireModifiers,
     ewokos_environment_full, paint_root, services as nsh_services, services::ServiceRequest,
-    windows::DEFAULT_SIZE,
+    wheel_axis_to_px, windows::DEFAULT_SIZE,
 };
 use serde_json::{Value, json};
 
@@ -38,6 +38,7 @@ use crate::desk_ffi::{
     time_us, win_state, win_type,
 };
 use crate::hibernate::{self, HibernateBounds, HibernateSnapshot};
+use crate::ime::{CaretRect, EngineOutcome, HID as IME_HID, ImeManager, MOD as IME_MOD};
 use crate::services::{
     RuntimeAction, build_wm_windows_json, dispatch_service, display_info_json, display_scale,
 };
@@ -52,7 +53,11 @@ pub const ZYGOTE_QUEUE_DIR: &str = "/tmp/nsh.zygote.d";
 pub const NSH_PROCS_DIR: &str = "/tmp/nsh-procs";
 /// Atomic live shell-switch handoff file polled by `--shell`.
 pub const SHELL_SWITCH_PATH: &str = "/tmp/nsh.shell.switch";
-/// Privileged control command queue forwarded from isolated apps (e.g. Settings) to `--shell`.
+/// Privileged control command dropbox directory forwarded from isolated apps to `--shell`.
+/// Senders write to `w.<pid>.<seq>`, close the fd, and rename to `c.<pid>.<seq>` so
+/// EwokOS `ramfsd` never sees an `unlink` while another process holds an open fd.
+pub const SHELL_CTL_DIR: &str = "/tmp/nsh.shell.d";
+/// Legacy single-file control hook (e.g. `echo mem > /tmp/nsh.shell.cmd` from SSH).
 pub const SHELL_CTL_PATH: &str = "/tmp/nsh.shell.cmd";
 /// Shared live settings snapshot synced across isolated NSH processes.
 pub const DESK_SETTINGS_PATH: &str = "/tmp/desk-settings.json";
@@ -319,7 +324,12 @@ impl AppInstance {
             term_sessions: Vec::new(),
             term_utf8_tail: HashMap::new(),
             assets,
-            input: InputController::new(),
+            input: {
+                let mut ic = InputController::new();
+                ic.set_ui_scale(scale);
+                ic.set_smooth_scroll(true);
+                ic
+            },
             wm_subscribed: false,
             wm_filter: 0,
             had_windows: false,
@@ -1027,6 +1037,35 @@ impl AppInstance {
             }
         }
 
+        // Report focused `<Input>` caret rect & purpose to `deskd` whenever it changes.
+        if !self.is_shell {
+            let t = self.tree.lock().unwrap();
+            for surface in self.surfaces.iter_mut() {
+                if !surface.visible {
+                    continue;
+                }
+                let Some(slot) = self.slots.get_mut(&surface.sid) else {
+                    continue;
+                };
+                if !slot.shown {
+                    continue;
+                }
+                let next_input = self.input.focused_input_state(&t, surface.root, text_engine);
+                if next_input != slot.last_input_state {
+                    slot.last_input_state = next_input;
+                    let _ = desk.text_input_state(
+                        slot.conf.win_id,
+                        next_input.active,
+                        next_input.purpose,
+                        next_input.cursor_x,
+                        next_input.cursor_y,
+                        next_input.cursor_w,
+                        next_input.cursor_h,
+                    );
+                }
+            }
+        }
+
         for slot in self.slots.values_mut() {
             if slot.reclaimed
                 && slot.shown
@@ -1176,8 +1215,10 @@ pub struct MultiAppRuntime {
     trim_image_activity: u64,
     /// Most recent `ewok.settings.changed` payload synced via `/tmp/desk-settings.json`.
     last_settings: Option<Value>,
-    /// Active session shell mode (`"mobile"` or `"desktop"`).
-    session_mode: &'static str,
+    /// System-wide multi-language Input Source & IME manager.
+    ime: ImeManager,
+    /// Last `ime_set_active` boolean sent to `deskd` (avoids redundant RPCs).
+    ime_hw_capture: bool,
 }
 
 impl MultiAppRuntime {
@@ -1239,8 +1280,15 @@ impl MultiAppRuntime {
             t_font.saturating_sub(t_desk) as f64 / 1000.0,
         ));
 
+        let ime = ImeManager::new();
+        let mut ime_hw_capture = false;
         if mode.is_privileged_shell() {
+            let _ = fs::create_dir_all(SHELL_CTL_DIR);
             let _ = fs::write(SHELL_CTL_PATH, "");
+            // Register standard Ctrl+Space global input-source switcher.
+            let _ = desk.key_grab(IME_HID::SPACE, IME_MOD::CTRL, true, 1);
+            ime_hw_capture = ime.should_capture_hardware_keys();
+            let _ = desk.ime_set_active(ime_hw_capture, 0);
         }
 
         let (src_cap, src_bytes, strip_cap, strip_bytes) = match mode {
@@ -1248,10 +1296,63 @@ impl MultiAppRuntime {
             RuntimeMode::App => (32, 8 * 1024 * 1024, 512, 16 * 1024 * 1024),
         };
 
-        let last_settings = fs::read_to_string(DESK_SETTINGS_PATH)
+        let mut init_settings = fs::read_to_string("/etc/desk/settings.json")
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let session_mode = shell_mode_for_path(&load_session_shell());
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(etc_t) = fs::read_to_string("/etc/desk/theme.json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("theme").and_then(Value::as_str).map(str::to_string))
+            && !etc_t.is_empty()
+            && !init_settings.contains_key("theme")
+        {
+            init_settings.insert("theme".to_string(), Value::String(etc_t));
+        }
+        if let Some(live_map) = fs::read_to_string(DESK_SETTINGS_PATH)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+        {
+            for (k, v) in live_map {
+                init_settings.insert(k, v);
+            }
+        }
+        if let Some((_, _, _, name)) = desk.get_theme()
+            && !name.is_empty()
+        {
+            init_settings.insert("theme".to_string(), Value::String(name));
+        }
+        let active_tid = init_settings
+            .get("theme")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("macos-dark")
+            .to_string();
+        let init_rprefs = crate::theme_registry::ThemeResolvePrefs {
+            accent: init_settings
+                .get("accent")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            glass_style: init_settings
+                .get("glassStyle")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            glass_radius: init_settings
+                .get("glassRadius")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32),
+            glass_tint: init_settings
+                .get("glassTint")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+        init_settings.insert(
+            "resolvedTheme".to_string(),
+            crate::theme_registry::resolve_theme(&active_tid, &init_rprefs),
+        );
+        let last_settings = Some(Value::Object(init_settings));
 
         Ok(Self {
             desk,
@@ -1273,7 +1374,8 @@ impl MultiAppRuntime {
             last_trim_us: 0,
             trim_image_activity: 0,
             last_settings,
-            session_mode,
+            ime,
+            ime_hw_capture,
         })
     }
 
@@ -1374,7 +1476,8 @@ impl MultiAppRuntime {
             if slot.role != Role::Normal || !slot.reclaimed || slot.bg_since_us == 0 {
                 return None;
             }
-            let bg_ok = if self.session_mode == "mobile" {
+            let live_mode = shell_mode_for_path(&load_session_shell());
+            let bg_ok = if live_mode == "mobile" {
                 slot.lifecycle >= lifecycle::BACKGROUND
                     || slot.conf.state == win_state::MINIMIZED
                     || !slot.shown
@@ -1569,6 +1672,9 @@ impl MultiAppRuntime {
             let _ = inst.pump();
             inst.apply_window_commands(&self.desk, &self.display, &mut self.win_index);
         }
+        if inst.is_shell && self.mode.is_privileged_shell() {
+            let _ = inst.host.send("ewok.ime.state", self.ime.state_json());
+        }
         let t_engine = time_us();
         inst.paint_and_flush(
             &self.desk,
@@ -1623,13 +1729,19 @@ impl MultiAppRuntime {
             let now_inst = Instant::now();
             for app in &mut self.apps {
                 let t0 = time_us();
-                if let Ok(mut t) = app.tree.lock()
-                    && let Some(sb_dl) = t.expire_overlay_scrollbars(now_inst)
-                {
-                    next_wakeup = Some(match next_wakeup {
-                        Some(cur) => cur.min(sb_dl),
-                        None => sb_dl,
-                    });
+                if let Ok(mut t) = app.tree.lock() {
+                    if let Some(sb_dl) = t.expire_overlay_scrollbars(now_inst) {
+                        next_wakeup = Some(match next_wakeup {
+                            Some(cur) => cur.min(sb_dl),
+                            None => sb_dl,
+                        });
+                    }
+                    if let Some(sc_dl) = app.input.tick_scroll(&mut t, &app.control, now_inst) {
+                        next_wakeup = Some(match next_wakeup {
+                            Some(cur) => cur.min(sc_dl),
+                            None => sc_dl,
+                        });
+                    }
                 }
                 if let Some(dl) = app.pump() {
                     next_wakeup = Some(match next_wakeup {
@@ -1699,7 +1811,7 @@ impl MultiAppRuntime {
             // 5. Poll privileged `--shell` control commands & shell hot-switch triggers.
             let now_poll = time_us();
             if self.mode.is_privileged_shell()
-                && now_poll.saturating_sub(last_shell_check_us) >= 200_000
+                && now_poll.saturating_sub(last_shell_check_us) >= 60_000
             {
                 last_shell_check_us = now_poll;
                 self.poll_shell_switch();
@@ -1717,6 +1829,8 @@ impl MultiAppRuntime {
             // housekeeping ticks (`desk_wait_event` still wakes in microseconds).
             let mut wait_ms = if self.wm_dirty {
                 50
+            } else if self.mode.is_privileged_shell() {
+                60
             } else if self.all_surfaces_reclaimed() && capture_wait_ms.is_none() {
                 10_000
             } else {
@@ -1772,6 +1886,7 @@ impl MultiAppRuntime {
         let mut broadcasts: Vec<(String, Value)> = Vec::new();
         let mut refresh_display = false;
         let mut refresh_wm = false;
+        let mut ime_broadcast = false;
         let runtime_is_privileged = self.mode.is_privileged_shell();
 
         for (idx, app) in self.apps.iter_mut().enumerate() {
@@ -1779,6 +1894,148 @@ impl MultiAppRuntime {
             let caller_inst_id = app.instance_id;
             let caller_is_shell = app.is_shell && runtime_is_privileged;
             while let Ok(req) = app.services_rx.try_recv() {
+                if req.name.starts_with("ime.") {
+                    let args = req.call.data();
+                    match req.name {
+                        "ime.catalog" => {
+                            req.call.reply(Ok(
+                                json!({ "ok": true, "catalog": ImeManager::catalog_json() }),
+                            ));
+                        }
+                        "ime.state" => {
+                            if !runtime_is_privileged {
+                                self.ime.load_persisted();
+                            }
+                            req.call.reply(Ok(
+                                json!({ "ok": true, "state": self.ime.state_json() }),
+                            ));
+                        }
+                        "ime.selectSource" => {
+                            if args.get("next").and_then(Value::as_bool).unwrap_or(false) {
+                                let _ = self.ime.cycle_source();
+                            } else if let Some(id) = args.get("id").and_then(Value::as_str) {
+                                let _ = self.ime.select_source(id);
+                            }
+                            if runtime_is_privileged {
+                                if let Some((pe, cb, ce)) = self.ime.take_preedit_delta() {
+                                    let _ = self.desk.ime_preedit(0, &pe, cb, ce);
+                                }
+                                let cap = self.ime.should_capture_hardware_keys();
+                                if cap != self.ime_hw_capture {
+                                    self.ime_hw_capture = cap;
+                                    let _ = self.desk.ime_set_active(cap, 0);
+                                }
+                                ime_broadcast = true;
+                            } else {
+                                pending_shell_cmds.push(json!({
+                                    "cmd": "ime.selectSource",
+                                    "id": self.ime.active_id(),
+                                }));
+                            }
+                            req.call.reply(Ok(
+                                json!({ "ok": true, "state": self.ime.state_json() }),
+                            ));
+                        }
+                        "ime.setSources" => {
+                            self.ime.apply_config_json(args, true);
+                            if runtime_is_privileged {
+                                if let Some((pe, cb, ce)) = self.ime.take_preedit_delta() {
+                                    let _ = self.desk.ime_preedit(0, &pe, cb, ce);
+                                }
+                                let cap = self.ime.should_capture_hardware_keys();
+                                if cap != self.ime_hw_capture {
+                                    self.ime_hw_capture = cap;
+                                    let _ = self.desk.ime_set_active(cap, 0);
+                                }
+                                ime_broadcast = true;
+                            } else {
+                                pending_shell_cmds.push(json!({
+                                    "cmd": "ime.setSources",
+                                    "config": args.clone(),
+                                }));
+                            }
+                            req.call.reply(Ok(
+                                json!({ "ok": true, "state": self.ime.state_json() }),
+                            ));
+                        }
+                        "ime.key" => {
+                            if !caller_is_shell {
+                                req.call
+                                    .reply(Err("access denied: ime.key requires shell role".to_string()));
+                                continue;
+                            }
+                            let keycode =
+                                args.get("keycode").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let modifiers =
+                                args.get("modifiers").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let ascii = args
+                                .get("ascii")
+                                .and_then(Value::as_u64)
+                                .map(|v| (v & 0xFF) as u8)
+                                .or_else(|| {
+                                    args.get("ch")
+                                        .and_then(Value::as_str)
+                                        .and_then(|s| s.as_bytes().first().copied())
+                                        .filter(|&b| (0x20..0x7f).contains(&b))
+                                })
+                                .unwrap_or(0);
+                            let outcome = self.ime.process_key_event(keycode, true, modifiers, ascii);
+                            let _ = self.ime.process_key_event(keycode, false, modifiers, 0);
+                            if !outcome.consumed {
+                                let _ = self.desk.inject_key(keycode, true, modifiers, ascii as u32);
+                                let _ = self.desk.inject_key(keycode, false, modifiers, 0);
+                            } else {
+                                if let Some(ref commit) = outcome.commit {
+                                    let _ = self.desk.ime_commit(0, commit);
+                                }
+                                if let Some((pe, cb, ce)) = self.ime.take_preedit_delta() {
+                                    let _ = self.desk.ime_preedit(0, &pe, cb, ce);
+                                }
+                                if outcome.state_changed {
+                                    ime_broadcast = true;
+                                }
+                            }
+                            req.call.reply(Ok(json!({
+                                "ok": true,
+                                "consumed": outcome.consumed,
+                                "state": self.ime.state_json(),
+                            })));
+                        }
+                        "ime.pick" => {
+                            if !caller_is_shell {
+                                req.call
+                                    .reply(Err("access denied: ime.pick requires shell role".to_string()));
+                                continue;
+                            }
+                            let outcome = if args.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                                self.ime.reset_composition();
+                                EngineOutcome::consumed_preedit_cleared()
+                            } else if args.get("raw").and_then(Value::as_bool).unwrap_or(false) {
+                                self.ime.commit_raw()
+                            } else if let Some(delta) = args.get("delta").and_then(Value::as_i64) {
+                                self.ime.page_candidates(delta as i32)
+                            } else if let Some(index) = args.get("index").and_then(Value::as_u64) {
+                                self.ime.select_candidate(index as usize)
+                            } else {
+                                EngineOutcome::consumed_noop()
+                            };
+                            if let Some(ref commit) = outcome.commit {
+                                let _ = self.desk.ime_commit(0, commit);
+                            }
+                            if let Some((pe, cb, ce)) = self.ime.take_preedit_delta() {
+                                let _ = self.desk.ime_preedit(0, &pe, cb, ce);
+                            }
+                            ime_broadcast = true;
+                            req.call.reply(Ok(
+                                json!({ "ok": true, "state": self.ime.state_json() }),
+                            ));
+                        }
+                        _ => {
+                            req.call.reply(Err("unknown ime service".to_string()));
+                        }
+                    }
+                    continue;
+                }
                 let target_win_id = match req.call.data().get("window").and_then(Value::as_str) {
                     Some(name) if !name.is_empty() => app.desk_win_id_for_name(name),
                     _ => caller_win_id,
@@ -1892,10 +2149,19 @@ impl MultiAppRuntime {
         if refresh_display {
             self.refresh_display();
         }
+        if ime_broadcast {
+            self.broadcast_ime_state();
+        }
 
-        for (name, payload) in broadcasts {
+        for (name, mut payload) in broadcasts {
             if name == "ewok.settings.changed" {
                 self.merge_and_persist_settings(&payload);
+                if let Some(ref cur) = self.last_settings
+                    && let Some(rt) = cur.get("resolvedTheme")
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("resolvedTheme".to_string(), rt.clone());
+                }
             }
             for app in &self.apps {
                 let _ = app.host.send(&name, payload.clone());
@@ -1908,46 +2174,18 @@ impl MultiAppRuntime {
             }
         }
 
-        if !pending_shell_cmds.is_empty() {
-            for cmd in pending_shell_cmds {
-                if self.mode.is_privileged_shell() {
-                    self.execute_shell_command(&cmd);
-                } else if let Ok(line) = serde_json::to_string(&cmd) {
-                    use std::io::Write as _;
-                    let payload = format!("{line}\n");
-                    let wrote = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(SHELL_CTL_PATH)
-                        .and_then(|mut f| f.write_all(payload.as_bytes()))
-                        .is_ok();
-                    if !wrote {
-                        let tmp = format!("{SHELL_CTL_PATH}.tmp");
-                        let ok = if fs::write(&tmp, &payload).is_ok() {
-                            fs::rename(&tmp, SHELL_CTL_PATH).is_ok()
-                        } else {
-                            fs::write(SHELL_CTL_PATH, &payload).is_ok()
-                        };
-                        if !ok {
-                            klog_line(&format!("nsh: failed to forward shell cmd: {line}"));
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some(shell) = pending_shell_switch {
             if self.mode.is_privileged_shell() {
                 self.switch_shell(&shell);
             } else {
                 // Isolated unprivileged app (e.g. System Settings): hand off to `--shell`
-                // via atomic trigger file and notify local apps.
-                let tmp = format!("{SHELL_SWITCH_PATH}.tmp");
-                if fs::write(&tmp, format!("{shell}\n")).is_ok() {
-                    let _ = fs::rename(&tmp, SHELL_SWITCH_PATH);
-                } else {
-                    let _ = fs::write(SHELL_SWITCH_PATH, format!("{shell}\n"));
-                }
+                // through the race-free per-command queue (`SHELL_CTL_DIR/c.<pid>.<seq>`)
+                // so EwokOS `ramfsd` never suffers partial-read / open-fd unlink races on
+                // a shared single file.
+                pending_shell_cmds.push(json!({
+                    "op": "shell.switch",
+                    "shell": shell,
+                }));
                 let mode = crate::tsx_loader::shell_mode_for_path(&shell);
                 for app in &self.apps {
                     let _ = app.host.send(
@@ -1957,16 +2195,88 @@ impl MultiAppRuntime {
                 }
             }
         }
+
+        if !pending_shell_cmds.is_empty() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CTL_SEQ: AtomicU32 = AtomicU32::new(1);
+
+            for cmd in pending_shell_cmds {
+                if self.mode.is_privileged_shell() {
+                    self.execute_shell_command(&cmd);
+                } else if let Ok(line) = serde_json::to_string(&cmd) {
+                    let _ = fs::create_dir_all(SHELL_CTL_DIR);
+                    let pid = std::process::id();
+                    let seq = CTL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let payload = format!("{line}\n");
+                    let staging = format!("{SHELL_CTL_DIR}/w.{pid}.{seq}");
+                    let ready = format!("{SHELL_CTL_DIR}/c.{pid}.{seq}");
+                    // Write + close staging file completely BEFORE exposing as `c.*`
+                    // so the shell never opens or unlinks an fd-open ramfs inode.
+                    let ok = if fs::write(&staging, payload.as_bytes()).is_ok() {
+                        if fs::rename(&staging, &ready).is_ok() {
+                            true
+                        } else {
+                            let _ = fs::remove_file(&staging);
+                            fs::write(&ready, payload.as_bytes()).is_ok()
+                        }
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        klog_line(&format!("nsh: failed to forward shell cmd: {line}"));
+                    }
+                }
+            }
+        }
     }
 
     fn poll_shell_switch(&mut self) {
-        // Take the queue by renaming it: a command appended while this batch is
-        // read starts a new file instead of being wiped with the old one.
-        let taken = format!("{SHELL_CTL_PATH}.taken");
-        if fs::rename(SHELL_CTL_PATH, &taken).is_ok()
-            && let Ok(raw_cmds) = fs::read_to_string(&taken)
+        // Drain race-free per-command files from `/tmp/nsh.shell.d/c.*`.
+        // Senders finish writing & closing `w.*` before renaming to `c.*`, and we
+        // finish reading & closing each `c.*` before unlinking it — zero open-fd
+        // overlap in EwokOS `ramfsd`.
+        if let Ok(entries) = fs::read_dir(SHELL_CTL_DIR) {
+            let mut ready_files: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    name.starts_with("c.").then_some(name)
+                })
+                .collect();
+            ready_files.sort();
+            for name in ready_files {
+                let path = format!("{SHELL_CTL_DIR}/{name}");
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if !content.ends_with('\n') {
+                    // Fallback direct-write still in flight; retry next tick.
+                    continue;
+                }
+                let _ = fs::remove_file(&path);
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed == "mem" {
+                        self.log_memory();
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(cmd) => self.execute_shell_command(&cmd),
+                        Err(e) => klog_line(&format!("nsh-shell: invalid ctl cmd '{trimmed}': {e}")),
+                    }
+                }
+            }
+        }
+
+        // Legacy single-file hook (e.g. manual `echo mem > /tmp/nsh.shell.cmd`).
+        // Truncate in-place — NEVER rename/unlink a shared file on ramfsd.
+        if let Ok(raw_cmds) = fs::read_to_string(SHELL_CTL_PATH)
+            && !raw_cmds.trim().is_empty()
         {
-            let _ = fs::remove_file(&taken);
+            let _ = fs::write(SHELL_CTL_PATH, "");
             for line in raw_cmds.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -1986,6 +2296,10 @@ impl MultiAppRuntime {
         let Ok(raw) = fs::read_to_string(SHELL_SWITCH_PATH) else {
             return;
         };
+        if !raw.ends_with('\n') {
+            // Direct write still in flight on ramfsd; retry next tick without unlinking.
+            return;
+        }
         let _ = fs::remove_file(SHELL_SWITCH_PATH);
         let target = raw.trim();
         if crate::tsx_loader::is_valid_shell_target(target) {
@@ -1999,6 +2313,12 @@ impl MultiAppRuntime {
         };
         match op {
             "theme.set" => {
+                // Persist /tmp/desk-settings.json FIRST (single authoritative writer)
+                // BEFORE `desk.set_theme` broadcasts DESK_EVT_THEME_CHANGED to all apps,
+                // guaranteeing every app reads the freshly written snapshot with zero races.
+                if let Some(bc) = cmd.get("broadcast") {
+                    self.merge_and_persist_settings(bc);
+                }
                 let flags = cmd.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let scheme = cmd.get("scheme").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let accent = cmd.get("accent").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -2011,7 +2331,6 @@ impl MultiAppRuntime {
                     klog_line(&format!("nsh-shell: delegated theme.set failed (rc={rc})"));
                 }
                 if let Some(bc) = cmd.get("broadcast") {
-                    self.merge_and_persist_settings(bc);
                     for app in &self.apps {
                         let _ = app.host.send("ewok.settings.changed", bc.clone());
                     }
@@ -2056,6 +2375,25 @@ impl MultiAppRuntime {
                     }
                 }
             }
+            "ime.selectSource" => {
+                if let Some(id) = cmd.get("id").and_then(Value::as_str) {
+                    let _ = self.ime.select_source(id);
+                } else {
+                    let _ = self.ime.cycle_source();
+                }
+                self.sync_ime_to_desk_and_shell(None, true);
+            }
+            "ime.setSources" => {
+                if let Some(cfg) = cmd.get("config") {
+                    self.ime.apply_config_json(cfg, true);
+                    self.sync_ime_to_desk_and_shell(None, true);
+                }
+            }
+            "shell.switch" => {
+                if let Some(target) = cmd.get("shell").and_then(Value::as_str) {
+                    self.switch_shell(target);
+                }
+            }
             "display.setConfig" => {
                 let mask = cmd.get("mask").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let rot = cmd.get("rotation").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -2081,23 +2419,41 @@ impl MultiAppRuntime {
             return;
         }
         if self.apps.iter().any(|a| a.is_shell && a.source_path == target) {
+            // Notify active shell so it can re-assert its authoritative WM policy
+            // (preserving flags like NO_IMPLICIT_MENUBAR for Win11 themes).
+            let mode = crate::tsx_loader::shell_mode_for_path(target);
+            for app in &self.apps {
+                let _ = app.host.send(
+                    "ewok.session.changed",
+                    json!({ "shell": target, "mode": mode }),
+                );
+            }
             return;
         }
         klog_line(&format!("nsh-shell: live switching active shell -> {target}"));
 
-        // Remember currently active shell instance(s) so we keep them on screen
-        // until the replacement shell has launched, applied policy, and painted
-        // its initial surfaces (no black flash frame; automatic fallback on error).
-        let old_shell_ids: Vec<u32> = self
-            .apps
-            .iter()
-            .filter(|a| a.is_shell)
-            .map(|a| a.instance_id)
-            .collect();
+        // Remember currently active shell instance(s) so we keep their surfaces on
+        // screen until the replacement shell has painted (no black flash frame),
+        // while immediately revoking their shell privilege and draining queued
+        // requests so the outgoing shell can never clobber the incoming shell's
+        // WM policy or display insets during warm-pump.
+        let mut old_shell_ids: Vec<u32> = Vec::new();
+        for app in &mut self.apps {
+            if app.is_shell {
+                old_shell_ids.push(app.instance_id);
+                app.is_shell = false;
+                while app.services_rx.try_recv().is_ok() {}
+            }
+        }
 
         let new_id = match self.launch_app(target, None) {
             Ok(id) => id,
             Err(err) => {
+                for app in &mut self.apps {
+                    if old_shell_ids.contains(&app.instance_id) {
+                        app.is_shell = true;
+                    }
+                }
                 klog_line(&format!(
                     "nsh-shell: launch '{target}' failed (keeping current shell): {err}"
                 ));
@@ -2166,6 +2522,39 @@ impl MultiAppRuntime {
         }
     }
 
+    fn broadcast_ime_state(&self) {
+        let payload = self.ime.state_json();
+        for app in &self.apps {
+            if app.is_shell {
+                let _ = app.host.send("ewok.ime.state", payload.clone());
+            }
+        }
+    }
+
+    fn sync_ime_to_desk_and_shell(&mut self, outcome: Option<EngineOutcome>, force_broadcast: bool) {
+        let mut changed = force_broadcast;
+        if let Some(out) = outcome {
+            if let Some(ref text) = out.commit {
+                let _ = self.desk.ime_commit(0, text);
+            }
+            if out.state_changed {
+                changed = true;
+            }
+        }
+        if let Some((preedit, cb, ce)) = self.ime.take_preedit_delta() {
+            let _ = self.desk.ime_preedit(0, &preedit, cb, ce);
+            changed = true;
+        }
+        let cap = self.ime.should_capture_hardware_keys();
+        if cap != self.ime_hw_capture {
+            self.ime_hw_capture = cap;
+            let _ = self.desk.ime_set_active(cap, 0);
+        }
+        if changed {
+            self.broadcast_ime_state();
+        }
+    }
+
     fn push_wm_windows(&mut self) {
         let scale = display_scale(&self.display);
         let mut cache: HashMap<u32, Value> = HashMap::new();
@@ -2221,23 +2610,60 @@ impl MultiAppRuntime {
         match (&mut self.last_settings, patch) {
             (Some(Value::Object(dst)), Value::Object(src)) => {
                 for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
+                    if k != "resolvedTheme" {
+                        dst.insert(k.clone(), v.clone());
+                    }
                 }
             }
             _ => {
                 self.last_settings = Some(patch.clone());
             }
         }
-        if let Some(ref cur) = self.last_settings
-            && let Ok(text) = serde_json::to_string(cur)
-        {
-            let _ = fs::write(DESK_SETTINGS_PATH, text);
+        if let Some(Value::Object(cur)) = &mut self.last_settings {
+            let mut to_persist = cur.clone();
+            to_persist.remove("resolvedTheme");
+            if let Ok(text) = serde_json::to_string(&Value::Object(to_persist)) {
+                let _ = fs::write(DESK_SETTINGS_PATH, text);
+            }
+            let tid = cur
+                .get("theme")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.desk.get_theme().map(|(_, _, _, n)| n))
+                .unwrap_or_else(|| "macos-dark".to_string());
+            if !tid.is_empty() {
+                let _ = fs::write("/tmp/desk-theme.txt", &tid);
+            }
+            let rprefs = crate::theme_registry::ThemeResolvePrefs {
+                accent: cur
+                    .get("accent")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                glass_style: cur
+                    .get("glassStyle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                glass_radius: cur
+                    .get("glassRadius")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32),
+                glass_tint: cur
+                    .get("glassTint")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            cur.insert(
+                "resolvedTheme".to_string(),
+                crate::theme_registry::resolve_theme(&tid, &rprefs),
+            );
         }
     }
 
     fn push_env_to_all(&mut self) {
         let scale = display_scale(&self.display);
         for app in &mut self.apps {
+            app.input.set_ui_scale(scale);
             app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {
                 width: app.viewport.0,
                 height: app.viewport.1,
@@ -2261,6 +2687,7 @@ impl MultiAppRuntime {
             for app in &mut self.apps {
                 app.moving_win = None;
                 app.viewport = (d.width.max(1), d.height.max(1));
+                app.input.set_ui_scale(new_scale);
                 app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {
                     width: app.viewport.0,
                     height: app.viewport.1,
@@ -2325,11 +2752,62 @@ impl MultiAppRuntime {
                 for app in &self.apps {
                     let _ = app.host.send("ewok.theme.changed", payload.clone());
                 }
-                // Cross-process sync: replay /tmp/desk-settings.json to apps when
-                // theme changes arrive from a separate Shell process.
-                if let Ok(text) = fs::read_to_string("/tmp/desk-settings.json")
-                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+                // Cross-process sync: read the serialized /tmp/desk-settings.json snapshot
+                // written by `--shell` prior to broadcasting THEME_CHANGED, with pure-IPC
+                // `desk.get_theme()` fallback so apps still switch themes even without /tmp.
+                let mut synced = fs::read_to_string(DESK_SETTINGS_PATH)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if !synced.contains_key("theme")
+                    && let Some((_, scheme, accent, name)) = self.desk.get_theme()
                 {
+                    if !name.is_empty() {
+                        synced.insert("theme".to_string(), Value::String(name));
+                    }
+                    synced.insert(
+                        "colorScheme".to_string(),
+                        Value::String(if scheme == 1 { "dark" } else { "light" }.to_string()),
+                    );
+                    if accent != 0 {
+                        synced.insert(
+                            "accent".to_string(),
+                            Value::String(format!("#{:06x}", accent & 0x00ff_ffff)),
+                        );
+                    }
+                }
+                if !synced.is_empty() {
+                    let theme_id = synced
+                        .get("theme")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| self.desk.get_theme().map(|(_, _, _, n)| n))
+                        .unwrap_or_else(|| "macos-dark".to_string());
+                    let rprefs = crate::theme_registry::ThemeResolvePrefs {
+                        accent: synced
+                            .get("accent")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        glass_style: synced
+                            .get("glassStyle")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        glass_radius: synced
+                            .get("glassRadius")
+                            .and_then(Value::as_i64)
+                            .map(|n| n as i32),
+                        glass_tint: synced
+                            .get("glassTint")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    };
+                    synced.insert(
+                        "resolvedTheme".to_string(),
+                        crate::theme_registry::resolve_theme(&theme_id, &rprefs),
+                    );
+                    let val = Value::Object(synced);
                     self.last_settings = Some(val.clone());
                     for app in &self.apps {
                         let _ = app.host.send("ewok.settings.changed", val.clone());
@@ -2406,6 +2884,53 @@ impl MultiAppRuntime {
                 }
                 return;
             }
+            evt::GLOBAL_KEY => {
+                // Global hotkey grab id 1 = Ctrl+Space (switch active input source).
+                if self.mode.is_privileged_shell() && ev.u1 != 0 && ev.u3 == 1 {
+                    self.ime.reset_composition();
+                    let _ = self.ime.cycle_source();
+                    self.sync_ime_to_desk_and_shell(None, true);
+                }
+                return;
+            }
+            evt::TEXT_INPUT_STATE => {
+                if self.mode.is_privileged_shell() {
+                    let scale = display_scale(&self.display).max(1.0);
+                    let rect = CaretRect {
+                        x: (ev.i0 as f32 / scale).round() as i32,
+                        y: (ev.i1 as f32 / scale).round() as i32,
+                        w: (ev.i2 as f32 / scale).round() as i32,
+                        h: (ev.i3 as f32 / scale).round() as i32,
+                    };
+                    let changed = self
+                        .ime
+                        .set_text_input_state(ev.win_id, ev.u0 != 0, ev.u1, ev.u2, rect);
+                    if changed {
+                        self.sync_ime_to_desk_and_shell(None, true);
+                    }
+                }
+                return;
+            }
+            evt::IME_KEY => {
+                if self.mode.is_privileged_shell() {
+                    let keycode = ev.u0;
+                    let pressed = ev.u1 != 0;
+                    let modifiers = ev.u2;
+                    let ascii = (ev.u3 & 0xFF) as u8;
+                    let outcome = self.ime.process_key_event(keycode, pressed, modifiers, ascii);
+                    if !outcome.consumed {
+                        let _ = self.desk.inject_key(
+                            keycode,
+                            pressed,
+                            modifiers,
+                            if pressed { ascii as u32 } else { 0 },
+                        );
+                    } else {
+                        self.sync_ime_to_desk_and_shell(Some(outcome), false);
+                    }
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -2460,9 +2985,16 @@ impl MultiAppRuntime {
                         slot.note_background(time_us());
                     } else if was_min {
                         slot.clear_background_timer();
+                        // Immediately lift lifecycle out of BACKGROUND so the
+                        // very next `paint_and_flush` paints & commits without
+                        // waiting for a separate `WIN_LIFECYCLE` round-trip.
+                        if slot.lifecycle >= lifecycle::BACKGROUND {
+                            slot.lifecycle = lifecycle::INACTIVE;
+                        }
                         if slot.reclaimed {
                             slot.restore_surface(&self.desk, &self.images);
                         }
+                        slot.repaint_pending = true;
                     }
                 }
                 if let Some(vis) = vis_changed {
@@ -2525,7 +3057,10 @@ impl MultiAppRuntime {
             }
             evt::WIN_FOCUS_OUT => {
                 if let Ok(mut t) = app.tree.lock() {
-                    app.input.handle_window_focus(&mut t, &app.control, false);
+                    app.input.handle_window_blur(&mut t, &app.control);
+                }
+                if let Some(slot) = app.slots.get_mut(&sid) {
+                    slot.last_input_state = Default::default();
                 }
                 app.on_blur(&self.desk, sid);
             }
@@ -2638,7 +3173,9 @@ impl MultiAppRuntime {
                     return;
                 };
                 let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
-                let delta = ev.i2;
+                let scale = display_scale(&self.display);
+                app.input.set_ui_scale(scale);
+                let delta = wheel_axis_to_px(ev.i2, scale);
                 let (dx, dy) = if ev.u0 == input::AXIS_HORIZONTAL {
                     (delta, 0)
                 } else {
@@ -2700,6 +3237,18 @@ impl MultiAppRuntime {
                         Some(s),
                         WireModifiers(0),
                     );
+                }
+            }
+            evt::IME_PREEDIT => {
+                let len = (ev.text_len as usize).min(ev.text.len());
+                if let Ok(s) = std::str::from_utf8(&ev.text[..len])
+                    && let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
+                    && let Ok(mut t) = app.tree.lock()
+                {
+                    app.input.set_root(root);
+                    let cb = ev.i0.max(0) as usize;
+                    let ce = ev.i1.max(0) as usize;
+                    let _ = app.input.handle_ime_preedit(&mut t, s, cb, ce);
                 }
             }
             evt::WIN_LIFECYCLE => {

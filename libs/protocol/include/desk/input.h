@@ -239,6 +239,13 @@ static inline uint32_t desk_gesture_meta_grab_id(uint32_t meta) {
 #define DESK_INPUT_PURPOSE_URL      4u
 #define DESK_INPUT_PURPOSE_SEARCH   5u
 
+/* High bits of DESK_EVT_TEXT_INPUT_STATE.flags populated by deskd (v1.3):
+ * allow the Shell to auto-show the built-in soft keyboard when no external
+ * hardware keyboard is connected/active, and auto-dismiss it when physical
+ * typing begins. */
+#define DESK_TEXT_INPUT_FLAG_HW_KBD_PRESENT (1u << 16)
+#define DESK_TEXT_INPUT_FLAG_HW_KBD_ACTIVE  (1u << 17)
+
 #ifdef __cplusplus
 }
 #endif

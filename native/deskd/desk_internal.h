@@ -75,6 +75,16 @@ typedef struct {
     uint32_t tl_disabled_fill, tl_disabled_ring;
     uint32_t tl_glyph, tl_highlight;
     int32_t  tl_d, tl_pitch, tl_pad, tl_hit, tl_hover_pct, tl_glyph_alpha_disabled;
+    bool     tl_mono;
+    /* v2 parameterized window chrome layout & button style */
+    uint8_t  btn_side;       /* 0 = left (macOS), 1 = right (Windows/Linux) */
+    uint8_t  btn_style;      /* 0 = traffic-light, 1 = caption, 2 = pill */
+    uint8_t  title_align;    /* 0 = center, 1 = left */
+    int      btn_order[3];   /* HIT_CLOSE / HIT_MINIMIZE / HIT_MAXIMIZE left->right */
+    int32_t  btn_w, btn_h;
+    uint32_t btn_fg, btn_fg_inactive;
+    uint32_t btn_hover_bg, btn_pressed_bg;
+    uint32_t btn_close_hover_bg, btn_close_hover_fg;
     int32_t  title_font_px, menubar_h;
     char     title_font[24];
     /* Display output color filter (0=none, 1=mono, 2=duotone) */
@@ -230,7 +240,10 @@ typedef struct {
     bool resize_snap_alpha;
     uint32_t lifecycle;          /* v1.3: DESK_LIFECYCLE_* */
     bool auto_maximized;         /* true iff maximized automatically by mobile/kiosk WM policy */
+    bool mobile_minimized;       /* true iff minimized by mobile/kiosk Home switch (not user desktop minimize) */
     bool detached_opaque;        /* remembers OPAQUE flag while surface is detached in background */
+    bool has_min_target;         /* true iff Shell bound an explicit Genie icon rect for this window */
+    desk_rect_t min_target;      /* screen-space physical px rect of the app's Dock/Taskbar icon */
 } win_t;
 
 typedef struct {
@@ -373,6 +386,8 @@ extern uint32_t g_wp_gen;
 extern desk_perf_t g_perf;
 extern desk_rotation_t g_rotation;
 extern bool g_has_touch;
+extern bool g_has_hw_keyboard;
+extern bool g_hw_keyboard_active;
 extern desk_shape_t g_shape;
 extern bool g_shape_nonrect;
 extern desk_rect_t g_safe;
@@ -418,6 +433,9 @@ extern key_grab_t g_key_grabs[DESK_MAX_KEY_GRABS];
 extern gesture_grab_t g_gesture_grabs[DESK_MAX_GESTURE_GRABS];
 extern conn_t* g_ime_conn;
 extern int32_t g_ime_win_id;
+extern bool g_ime_active;
+extern uint32_t g_ime_purpose;
+extern desk_evt_text_input_state_t g_ime_last_ev;
 extern bool g_dnd_active;
 extern conn_t* g_dnd_src_conn;
 extern int32_t g_dnd_src_win_id;
@@ -489,6 +507,8 @@ void update_window_lifecycles(uint32_t reason);
 void set_display_power(uint32_t state, uint32_t reason);
 void broadcast_theme_changed(void);
 conn_t* find_ime_conn(void);
+uint32_t ime_hw_kbd_flags(void);
+void ime_push_text_input_state(void);
 void ime_notify_inactive(int32_t win_id);
 bool conn_can_set_win_state(const conn_t* c, const win_t* w);
 bool win_is_ancestor(int32_t maybe_ancestor_id, int32_t win_id);

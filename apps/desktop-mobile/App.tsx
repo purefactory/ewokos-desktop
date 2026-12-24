@@ -23,7 +23,8 @@ import {
 import { computeControlShadeBounds, ControlShade } from "./ControlShade";
 import { HomeScreen } from "./HomeScreen";
 import { computeRecentsBounds, RecentsOverlay } from "./RecentsOverlay";
-import { VirtualKeyboard } from "./shared/keyboard";
+import { CandidatePopup } from "./shared/ime";
+import { createVirtualKeyboardController, VirtualKeyboard } from "./shared/keyboard";
 import {
   type AppEntry,
   connectShell,
@@ -49,7 +50,7 @@ import { STATUS_BAR_H, StatusBar } from "./StatusBar";
 function MobileShell() {
   const showRecents = signal(false);
   const showShade = signal(false);
-  const showKeyboard = signal(false);
+  const keyboard = createVirtualKeyboardController();
   const showAssistiveMenu = signal(false);
   const assistiveAnchor = signal<AssistiveAnchor>(DEFAULT_ASSISTIVE_ANCHOR);
   const gestureCancelTick = signal(0);
@@ -340,18 +341,26 @@ function MobileShell() {
         open={showShade}
         width={width}
         height={height}
-        keyboardOpen={showKeyboard}
-        onToggleKeyboard={() => showKeyboard.set(!showKeyboard())}
+        keyboardOpen={keyboard.open}
+        onToggleKeyboard={keyboard.toggle}
         onClose={() => showShade.set(false)}
         onLaunchApp={launchApp}
       />
 
       <VirtualKeyboard
-        open={showKeyboard}
+        open={keyboard.open}
         displayWidth={width}
         displayHeight={height}
         tokens={shellTokens}
-        onClose={() => showKeyboard.set(false)}
+        topInset={() => STATUS_BAR_H}
+        onClose={keyboard.close}
+      />
+
+      <CandidatePopup
+        keyboardOpen={keyboard.open}
+        displayWidth={width}
+        displayHeight={height}
+        tokens={shellTokens}
       />
 
       <AssistiveMenu

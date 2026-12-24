@@ -78,6 +78,10 @@ void desk_anim_set(desk_anim_state_t* a, uint32_t flags,
 /* Start macOS-style smooth open animation (0.88x + slight lift -> 1.0x). */
 void desk_anim_start_open(desk_anim_state_t* a, uint32_t duration_ms, uint64_t now_ms);
 
+/* Start iOS/iPadOS bottom-edge slide-in animation (from_ty -> 0) atomically on first commit. */
+void desk_anim_start_slide_in(desk_anim_state_t* a, int32_t from_ty,
+        uint32_t duration_ms, uint64_t now_ms);
+
 /* Start (or seamlessly reverse mid-flight) macOS Maximize <-> Restore bounds zoom. */
 void desk_anim_start_zoom(desk_anim_state_t* a,
         const desk_rect_t* from, const desk_rect_t* to,

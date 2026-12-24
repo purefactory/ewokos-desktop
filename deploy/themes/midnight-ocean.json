@@ -1,5 +1,10 @@
 {
   "name": "midnight-ocean",
+  "displayName": "Midnight",
+  "subtitle": "Sapphire",
+  "author": "EwokOS",
+  "version": "1.0.0",
+  "order": 30,
   "extends": "macos-dark",
   "tokens": {
     "--color-accent": "#38BDF8",

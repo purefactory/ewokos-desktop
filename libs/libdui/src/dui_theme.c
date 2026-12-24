@@ -23,9 +23,9 @@
 #endif
 
 #define THEME_MAX_TOKENS 320
-#define THEME_NAME_LEN   48
+#define THEME_NAME_LEN   64
 #define THEME_VAL_LEN    96
-#define THEME_PATH_LEN   160
+#define THEME_PATH_LEN   256
 #define THEME_MAX_CHAIN  8
 
 typedef enum { TK_COLOR = 0, TK_PX, TK_STR } tok_kind_t;
@@ -35,173 +35,196 @@ typedef struct {
     tok_kind_t  kind;
     const char* value;
     bool        font;   /* px clamped to >= DUI_FONT_MIN_PX */
+    bool        pt2x;   /* v1 px authored at 2x baseline; v2 unit="pt" multiplies by 2 */
 } tok_def_t;
 
 /* Compiled-in default table = macos-light (spec §1-§3). Token names are the
  * contract documented in docs/theme-tokens-v1.md. */
 static const tok_def_t k_defaults[] = {
     /* global */
-    { "--color-accent",            TK_COLOR, "#6EA8FF", false },
-    { "--color-text",              TK_COLOR, "#FFFFFF", false },
-    { "--color-text-secondary",    TK_COLOR, "#C9CDD8", false },
-    { "--color-text-muted",        TK_COLOR, "#9AA0AC", false },
-    { "--text-caption-px",         TK_PX,    "15px", true },
-    { "--text-small-px",           TK_PX,    "17px", true },
-    { "--text-body-px",            TK_PX,    "20px", true },
-    { "--text-title-px",           TK_PX,    "24px", true },
-    { "--font-ui",                 TK_STR,   "ui", false },
+    { "--color-accent",            TK_COLOR, "#6EA8FF", false, false },
+    { "--color-text",              TK_COLOR, "#FFFFFF", false, false },
+    { "--color-text-secondary",    TK_COLOR, "#C9CDD8", false, false },
+    { "--color-text-muted",        TK_COLOR, "#9AA0AC", false, false },
+    { "--text-caption-px",         TK_PX,    "15px", true,  true  },
+    { "--text-small-px",           TK_PX,    "17px", true,  true  },
+    { "--text-body-px",            TK_PX,    "20px", true,  true  },
+    { "--text-title-px",           TK_PX,    "24px", true,  true  },
+    { "--font-ui",                 TK_STR,   "ui",   false, false },
 
-    /* window chrome (deskd, spec §1) */
-    { "--win-radius",              TK_PX,    "10px", false },
-    { "--win-border",              TK_PX,    "1px", false },
-    { "--title-h",                 TK_PX,    "38px", false },
-    { "--titlebar-active-top",     TK_COLOR, "#3A3D45F0", false },
-    { "--titlebar-active-bottom",  TK_COLOR, "#2C2F36F0", false },
-    { "--titlebar-inactive-top",   TK_COLOR, "#2B2E35E0", false },
-    { "--titlebar-inactive-bottom",TK_COLOR, "#24272DE0", false },
-    { "--titlebar-highlight",      TK_COLOR, "#FFFFFF1F", false },
-    { "--titlebar-hairline",       TK_COLOR, "#00000059", false },
-    { "--color-title-active",      TK_COLOR, "#F5F6F8", false },
-    { "--color-title-inactive",    TK_COLOR, "#9AA0AC", false },
-    { "--win-border-outer",        TK_COLOR, "#00000066", false },
-    { "--win-border-inner",        TK_COLOR, "#FFFFFF14", false },
-    { "--win-shadow-color",        TK_COLOR, "#000000", false },
-    { "--win-shadow-blur",         TK_PX,    "32px", false },
-    { "--win-shadow-dy",           TK_PX,    "8px", false },
-    { "--win-shadow-alpha-active", TK_PX,    "30", false },
-    { "--win-shadow-alpha-inactive",TK_PX,   "16", false },
-    { "--traffic-close",           TK_COLOR, "#FF5F57", false },
-    { "--traffic-close-ring",      TK_COLOR, "#E0443E", false },
-    { "--traffic-minimize",        TK_COLOR, "#FEBC2E", false },
-    { "--traffic-minimize-ring",   TK_COLOR, "#DEA123", false },
-    { "--traffic-maximize",        TK_COLOR, "#28C840", false },
-    { "--traffic-maximize-ring",   TK_COLOR, "#1DAD2B", false },
-    { "--traffic-inactive",        TK_COLOR, "#4A4D55", false },
-    { "--traffic-inactive-ring",   TK_COLOR, "#5D6068", false },
-    { "--traffic-disabled",        TK_COLOR, "#3A3D45", false },
-    { "--traffic-disabled-ring",   TK_COLOR, "#4A4D55", false },
-    { "--traffic-glyph",           TK_COLOR, "#0000004D", false },
-    { "--traffic-highlight",       TK_COLOR, "#FFFFFF22", false },
-    { "--traffic-d",               TK_PX,    "12px", false },
-    { "--traffic-pitch",           TK_PX,    "20px", false },
-    { "--traffic-pad",             TK_PX,    "14px", false },
-    { "--traffic-hit",             TK_PX,    "20px", false },
-    { "--traffic-hover-pct",       TK_PX,    "12", false },
-    { "--traffic-glyph-alpha-disabled", TK_PX, "48", false },
+    /* window chrome (deskd, spec §1 + v2 parameterized layout) */
+    { "--win-radius",              TK_PX,    "10px", false, true  },
+    { "--win-border",              TK_PX,    "1px",  false, false },
+    { "--title-h",                 TK_PX,    "38px", false, true  },
+    { "--titlebar-active-top",     TK_COLOR, "#3A3D45F0", false, false },
+    { "--titlebar-active-bottom",  TK_COLOR, "#2C2F36F0", false, false },
+    { "--titlebar-inactive-top",   TK_COLOR, "#2B2E35E0", false, false },
+    { "--titlebar-inactive-bottom",TK_COLOR, "#24272DE0", false, false },
+    { "--titlebar-highlight",      TK_COLOR, "#FFFFFF1F", false, false },
+    { "--titlebar-hairline",       TK_COLOR, "#00000059", false, false },
+    { "--color-title-active",      TK_COLOR, "#F5F6F8",   false, false },
+    { "--color-title-inactive",    TK_COLOR, "#9AA0AC",   false, false },
+    { "--win-border-outer",        TK_COLOR, "#00000066", false, false },
+    { "--win-border-inner",        TK_COLOR, "#FFFFFF14", false, false },
+    { "--win-shadow-color",        TK_COLOR, "#000000",   false, false },
+    { "--win-shadow-blur",         TK_PX,    "32px", false, true  },
+    { "--win-shadow-dy",           TK_PX,    "8px",  false, true  },
+    { "--win-shadow-alpha-active", TK_PX,    "30",   false, false },
+    { "--win-shadow-alpha-inactive",TK_PX,   "16",   false, false },
+    { "--traffic-close",           TK_COLOR, "#FF5F57",   false, false },
+    { "--traffic-close-ring",      TK_COLOR, "#E0443E",   false, false },
+    { "--traffic-minimize",        TK_COLOR, "#FEBC2E",   false, false },
+    { "--traffic-minimize-ring",   TK_COLOR, "#DEA123",   false, false },
+    { "--traffic-maximize",        TK_COLOR, "#28C840",   false, false },
+    { "--traffic-maximize-ring",   TK_COLOR, "#1DAD2B",   false, false },
+    { "--traffic-inactive",        TK_COLOR, "#4A4D55",   false, false },
+    { "--traffic-inactive-ring",   TK_COLOR, "#5D6068",   false, false },
+    { "--traffic-disabled",        TK_COLOR, "#3A3D45",   false, false },
+    { "--traffic-disabled-ring",   TK_COLOR, "#4A4D55",   false, false },
+    { "--traffic-glyph",           TK_COLOR, "#0000004D", false, false },
+    { "--traffic-highlight",       TK_COLOR, "#FFFFFF22", false, false },
+    { "--traffic-d",               TK_PX,    "12px", false, true  },
+    { "--traffic-pitch",           TK_PX,    "20px", false, true  },
+    { "--traffic-pad",             TK_PX,    "14px", false, true  },
+    { "--traffic-hit",             TK_PX,    "20px", false, true  },
+    { "--traffic-hover-pct",       TK_PX,    "12",   false, false },
+    { "--traffic-glyph-alpha-disabled", TK_PX, "48", false, false },
+    { "--traffic-mono",            TK_STR,   "false", false, false },
+    /* v2 window button layout & style tokens */
+    { "--win-btn-side",            TK_STR,   "left", false, false },
+    { "--win-btn-order",           TK_STR,   "close,minimize,maximize", false, false },
+    { "--win-btn-style",           TK_STR,   "traffic-light", false, false },
+    { "--win-title-align",         TK_STR,   "center", false, false },
+    { "--win-btn-w",               TK_PX,    "24px", false, true  },
+    { "--win-btn-h",               TK_PX,    "24px", false, true  },
+    { "--win-btn-fg",              TK_COLOR, "#F5F6F8",   false, false },
+    { "--win-btn-fg-inactive",     TK_COLOR, "#8A909C",   false, false },
+    { "--win-btn-hover-bg",        TK_COLOR, "#FFFFFF1A", false, false },
+    { "--win-btn-pressed-bg",      TK_COLOR, "#FFFFFF2E", false, false },
+    { "--win-btn-close-hover-bg",  TK_COLOR, "#C42B1C",   false, false },
+    { "--win-btn-close-hover-fg",  TK_COLOR, "#FFFFFF",   false, false },
 
     /* menu bar (deskshell, spec §2) */
-    { "--shell-menubar-height",       TK_PX,    "32px", false },
-    { "--shell-menubar-bg-top",       TK_COLOR, "#1C1F26E6", false },
-    { "--shell-menubar-bg-bottom",    TK_COLOR, "#161920E6", false },
-    { "--shell-menubar-border",       TK_COLOR, "#FFFFFF1F", false },
-    { "--shell-menubar-shadow",       TK_COLOR, "#0000002E", false },
-    { "--shell-menubar-shadow-blur",  TK_PX,    "6px", false },
-    { "--shell-menubar-pad-left",     TK_PX,    "14px", false },
-    { "--shell-menubar-logo-size",    TK_PX,    "18px", false },
-    { "--shell-menubar-app-fg",       TK_COLOR, "#FFFFFF", false },
-    { "--shell-menubar-menu-fg",      TK_COLOR, "#C9CDD8", false },
-    { "--shell-menubar-menu-hover",   TK_COLOR, "#FFFFFF1A", false },
-    { "--shell-menubar-menu-active",  TK_COLOR, "#FFFFFF26", false },
-    { "--shell-menubar-pill-radius",  TK_PX,    "6px", false },
-    { "--shell-menubar-menu-gap",     TK_PX,    "14px", false },
-    { "--shell-menubar-icon-size",    TK_PX,    "18px", false },
-    { "--shell-menubar-icon-color",   TK_COLOR, "#FFFFFFE6", false },
-    { "--shell-menubar-icon-gap",     TK_PX,    "10px", false },
-    { "--shell-menubar-pad-right",    TK_PX,    "16px", false },
+    { "--shell-menubar-height",       TK_PX,    "32px", false, false },
+    { "--shell-menubar-style",        TK_STR,   "transparent", false, false },
+    { "--shell-menubar-bg-top",       TK_COLOR, "#1C1F26E6", false, false },
+    { "--shell-menubar-bg-bottom",    TK_COLOR, "#161920E6", false, false },
+    { "--shell-menubar-border",       TK_COLOR, "#FFFFFF1F", false, false },
+    { "--shell-menubar-shadow",       TK_COLOR, "#0000002E", false, false },
+    { "--shell-menubar-shadow-blur",  TK_PX,    "6px",  false, false },
+    { "--shell-menubar-pad-left",     TK_PX,    "14px", false, false },
+    { "--shell-menubar-logo-size",    TK_PX,    "18px", false, false },
+    { "--shell-menubar-app-fg",       TK_COLOR, "#FFFFFF",   false, false },
+    { "--shell-menubar-menu-fg",      TK_COLOR, "#C9CDD8",   false, false },
+    { "--shell-menubar-menu-hover",   TK_COLOR, "#FFFFFF1A", false, false },
+    { "--shell-menubar-menu-active",  TK_COLOR, "#FFFFFF26", false, false },
+    { "--shell-menubar-pill-radius",  TK_PX,    "6px",  false, false },
+    { "--shell-menubar-menu-gap",     TK_PX,    "14px", false, false },
+    { "--shell-menubar-icon-size",    TK_PX,    "18px", false, false },
+    { "--shell-menubar-icon-color",   TK_COLOR, "#FFFFFFE6", false, false },
+    { "--shell-menubar-icon-gap",     TK_PX,    "10px", false, false },
+    { "--shell-menubar-pad-right",    TK_PX,    "16px", false, false },
 
-    /* dock (deskshell, spec §3) */
-    { "--shell-dock-height",          TK_PX,    "72px", false },
-    { "--shell-dock-bg-top",          TK_COLOR, "#232730D9", false },
-    { "--shell-dock-bg-bottom",       TK_COLOR, "#191C22D9", false },
-    { "--shell-dock-radius",          TK_PX,    "18px", false },
-    { "--shell-dock-border",          TK_COLOR, "#FFFFFF2B", false },
-    { "--shell-dock-shadow",          TK_COLOR, "#00000038", false },
-    { "--shell-dock-shadow-blur",     TK_PX,    "24px", false },
-    { "--shell-dock-shadow-dy",       TK_PX,    "6px", false },
-    { "--shell-dock-margin-bottom",   TK_PX,    "10px", false },
-    { "--shell-dock-pad-x",           TK_PX,    "12px", false },
-    { "--shell-dock-icon-size",       TK_PX,    "48px", false },
-    { "--shell-dock-icon-gap",        TK_PX,    "16px", false },
-    { "--shell-dock-icon-min-size",   TK_PX,    "36px", false },
-    { "--shell-dock-icon-radius",     TK_PX,    "12px", false },
-    { "--shell-dock-icon-highlight",  TK_COLOR, "#FFFFFF33", false },
-    { "--shell-dock-icon-edge",       TK_COLOR, "#00000033", false },
-    { "--shell-dock-max-width",       TK_PX,    "880px", false },
-    { "--shell-dock-screen-margin",   TK_PX,    "80px", false },
-    { "--shell-dock-separator",       TK_COLOR, "#FFFFFF26", false },
-    { "--shell-dock-separator-w",     TK_PX,    "1px", false },
-    { "--shell-dock-separator-h",     TK_PX,    "40px", false },
-    { "--shell-dock-dot",             TK_COLOR, "#FFFFFFB3", false },
-    { "--shell-dock-dot-active",      TK_COLOR, "#FFFFFFF2", false },
-    { "--shell-dock-dot-size",        TK_PX,    "4px", false },
-    { "--shell-dock-dot-offset",      TK_PX,    "6px", false },
-    { "--shell-dock-ring",            TK_COLOR, "#6EA8FF", false },
-    { "--shell-dock-hover-scale",     TK_PX,    "118", false },
-    { "--shell-dock-tooltip-bg",      TK_COLOR, "#11141AE6", false },
-    { "--shell-dock-tooltip-border",  TK_COLOR, "#FFFFFF26", false },
-    { "--shell-dock-tooltip-radius",  TK_PX,    "8px", false },
-    { "--shell-dock-tooltip-fg",      TK_COLOR, "#FFFFFF", false },
-    { "--shell-dock-tooltip-font",    TK_PX,    "15px", true },
-    { "--shell-dock-tooltip-pad-x",   TK_PX,    "10px", false },
-    { "--shell-dock-tooltip-pad-y",   TK_PX,    "5px", false },
-    { "--shell-dock-tooltip-gap",     TK_PX,    "8px", false },
+    /* dock (deskshell, spec §3 + v2 taskbar/dock layout) */
+    { "--shell-dock-style",           TK_STR,   "floating-pill", false, false },
+    { "--shell-dock-align",           TK_STR,   "center", false, false },
+    { "--shell-dock-indicator",       TK_STR,   "dot",  false, false },
+    { "--shell-dock-height",          TK_PX,    "72px", false, false },
+    { "--shell-dock-bg-top",          TK_COLOR, "#232730D9", false, false },
+    { "--shell-dock-bg-bottom",       TK_COLOR, "#191C22D9", false, false },
+    { "--shell-dock-radius",          TK_PX,    "18px", false, false },
+    { "--shell-dock-border",          TK_COLOR, "#FFFFFF2B", false, false },
+    { "--shell-dock-shadow",          TK_COLOR, "#00000038", false, false },
+    { "--shell-dock-shadow-blur",     TK_PX,    "24px", false, false },
+    { "--shell-dock-shadow-dy",       TK_PX,    "6px",  false, false },
+    { "--shell-dock-margin-bottom",   TK_PX,    "10px", false, false },
+    { "--shell-dock-pad-x",           TK_PX,    "12px", false, false },
+    { "--shell-dock-icon-size",       TK_PX,    "48px", false, false },
+    { "--shell-dock-icon-gap",        TK_PX,    "16px", false, false },
+    { "--shell-dock-icon-min-size",   TK_PX,    "36px", false, false },
+    { "--shell-dock-icon-radius",     TK_PX,    "12px", false, false },
+    { "--shell-dock-icon-highlight",  TK_COLOR, "#FFFFFF33", false, false },
+    { "--shell-dock-icon-edge",       TK_COLOR, "#00000033", false, false },
+    { "--shell-dock-max-width",       TK_PX,    "880px", false, false },
+    { "--shell-dock-screen-margin",   TK_PX,    "80px", false, false },
+    { "--shell-dock-separator",       TK_COLOR, "#FFFFFF26", false, false },
+    { "--shell-dock-separator-w",     TK_PX,    "1px",  false, false },
+    { "--shell-dock-separator-h",     TK_PX,    "40px", false, false },
+    { "--shell-dock-dot",             TK_COLOR, "#FFFFFFB3", false, false },
+    { "--shell-dock-dot-active",      TK_COLOR, "#FFFFFFF2", false, false },
+    { "--shell-dock-dot-size",        TK_PX,    "4px",  false, false },
+    { "--shell-dock-dot-offset",      TK_PX,    "6px",  false, false },
+    { "--shell-dock-ring",            TK_COLOR, "#6EA8FF",   false, false },
+    { "--shell-dock-hover-scale",     TK_PX,    "118",  false, false },
+    { "--shell-dock-tooltip-bg",      TK_COLOR, "#11141AE6", false, false },
+    { "--shell-dock-tooltip-border",  TK_COLOR, "#FFFFFF26", false, false },
+    { "--shell-dock-tooltip-radius",  TK_PX,    "8px",  false, false },
+    { "--shell-dock-tooltip-fg",      TK_COLOR, "#FFFFFF",   false, false },
+    { "--shell-dock-tooltip-font",    TK_PX,    "15px", true,  false },
+    { "--shell-dock-tooltip-pad-x",   TK_PX,    "10px", false, false },
+    { "--shell-dock-tooltip-pad-y",   TK_PX,    "5px",  false, false },
+    { "--shell-dock-tooltip-gap",     TK_PX,    "8px",  false, false },
 
     /* icon tiles */
-    { "--shell-icon-files-top",       TK_COLOR, "#5AC8FA", false },
-    { "--shell-icon-files-bottom",    TK_COLOR, "#2F7CF6", false },
-    { "--shell-icon-terminal-top",    TK_COLOR, "#3A3F4A", false },
-    { "--shell-icon-terminal-bottom", TK_COLOR, "#20242C", false },
-    { "--shell-icon-demo-top",        TK_COLOR, "#7C6CFF", false },
-    { "--shell-icon-demo-bottom",     TK_COLOR, "#4B3FD6", false },
-    { "--shell-icon-pixel-top",       TK_COLOR, "#B06CFF", false },
-    { "--shell-icon-pixel-bottom",    TK_COLOR, "#6A3FD6", false },
-    { "--shell-icon-settings-top",    TK_COLOR, "#7A8699", false },
-    { "--shell-icon-settings-bottom", TK_COLOR, "#4C5666", false },
-    { "--shell-icon-trash-top",       TK_COLOR, "#9AA3B2", false },
-    { "--shell-icon-trash-bottom",    TK_COLOR, "#6B7382", false },
-    { "--shell-icon-unknown-top",     TK_COLOR, "#8E99AD", false },
-    { "--shell-icon-unknown-bottom",  TK_COLOR, "#5B6474", false },
-    { "--shell-icon-glyph",           TK_COLOR, "#FFFFFF", false },
+    { "--shell-icon-files-top",       TK_COLOR, "#5AC8FA", false, false },
+    { "--shell-icon-files-bottom",    TK_COLOR, "#2F7CF6", false, false },
+    { "--shell-icon-terminal-top",    TK_COLOR, "#3A3F4A", false, false },
+    { "--shell-icon-terminal-bottom", TK_COLOR, "#20242C", false, false },
+    { "--shell-icon-demo-top",        TK_COLOR, "#7C6CFF", false, false },
+    { "--shell-icon-demo-bottom",     TK_COLOR, "#4B3FD6", false, false },
+    { "--shell-icon-pixel-top",       TK_COLOR, "#B06CFF", false, false },
+    { "--shell-icon-pixel-bottom",    TK_COLOR, "#6A3FD6", false, false },
+    { "--shell-icon-settings-top",    TK_COLOR, "#7A8699", false, false },
+    { "--shell-icon-settings-bottom", TK_COLOR, "#4C5666", false, false },
+    { "--shell-icon-trash-top",       TK_COLOR, "#9AA3B2", false, false },
+    { "--shell-icon-trash-bottom",    TK_COLOR, "#6B7382", false, false },
+    { "--shell-icon-unknown-top",     TK_COLOR, "#8E99AD", false, false },
+    { "--shell-icon-unknown-bottom",  TK_COLOR, "#5B6474", false, false },
+    { "--shell-icon-glyph",           TK_COLOR, "#FFFFFF", false, false },
 
     /* wallpaper */
-    { "--shell-wallpaper-top",        TK_COLOR, "#0A1428", false },
-    { "--shell-wallpaper-bottom",     TK_COLOR, "#1B2B4D", false },
-    { "--shell-wallpaper-glow",       TK_COLOR, "#2E55A8", false },
-    { "--shell-wallpaper-hero",       TK_COLOR, "#EEF2FF", false },
-    { "--shell-wallpaper-sub",        TK_COLOR, "#7F93C4", false },
+    { "--shell-wallpaper-top",        TK_COLOR, "#0A1428", false, false },
+    { "--shell-wallpaper-bottom",     TK_COLOR, "#1B2B4D", false, false },
+    { "--shell-wallpaper-glow",       TK_COLOR, "#2E55A8", false, false },
+    { "--shell-wallpaper-hero",       TK_COLOR, "#EEF2FF", false, false },
+    { "--shell-wallpaper-sub",        TK_COLOR, "#7F93C4", false, false },
 
     /* unified application semantic tokens (mirrors apps/shared/theme.ts 1:1) */
-    { "--color-scheme",               TK_STR,   "dark",      false },
-    { "--bg-window",                  TK_COLOR, "#161619",   false },
-    { "--bg-titlebar",                TK_COLOR, "#212126",   false },
-    { "--bg-sidebar",                 TK_COLOR, "#1D1D21",   false },
-    { "--bg-inspector",               TK_COLOR, "#1B1B1F",   false },
-    { "--bg-card",                    TK_COLOR, "#232328",   false },
-    { "--bg-surface",                 TK_COLOR, "#2C2C32",   false },
-    { "--bg-control",                 TK_COLOR, "#34343C",   false },
-    { "--bg-control-hover",           TK_COLOR, "#42424C",   false },
-    { "--bg-control-active",          TK_COLOR, "#4E4E5A",   false },
-    { "--bg-field",                   TK_COLOR, "#1A1A1E",   false },
-    { "--bg-zebra",                   TK_COLOR, "#FFFFFF08", false },
-    { "--bg-hover",                   TK_COLOR, "#FFFFFF12", false },
-    { "--bg-stage",                   TK_COLOR, "#0B0C10",   false },
-    { "--border-hairline",            TK_COLOR, "#2F2F36",   false },
-    { "--border-control",             TK_COLOR, "#3E3E48",   false },
-    { "--text-primary",               TK_COLOR, "#F5F5F7",   false },
-    { "--text-secondary",             TK_COLOR, "#A1A1AA",   false },
-    { "--text-muted",                 TK_COLOR, "#71717A",   false },
-    { "--text-disabled",              TK_COLOR, "#52525B",   false },
-    { "--text-on-accent",             TK_COLOR, "#FFFFFF",   false },
-    { "--color-success",              TK_COLOR, "#30D158",   false },
-    { "--color-warning",              TK_COLOR, "#FF9F0A",   false },
-    { "--color-danger",               TK_COLOR, "#FF453A",   false },
-    { "--color-icon",                 TK_COLOR, "#D4D4D8",   false },
-    { "--backdrop-style",             TK_STR,   "none",      false },
-    { "--backdrop-radius",            TK_PX,    "0px",       false },
-    { "--backdrop-tint",              TK_COLOR, "#00000000", false },
-    { "--display-color-mode",         TK_STR,   "none",      false },
-    { "--display-color-tint",         TK_COLOR, "#FFFFFF",   false },
-    { "--display-color-shadow",       TK_COLOR, "#000000",   false },
+    { "--color-scheme",               TK_STR,   "dark",      false, false },
+    { "--allow-accent-override",      TK_STR,   "true",      false, false },
+    { "--radius-card",                TK_PX,    "10px",      false, false },
+    { "--radius-control",             TK_PX,    "8px",       false, false },
+    { "--radius-pill",                TK_PX,    "10px",      false, false },
+    { "--bg-window",                  TK_COLOR, "#161619",   false, false },
+    { "--bg-titlebar",                TK_COLOR, "#212126",   false, false },
+    { "--bg-sidebar",                 TK_COLOR, "#1D1D21",   false, false },
+    { "--bg-inspector",               TK_COLOR, "#1B1B1F",   false, false },
+    { "--bg-card",                    TK_COLOR, "#232328",   false, false },
+    { "--bg-surface",                 TK_COLOR, "#2C2C32",   false, false },
+    { "--bg-control",                 TK_COLOR, "#34343C",   false, false },
+    { "--bg-control-hover",           TK_COLOR, "#42424C",   false, false },
+    { "--bg-control-active",          TK_COLOR, "#4E4E5A",   false, false },
+    { "--bg-field",                   TK_COLOR, "#1A1A1E",   false, false },
+    { "--bg-zebra",                   TK_COLOR, "#FFFFFF08", false, false },
+    { "--bg-hover",                   TK_COLOR, "#FFFFFF12", false, false },
+    { "--bg-stage",                   TK_COLOR, "#0B0C10",   false, false },
+    { "--border-hairline",            TK_COLOR, "#2F2F36",   false, false },
+    { "--border-control",             TK_COLOR, "#3E3E48",   false, false },
+    { "--text-primary",               TK_COLOR, "#F5F5F7",   false, false },
+    { "--text-secondary",             TK_COLOR, "#A1A1AA",   false, false },
+    { "--text-muted",                 TK_COLOR, "#71717A",   false, false },
+    { "--text-disabled",              TK_COLOR, "#52525B",   false, false },
+    { "--text-on-accent",             TK_COLOR, "#FFFFFF",   false, false },
+    { "--color-success",              TK_COLOR, "#30D158",   false, false },
+    { "--color-warning",              TK_COLOR, "#FF9F0A",   false, false },
+    { "--color-danger",               TK_COLOR, "#FF453A",   false, false },
+    { "--color-icon",                 TK_COLOR, "#D4D4D8",   false, false },
+    { "--backdrop-style",             TK_STR,   "none",      false, false },
+    { "--backdrop-radius",            TK_PX,    "0px",       false, false },
+    { "--backdrop-tint",              TK_COLOR, "#00000000", false, false },
+    { "--display-color-mode",         TK_STR,   "none",      false, false },
+    { "--display-color-tint",         TK_COLOR, "#FFFFFF",   false, false },
+    { "--display-color-shadow",       TK_COLOR, "#000000",   false, false },
 };
 
 #define NDEFAULTS ((int)(sizeof(k_defaults) / sizeof(k_defaults[0])))
@@ -217,8 +240,8 @@ static char g_name[THEME_NAME_LEN] = "macos-light";
 static bool g_loaded;           /* a theme file was applied */
 static char g_dir[THEME_PATH_LEN];
 
-/* once-per-token warning bookkeeping */
-static const char* g_warned[64];
+/* once-per-(what, detail) warning bookkeeping */
+static char g_warned[64][96];
 static int g_nwarned;
 
 /* Bounded string copy that never triggers -Wformat-truncation (snprintf with
@@ -236,11 +259,15 @@ static void str_copy(char* dst, size_t cap, const char* src) {
 }
 
 static void warn_once(const char* what, const char* detail) {
+    char key[96];
+    snprintf(key, sizeof(key), "%s|%s", what != NULL ? what : "", detail != NULL ? detail : "");
     for (int i = 0; i < g_nwarned; i++)
-        if (strcmp(g_warned[i], what) == 0)
+        if (strcmp(g_warned[i], key) == 0)
             return;
-    if (g_nwarned < 64)
-        g_warned[g_nwarned++] = what;
+    if (g_nwarned < 64) {
+        str_copy(g_warned[g_nwarned], sizeof(g_warned[0]), key);
+        g_nwarned++;
+    }
     printf("theme: %s %s\n", what, detail != NULL ? detail : "");
 }
 
@@ -462,9 +489,55 @@ static void skip_ws_value(const char** p) {
 
 static void skip_value(const char** p) { skip_ws_value(p); }
 
-/* Parse one theme file. Parent chain is handled before calling. */
+bool dui_theme_is_valid_id(const char* id) {
+    if (id == NULL || id[0] == 0)
+        return false;
+    size_t len = 0;
+    for (const char* p = id; *p != 0; p++, len++) {
+        if (len >= THEME_NAME_LEN - 1)
+            return false;
+        unsigned char c = (unsigned char)*p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  (len > 0 && (c == '-' || c == '_' || c == '.'));
+        if (!ok)
+            return false;
+        if (c == '.' && p[1] == '.')
+            return false;
+    }
+    return len > 0;
+}
+
+/* Resolve a theme ID to its on-disk JSON file. Built-in `<dir>/themes/` is
+ * always checked BEFORE `<dir>/user-themes/` so user packages cannot shadow
+ * or break system fallback themes. */
+static bool resolve_theme_path(const char* id, char* out_path, size_t cap) {
+    if (!dui_theme_is_valid_id(id) || out_path == NULL || cap == 0)
+        return false;
+    const char* dir = theme_dir();
+    static const char* const k_patterns[4] = {
+        "%s/themes/%s.json",
+        "%s/themes/%s/theme.json",
+        "%s/user-themes/%s.json",
+        "%s/user-themes/%s/theme.json",
+    };
+    for (int i = 0; i < 4; i++) {
+        snprintf(out_path, cap, k_patterns[i], dir, id);
+        int len = 0;
+        char* probe = read_text_file(out_path, &len);
+        if (probe != NULL) {
+            free(probe);
+            return true;
+        }
+    }
+    snprintf(out_path, cap, "%s/themes/%s.json", dir, id);
+    return false;
+}
+
+/* Parse one theme file. Parent chain is handled before calling.
+ * When `apply` is false, only extracts `out_name` / `out_extends` (used during
+ * chain discovery so we don't mutate or double-warn before replaying). */
 static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
-        char* out_extends, size_t ext_cap, bool log_missing) {
+        char* out_extends, size_t ext_cap, bool apply, bool log_missing) {
     int len = 0;
     char* txt = read_text_file(path, &len);
     if (txt == NULL) {
@@ -474,6 +547,25 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
     }
     out_name[0] = 0;
     out_extends[0] = 0;
+
+    /* Pre-scan `"unit": "pt"` so v2 themes authored in logical pt can place
+     * `"unit"` before or after `"tokens"`. */
+    bool unit_is_pt = false;
+    {
+        const char* up = strstr(txt, "\"unit\"");
+        if (up != NULL) {
+            up = strchr(up + 6, ':');
+            if (up != NULL) {
+                up++;
+                skip_ws(&up);
+                if (*up == '"') {
+                    char ubuf[16];
+                    if (parse_string(&up, ubuf, sizeof(ubuf)) && strcmp(ubuf, "pt") == 0)
+                        unit_is_pt = true;
+                }
+            }
+        }
+    }
 
     const char* p = txt;
     skip_ws(&p);
@@ -494,11 +586,19 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
         if (*p != ':') break;
         p++;
         skip_ws(&p);
-        if (strcmp(key, "name") == 0 && *p == '"') {
-            parse_string(&p, out_name, name_cap);
+        if ((strcmp(key, "name") == 0 || strcmp(key, "id") == 0) && *p == '"') {
+            char tmp_nm[THEME_NAME_LEN];
+            if (parse_string(&p, tmp_nm, sizeof(tmp_nm))) {
+                if (strcmp(key, "id") == 0 || out_name[0] == 0)
+                    str_copy(out_name, name_cap, tmp_nm);
+            }
         } else if (strcmp(key, "extends") == 0 && *p == '"') {
             parse_string(&p, out_extends, ext_cap);
         } else if (strcmp(key, "tokens") == 0 && *p == '{') {
+            if (!apply) {
+                skip_value(&p);
+                continue;
+            }
             p++;
             for (;;) {
                 skip_ws(&p);
@@ -529,10 +629,12 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
                     } else if (d->kind == TK_PX) {
                         int32_t v;
                         ok = parse_px(tval, &v);
+                        if (ok && unit_is_pt && d->pt2x) {
+                            /* Convert logical pt -> internal 2x Retina baseline */
+                            snprintf(tval, sizeof(tval), "%dpx", v * 2);
+                        }
                     }
                     if (!ok) {
-                        static char buf2[128];
-                        snprintf(buf2, sizeof(buf2), "invalid value for %s", tname);
                         warn_once("ignoring invalid token value:", tname);
                         printf("theme: ignored invalid value '%s' for %s\n", tval, tname);
                         continue;
@@ -564,66 +666,77 @@ static void reset_to_defaults(void) {
 }
 
 bool dui_theme_load(const char* theme_name) {
-    reset_to_defaults();
-    if (theme_name == NULL || theme_name[0] == 0)
+    if (theme_name == NULL || theme_name[0] == 0) {
+        reset_to_defaults();
         return false;
+    }
+    if (!dui_theme_is_valid_id(theme_name)) {
+        printf("theme: rejected invalid theme id '%s'\n", theme_name);
+        return false;
+    }
 
-    /* Build the inheritance chain first, then apply parents-then-child so the
-     * child overrides its ancestors. */
-    char chain[THEME_MAX_CHAIN][THEME_NAME_LEN];
+    /* Build the inheritance chain first without mutating live global state
+     * (atomic load: failure preserves the previously active theme). */
+    char chain_paths[THEME_MAX_CHAIN][THEME_PATH_LEN];
+    char chain_ids[THEME_MAX_CHAIN][THEME_NAME_LEN];
     int nchain = 0;
     char cur[THEME_NAME_LEN];
     str_copy(cur, sizeof(cur), theme_name);
     char root_nm[THEME_NAME_LEN] = "";
 
     while (cur[0] != 0 && nchain < THEME_MAX_CHAIN) {
+        if (!dui_theme_is_valid_id(cur)) {
+            printf("theme: rejected invalid extends id '%s'\n", cur);
+            break;
+        }
         bool dup = false;
         for (int i = 0; i < nchain; i++)
-            if (strcmp(chain[i], cur) == 0) dup = true;
+            if (strcmp(chain_ids[i], cur) == 0) dup = true;
         if (dup) {
             printf("theme: extends cycle at '%s', stopped\n", cur);
             break;
         }
         char path[THEME_PATH_LEN];
-        snprintf(path, sizeof(path), "%s/themes/%s.json", theme_dir(), cur);
-        char nm[THEME_NAME_LEN], ext[THEME_NAME_LEN];
+        bool found = resolve_theme_path(cur, path, sizeof(path));
         bool is_root = (nchain == 0);
-        if (!parse_theme_file(path, nm, sizeof(nm), ext, sizeof(ext), is_root)) {
+        if (!found) {
             if (is_root) {
-                reset_to_defaults();
+                printf("theme: cannot read %s, using defaults\n", path);
                 return false;
             }
-            break;  /* missing parent: apply child alone */
+            printf("theme: missing parent '%s' for '%s'\n", cur, theme_name);
+            break;
+        }
+        char nm[THEME_NAME_LEN], ext[THEME_NAME_LEN];
+        if (!parse_theme_file(path, nm, sizeof(nm), ext, sizeof(ext), false, is_root)) {
+            if (is_root)
+                return false;
+            break;
         }
         if (is_root)
             str_copy(root_nm, sizeof(root_nm), nm);
-        str_copy(chain[nchain], sizeof(chain[nchain]), cur);
+        str_copy(chain_ids[nchain], sizeof(chain_ids[nchain]), cur);
+        str_copy(chain_paths[nchain], sizeof(chain_paths[nchain]), path);
         nchain++;
         str_copy(cur, sizeof(cur), ext);
     }
 
-    /* Reapply from ancestor to child so child wins. Values were already
-     * recorded by parse_theme_file in child-first order; replay by clearing
-     * and re-reading the chain in reverse. */
-    char saved[THEME_MAX_CHAIN][THEME_NAME_LEN];
-    for (int i = 0; i < nchain; i++)
-        str_copy(saved[i], sizeof(saved[i]), chain[i]);
+    if (nchain <= 0)
+        return false;
+
+    /* Commit: clear overrides and replay from ancestor to child so child wins. */
     g_nvals = 0;
     for (int i = nchain - 1; i >= 0; i--) {
-        char path[THEME_PATH_LEN];
-        snprintf(path, sizeof(path), "%s/themes/%s.json", theme_dir(), saved[i]);
         char nm[THEME_NAME_LEN], ext[THEME_NAME_LEN];
-        parse_theme_file(path, nm, sizeof(nm), ext, sizeof(ext), false);
+        parse_theme_file(chain_paths[i], nm, sizeof(nm), ext, sizeof(ext), true, false);
     }
 
-    g_loaded = (nchain > 0);
-    if (g_loaded) {
-        if (root_nm[0] != 0)
-            str_copy(g_name, sizeof(g_name), root_nm);
-        else
-            str_copy(g_name, sizeof(g_name), theme_name);
-    }
-    return g_loaded;
+    g_loaded = true;
+    if (root_nm[0] != 0)
+        str_copy(g_name, sizeof(g_name), root_nm);
+    else
+        str_copy(g_name, sizeof(g_name), theme_name);
+    return true;
 }
 
 void dui_theme_load_default(void) {

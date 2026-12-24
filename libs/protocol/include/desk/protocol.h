@@ -123,6 +123,7 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_WIN_SET_TRANSFORM      0x0219
 /* v1.3 Shell WM policy & minimize animation target */
 #define DESK_REQ_SET_WM_POLICY          0x021A
+#define DESK_REQ_WIN_SET_MIN_TARGET     0x021B
 
 /* seat / pointer / global grabs (0x03xx) */
 #define DESK_REQ_POINTER_GRAB       0x0300
@@ -143,10 +144,11 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 /* notifications (0x06xx) */
 #define DESK_REQ_NOTIFY             0x0600
 
-/* IME / virtual keyboard channel (0x07xx, v1.0) */
+/* IME / virtual keyboard channel (0x07xx, v1.0 / v1.3) */
 #define DESK_REQ_TEXT_INPUT_STATE   0x0700 /* App -> deskd -> IME/Shell */
 #define DESK_REQ_IME_COMMIT         0x0701 /* IME/Shell -> deskd -> focused App */
 #define DESK_REQ_IME_PREEDIT        0x0702 /* IME/Shell -> deskd -> focused App */
+#define DESK_REQ_IME_SET_ACTIVE     0x0703 /* v1.3 IME/Shell -> deskd: enable/disable physical key IME capture */
 
 /* screen / window capture (0x08xx, v1.2) */
 #define DESK_REQ_CAPTURE_FRAME      0x0800 /* CAPTURE/Shell: display or window SHM snapshot */
@@ -184,6 +186,7 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_EVT_GESTURE             0x8028
 #define DESK_EVT_GLOBAL_KEY          0x8029 /* v1.0: grabbed global hotkey */
 #define DESK_EVT_TEXT_INPUT_STATE    0x802A /* v1.0: app text-field state -> IME/Shell */
+#define DESK_EVT_IME_KEY             0x802B /* v1.3: physical key intercepted for active IME */
 
 #define DESK_EVT_MENU_COMMAND        0x8030
 #define DESK_EVT_CLIPBOARD_CHANGE    0x8031
@@ -748,6 +751,16 @@ typedef struct {
 } desk_req_set_wm_policy_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_set_wm_policy_t) == 32, desk_req_set_wm_policy_size);
 
+/* 0x021B WIN_SET_MIN_TARGET (v1.3, Shell only): bind a per-window screen-space
+ * Genie minimize/restore target rect (e.g. the app's exact Dock/Taskbar icon).
+ * Passing w <= 0 or h <= 0 clears the per-window override. No reply payload. */
+typedef struct {
+    int32_t     win_id;
+    desk_rect_t rect;
+    uint32_t    reserved;
+} desk_req_win_set_min_target_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_win_set_min_target_t) == 24, desk_req_win_set_min_target_size);
+
 /* 0x0300 POINTER_GRAB: persistent grab (popup menus etc.). While held, all
  * pointer events route to win_id regardless of pointer position. No reply
  * payload. */
@@ -917,6 +930,15 @@ typedef struct {
     char     text[DESK_MAX_IME_PREEDIT];
 } desk_req_ime_preedit_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_ime_preedit_t) == 80, desk_req_ime_preedit_size);
+
+/* 0x0703 IME_SET_ACTIVE (v1.3, IME/Shell only): enable/disable routing of
+ * physical non-shortcut keyboard events to the active IME connection as
+ * DESK_EVT_IME_KEY before they reach the focused window. */
+typedef struct {
+    uint32_t active;       /* 1 = intercept physical keys for IME, 0 = direct passthrough */
+    uint32_t flags;        /* reserved */
+} desk_req_ime_set_active_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_ime_set_active_t) == 8, desk_req_ime_set_active_size);
 
 /* 0x0800 CAPTURE_FRAME (v1.2, CAPTURE/Shell): capture full display
  * (target_win_id <= 0) or a specific window surface into a freshly allocated
@@ -1188,6 +1210,18 @@ typedef struct {
 } desk_evt_text_input_state_t;
 DESK_STATIC_ASSERT(sizeof(desk_evt_text_input_state_t) == 32, desk_evt_text_input_state_size);
 
+/* DESK_EVT_IME_KEY (v1.3): physical key intercepted for the active IME engine.
+ * 24 + 24 = 48 <= DESK_EVENT_MAX_SIZE (128). */
+typedef struct {
+    int32_t  win_id;          /* currently focused target window */
+    uint32_t keycode;         /* USB HID Usage Page 0x07 */
+    uint32_t modifiers;       /* DESK_MOD_* */
+    uint32_t pressed;         /* 1 = press, 0 = release */
+    uint32_t ascii;           /* printable US ASCII byte (0x20..0x7E) or 0 */
+    uint32_t reserved;
+} desk_evt_ime_key_t;
+DESK_STATIC_ASSERT(sizeof(desk_evt_ime_key_t) == 24, desk_evt_ime_key_size);
+
 /* DESK_EVT_DISPLAY_POWER (v1.2): broadcast when display power changes.
  * 24 + 16 = 40 <= 128. */
 typedef struct {
@@ -1258,6 +1292,7 @@ typedef union {
     desk_evt_gesture_t           gesture;
     desk_evt_global_key_t        global_key;
     desk_evt_text_input_state_t  text_input_state;
+    desk_evt_ime_key_t           ime_key;
     desk_evt_menu_command_t      menu_command;
     desk_evt_clipboard_change_t  clipboard_change;
     desk_evt_dnd_t               dnd;

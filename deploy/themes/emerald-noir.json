@@ -1,5 +1,10 @@
 {
   "name": "emerald-noir",
+  "displayName": "Emerald",
+  "subtitle": "Forest",
+  "author": "EwokOS",
+  "version": "1.0.0",
+  "order": 40,
   "extends": "macos-dark",
   "tokens": {
     "--color-accent": "#34D399",

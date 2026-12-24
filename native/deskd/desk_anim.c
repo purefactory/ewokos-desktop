@@ -141,6 +141,32 @@ void desk_anim_start_open(desk_anim_state_t* a, uint32_t duration_ms, uint64_t n
     a->active = true;
 }
 
+void desk_anim_start_slide_in(desk_anim_state_t* a, int32_t from_ty,
+        uint32_t duration_ms, uint64_t now_ms) {
+    if (duration_ms == 0u) duration_ms = 240u;
+    if (duration_ms > ANIM_MAX_DURATION_MS) duration_ms = ANIM_MAX_DURATION_MS;
+    if (from_ty < 0) from_ty = 0;
+
+    a->mode = DESK_ANIM_OPEN;
+    a->ease = DESK_TRANSFORM_EASE_OUT;
+    a->start_ms = now_ms;
+    a->duration_ms = duration_ms;
+
+    a->tx = a->s_tx = 0;
+    a->ty = a->s_ty = from_ty;
+    a->sx = a->s_sx = DESK_FIXED_ONE;
+    a->sy = a->s_sy = DESK_FIXED_ONE;
+    a->opacity = a->s_opacity = 230u;
+
+    a->t_tx = 0;
+    a->t_ty = 0;
+    a->t_sx = DESK_FIXED_ONE;
+    a->t_sy = DESK_FIXED_ONE;
+    a->t_opacity = 255u;
+
+    a->active = true;
+}
+
 void desk_anim_start_zoom(desk_anim_state_t* a,
         const desk_rect_t* from, const desk_rect_t* to,
         uint32_t duration_ms, uint64_t now_ms) {

@@ -56,7 +56,7 @@ export function DisplayPane(props: {
         <View
           style={{
             backgroundColor: ui.card,
-            borderRadius: 11,
+            borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
             overflow: "hidden",
@@ -153,7 +153,7 @@ export function DisplayPane(props: {
         <View
           style={{
             backgroundColor: ui.card,
-            borderRadius: 11,
+            borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
             overflow: "hidden",
@@ -235,7 +235,7 @@ export function DisplayPane(props: {
         <View
           style={{
             backgroundColor: ui.card,
-            borderRadius: 11,
+            borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
             overflow: "hidden",
@@ -344,7 +344,7 @@ export function GeneralPane(props: {
         <View
           style={{
             backgroundColor: ui.card,
-            borderRadius: 11,
+            borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
             overflow: "hidden",
@@ -385,7 +385,7 @@ export function GeneralPane(props: {
         <View
           style={{
             backgroundColor: ui.card,
-            borderRadius: 11,
+            borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
             padding: 12,

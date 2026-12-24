@@ -7,7 +7,7 @@
 // The windows open once the runtime publishes the display geometry; Dock
 // items come from /etc/desk/shell.json.
 
-import { effect, mount, signal } from "nsh";
+import { effect, host, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { About } from "./About";
 import { type DockItem, loadConfig, matches, type ShellConfig } from "./config";
@@ -15,7 +15,10 @@ import { ControlCenter } from "./ControlCenter";
 import { Desktop, DESKTOP_WINDOW } from "./Desktop";
 import { Dock, windowOf } from "./Dock";
 import { MenuBar } from "./MenuBar";
-import { VirtualKeyboard } from "./shared/keyboard";
+import { StartMenu } from "./StartMenu";
+import { CandidatePopup } from "./shared/ime";
+import { createVirtualKeyboardController, VirtualKeyboard } from "./shared/keyboard";
+import { fetchResolvedTheme } from "./shared/theme";
 import { wallpaperIdForPath, wallpaperImageFor } from "./shared/wallpapers";
 import {
   connect,
@@ -31,6 +34,7 @@ import {
   windows,
   wm,
 } from "./system";
+import { resolveDockTheme, resolveEffectiveWallpaper, resolveMenuBarTheme } from "./theme";
 
 connect();
 void setDisplayInsets({ top: 0, bottom: 0, left: 0, right: 0 });
@@ -44,8 +48,11 @@ void wm.setPolicy({
 const config = signal<ShellConfig | null>(null);
 const about = signal(false);
 const controlCenterOpen = signal(false);
-const keyboardOpen = signal(false);
+const startMenuOpen = signal(false);
+const startAnchorX = signal<number | null>(null);
+const keyboard = createVirtualKeyboardController();
 let controlCenterDismissedAt = 0;
+let startMenuDismissedAt = 0;
 let loading = false;
 
 effect(() => {
@@ -87,6 +94,7 @@ effect(() => {
     // wallpaper sync effect fires once with the active preset (never decoding
     // the fallback wallpaper first).
     mergePrefs(base);
+    void fetchResolvedTheme(prefs().theme, prefs());
     config.set(c);
   });
 });
@@ -96,11 +104,43 @@ effect(() => {
   const c = config();
   if (!c) return;
   const p = prefs();
-  const img = wallpaperImageFor(p.wallpaperPreset, c.wallpaper?.image);
+  const effectiveWp = resolveEffectiveWallpaper(p);
+  const img = wallpaperImageFor(effectiveWp, c.wallpaper?.image);
   const key = `${img ?? ""}::${p.wallpaperFit}`;
   if (key === lastBgKey) return;
   lastBgKey = key;
   setBackground(DESKTOP_WINDOW, img, p.wallpaperFit);
+});
+
+const showMenuBar = () => resolveMenuBarTheme(prefs()).visible;
+const isFullTaskbar = () => resolveDockTheme(prefs()).dockLayout === "full-taskbar";
+
+let lastInsetKey = "";
+effect(() => {
+  const top = showMenuBar() ? 28 : 0;
+  const dockVis = (prefs().dockMode ?? "show") === "show";
+  const bottom = isFullTaskbar() && dockVis ? 48 : 0;
+  const k = `${top}:${bottom}`;
+  if (k === lastInsetKey) return;
+  lastInsetKey = k;
+  void setDisplayInsets({ top, bottom, left: 0, right: 0 });
+  if (!isFullTaskbar() && startMenuOpen()) startMenuOpen.set(false);
+});
+
+const sessionTick = signal(0);
+host.on("ewok.session.changed", () => {
+  sessionTick.set(sessionTick() + 1);
+});
+
+effect(() => {
+  sessionTick();
+  if (display() === null || config() === null) return;
+  void wm.setPolicy({
+    mode: "desktop",
+    stripDecorations: false,
+    noImplicitMenubar: !showMenuBar(),
+    autoMaximize: false,
+  });
 });
 
 function launchItem(item: DockItem) {
@@ -147,39 +187,86 @@ function closeControlCenter(byDismiss = false) {
   controlCenterOpen.set(false);
 }
 
+function toggleStartMenu() {
+  if (Date.now() - startMenuDismissedAt < 350) {
+    startMenuDismissedAt = 0;
+    return;
+  }
+  if (controlCenterOpen()) controlCenterOpen.set(false);
+  startMenuOpen.set(!startMenuOpen());
+}
+
+function closeStartMenu(byDismiss = false) {
+  if (!startMenuOpen()) return;
+  if (byDismiss) startMenuDismissedAt = Date.now();
+  startMenuOpen.set(false);
+}
+
 // The root declares a window from the first render (About, closed), so the
 // app has no implicit main window: every window is one of these.
 function Shell() {
   return (
     <>
       <About open={about()} onOpenChange={about.set} />
+      <StartMenu
+        open={startMenuOpen}
+        area={() => display()?.safe ?? { x: 0, y: 0, width: 1024, height: 768 }}
+        anchorX={startAnchorX}
+        dock={config()?.dock ?? []}
+        onLaunch={openItem}
+        onAbout={openAbout}
+        onClose={closeStartMenu}
+      />
       <ControlCenter
         open={controlCenterOpen}
         area={() => display()?.safe ?? { x: 0, y: 0, width: 1024, height: 768 }}
         dock={config()?.dock ?? []}
-        keyboardOpen={keyboardOpen}
-        onToggleKeyboard={() => keyboardOpen.set(!keyboardOpen())}
+        keyboardOpen={keyboard.open}
+        onToggleKeyboard={keyboard.toggle}
         onLaunch={openItem}
         onClose={closeControlCenter}
       />
       <VirtualKeyboard
-        open={keyboardOpen}
+        open={keyboard.open}
         displayWidth={() => display()?.width ?? 1024}
         displayHeight={() => display()?.height ?? 768}
         tokens={tokens}
-        onClose={() => keyboardOpen.set(false)}
+        topInset={() => (showMenuBar() ? 28 : 0)}
+        onClose={keyboard.close}
+      />
+      <CandidatePopup
+        keyboardOpen={keyboard.open}
+        displayWidth={() => display()?.width ?? 1024}
+        displayHeight={() => display()?.height ?? 768}
+        tokens={tokens}
       />
       <If when={display() !== null && config() !== null}>
         <Desktop display={display()!} config={config()!} />
-        <MenuBar
+        <If when={showMenuBar()}>
+          <MenuBar
+            area={area()}
+            dock={config()!.dock}
+            onLaunch={openItem}
+            onAbout={openAbout}
+            controlCenterOpen={controlCenterOpen}
+            onToggleControlCenter={toggleControlCenter}
+            keyboardOpen={keyboard.open}
+            onToggleKeyboard={keyboard.toggle}
+          />
+        </If>
+        <Dock
           area={area()}
-          dock={config()!.dock}
-          onLaunch={openItem}
-          onAbout={openAbout}
+          items={config()!.dock}
+          onLaunch={launchItem}
+          startMenuOpen={startMenuOpen}
+          onToggleStartMenu={toggleStartMenu}
+          onStartAnchorX={(x) => {
+            if (startAnchorX() !== x) startAnchorX.set(x);
+          }}
           controlCenterOpen={controlCenterOpen}
           onToggleControlCenter={toggleControlCenter}
+          onAbout={openAbout}
         />
-        <Dock area={area()} items={config()!.dock} onLaunch={launchItem} />
       </If>
     </>
   );

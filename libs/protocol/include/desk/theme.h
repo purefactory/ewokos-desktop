@@ -57,6 +57,20 @@
 #define T_TOK_TRAFFIC_HIT        "--traffic-hit"
 #define T_TOK_TRAFFIC_HOVER_PCT  "--traffic-hover-pct"
 #define T_TOK_TRAFFIC_GLYPH_DISABLED_ALPHA "--traffic-glyph-alpha-disabled"
+#define T_TOK_TRAFFIC_MONO       "--traffic-mono"
+/* v2 parameterized window chrome layout & button styles */
+#define T_TOK_WIN_BTN_SIDE       "--win-btn-side"
+#define T_TOK_WIN_BTN_ORDER      "--win-btn-order"
+#define T_TOK_WIN_BTN_STYLE      "--win-btn-style"
+#define T_TOK_WIN_TITLE_ALIGN    "--win-title-align"
+#define T_TOK_WIN_BTN_W          "--win-btn-w"
+#define T_TOK_WIN_BTN_H          "--win-btn-h"
+#define T_TOK_WIN_BTN_FG         "--win-btn-fg"
+#define T_TOK_WIN_BTN_FG_INACTIVE "--win-btn-fg-inactive"
+#define T_TOK_WIN_BTN_HOVER_BG   "--win-btn-hover-bg"
+#define T_TOK_WIN_BTN_PRESSED_BG "--win-btn-pressed-bg"
+#define T_TOK_WIN_BTN_CLOSE_HOVER_BG "--win-btn-close-hover-bg"
+#define T_TOK_WIN_BTN_CLOSE_HOVER_FG "--win-btn-close-hover-fg"
 
 /* ---- compiled-in fallback defaults (macos-light, spec §1-§3) ------------- */
 #define T_TEXT_MIN_PX        15

@@ -5,7 +5,8 @@
 # /etc/desk.json, /drivers/deskd, /drivers/xdeskd, /bin/nsh, /bin/taskmgr,
 # /bin/deskhold, /apps/*). No EwokOS source is changed.
 #
-#   ./scripts/run-qemu.sh              # resizable Cocoa window, fit to view
+#   ./scripts/run-qemu.sh              # resizable Cocoa window + LAN port forwards (2222->22, 8080->8080)
+#   sudo ./scripts/run-qemu.sh --lan-bridge  # true independent LAN IP via macOS vmnet-bridged (en0)
 #   ./scripts/run-qemu.sh --fullscreen # fit the guest to the display
 #   ./scripts/run-qemu.sh --headless   # no window (screendump via monitor only)
 #   SKIP_BUILD=1 ./scripts/run-qemu.sh # reuse existing image
@@ -38,17 +39,72 @@ MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 COCOA="cocoa,show-cursor=on,zoom-to-fit=on"
 DISPLAY_OPT="$COCOA"
 AUDIO_OPT="-audiodev coreaudio,id=snd0 -device virtio-sound-device,audiodev=snd0"
+NET_MODE="${NET_MODE:-user}"
+HEADLESS=0
 for a in "$@"; do
   case "$a" in
     --headless)
+      HEADLESS=1
       DISPLAY_OPT=none
       AUDIO_OPT="-audiodev none,id=snd0 -device virtio-sound-device,audiodev=snd0"
       ;;
     --fullscreen)
       DISPLAY_OPT="$COCOA,full-screen=on"
       ;;
+    --lan-bridge|--bridged)
+      NET_MODE="bridged"
+      ;;
   esac
 done
+
+# Configure QEMU networking for LAN accessibility:
+# - Default (user mode, no sudo): binds hostfwd on 0.0.0.0 so any device on the
+#   LAN can reach EwokOS via host LAN IP (SSH :2222 -> :22, HTTP :8080 -> :8080),
+#   and EwokOS can reach all LAN/internet hosts outbound.
+# - Bridged mode (--lan-bridge / NET_MODE=bridged, requires sudo on macOS):
+#   attaches directly to the host's LAN interface via vmnet-bridged so EwokOS
+#   obtains its own router DHCP IP on the LAN (true L2 peer).
+SSH_FWD_PORT="${SSH_FWD_PORT:-2222}"
+HTTP_FWD_PORT="${HTTP_FWD_PORT:-18080}"
+pick_free_port() {
+  local p="$1"
+  local tries=0
+  while [ "$tries" -lt 20 ]; do
+    if ! lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+      echo "$p"
+      return 0
+    fi
+    p=$((p + 1))
+    tries=$((tries + 1))
+  done
+  echo ""
+}
+if [ "$NET_MODE" = "bridged" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "error: macOS vmnet-bridged requires root privileges." >&2
+      echo "Run: sudo ./scripts/run-qemu.sh --lan-bridge" >&2
+      exit 1
+    fi
+    LAN_IFACE="${LAN_IFACE:-$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')}"
+    LAN_IFACE="${LAN_IFACE:-en0}"
+    NET_OPT="-netdev vmnet-bridged,id=net0,ifname=$LAN_IFACE -device virtio-net-device,netdev=net0"
+    echo "run-qemu: LAN bridged mode on $LAN_IFACE (EwokOS will obtain an independent LAN IP via DHCP)"
+  else
+    NET_OPT="-netdev bridge,id=net0,br=${LAN_BRIDGE_BR:-br0} -device virtio-net-device,netdev=net0"
+  fi
+elif [ "$HEADLESS" = "1" ] && [ "${ENABLE_HOSTFWD:-0}" != "1" ]; then
+  NET_OPT="-netdev user,id=net0 -device virtio-net-device,netdev=net0"
+else
+  HOST_LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo '127.0.0.1')"
+  SSH_FWD_PORT="$(pick_free_port "$SSH_FWD_PORT")"
+  HTTP_FWD_PORT="$(pick_free_port "$HTTP_FWD_PORT")"
+  FWD_ARGS=""
+  [ -n "$SSH_FWD_PORT" ] && FWD_ARGS="${FWD_ARGS},hostfwd=tcp:0.0.0.0:${SSH_FWD_PORT}-:22"
+  [ -n "$HTTP_FWD_PORT" ] && FWD_ARGS="${FWD_ARGS},hostfwd=tcp:0.0.0.0:${HTTP_FWD_PORT}-:8080"
+  NET_OPT="-netdev user,id=net0${FWD_ARGS} -device virtio-net-device,netdev=net0"
+  echo "run-qemu: LAN port-forward active — ssh -p ${SSH_FWD_PORT:-none} root@${HOST_LAN_IP} (HTTP :${HTTP_FWD_PORT:-none} -> :8080)"
+fi
 
 COCOA_FIX_DYLIB=""
 if [ "$DISPLAY_OPT" != "none" ] && [ "$(uname -s)" = "Darwin" ] && [ -f "$ROOT/scripts/qemu_cocoa_fix.m" ]; then
@@ -102,7 +158,7 @@ spawn_qemu() {
      -device ramfb \
      -kernel "$KERNEL" -snapshot \
      -drive file="$IMG",format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0 \
-     -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+     $NET_OPT \
      -device virtio-tablet-device -device virtio-keyboard-device \
      $AUDIO_OPT
   ) 2> >(grep -v 'IMKCFRunLoopWakeUpReliable' >&2) &
