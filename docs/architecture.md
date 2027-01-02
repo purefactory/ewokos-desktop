@@ -1,6 +1,6 @@
 # Architecture
 
-`desktop` (`ewokos/projects/nshdesk`) provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), multi-stream audio mixer (`audiod`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications.
+`desktop` (`ewokos/projects/nshdesk`) provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications. The multi-stream audio mixer (`audiod`) is a hardware-independent system service provided by the EwokOS base system (`system/gui/drivers/audiod`, installed as `/drivers/audiod`).
 
 ## 1. System Layers
 
@@ -20,7 +20,6 @@
 drivers/              IPC device drivers (/drivers/* -> /dev/*)
   deskd/              Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
   xdeskd/             Zero-copy /dev/x -> /dev/desk bridge (/drivers/xdeskd)
-  audiod/             CoreAudio-style multi-stream audio mixer (/drivers/audiod -> /dev/audio)
   fbdisplayd/         QEMU virt framebuffer display driver (/drivers/virt/fbdisplayd)
 sbin/                 System daemons & boot supervisors (/sbin/*)
   deskhold/           Boot-hold & nsh-zygote supervisor (/sbin/deskhold)

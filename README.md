@@ -2,7 +2,7 @@
 
 A native desktop environment subproject for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
 
-It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
+It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**, provided by the EwokOS base system at `system/gui/drivers/audiod`), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
 
 No EwokOS kernel or upstream SDK source changes are required: `desktop` integrates directly into **`ewokos/projects/nshdesk`** (`make projs nshdesk`) via `projects/make.inc`, and also supports standalone image builds & QEMU development against a read-only EwokOS checkout.
 
@@ -45,7 +45,6 @@ desktop/             # Standalone repo (integrated in EwokOS as ewokos/projects/
 ├── drivers/         IPC device drivers (/drivers/* -> /dev/*)
 │   ├── deskd/       Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
 │   ├── xdeskd/      Zero-copy /dev/x -> /dev/desk compatibility bridge (/drivers/xdeskd)
-│   ├── audiod/      Multi-stream audio mixer driver (/drivers/audiod -> /dev/audio)
 │   └── fbdisplayd/  QEMU virt framebuffer display driver (/drivers/virt/fbdisplayd)
 ├── sbin/            System daemons & boot supervisors (/sbin/*)
 │   ├── deskhold/    Boot hold & nsh-zygote supervisor (/sbin/deskhold)
@@ -262,7 +261,7 @@ This runs:
 1. Strict `-Werror` C host unit tests (`test_geometry`, `test_protocol`, `test_theme`, `test_theme_tokens`)
 2. Font manifest validation (`scripts/check-fonts.py`)
 3. Rust GUI pipeline tests (`cargo test -p nsh-platform-ewokos`, covering all 7 [NSH](https://nsh.dev/) apps)
-4. AArch64 cross-compilation of `deskd`, `audiod`, `xdeskd`, `/bin/nsh` (including `svc` instruction audit ensuring zero Linux syscalls), `taskmgr`, `deskhold`, `desk-audio`, `desk-video`, and `desk-3d` into `build/ewokos/aarch64/`
+4. AArch64 cross-compilation of `deskd`, `xdeskd`, `/bin/nsh` (including `svc` instruction audit ensuring zero Linux syscalls), `taskmgr`, `deskhold`, `desk-audio`, `desk-video`, and `desk-3d` into `build/ewokos/aarch64/`
 
 ### Step 3 — Build the Bootable Desktop Disk Image
 

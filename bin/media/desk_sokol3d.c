@@ -26,6 +26,13 @@
 #include "sokol/sokol_matrix.h"
 #include "sokol_three_shm.h"
 
+/* nshrt desk_x bridge: an offscreen present only bumps the registration shm,
+ * so the engine must poll parent liveness itself or a killed parent orphans
+ * this process (holding the GPU channel against the next engine). The bridge
+ * (nshrt/bridge/desk_x.c) overrides this weak default; standalone libdesk
+ * builds have no parent registration and keep the legacy no-poll behavior. */
+__attribute__((weak)) bool desk_sub_parent_gone(void) { return false; }
+
 #define DEFAULT_W 640u
 #define DEFAULT_H 420u
 static uint32_t render_limit = 960u;
@@ -522,25 +529,6 @@ static int32_t present(presenter_t* p, bool drawn, bool reused) {
     return st;
 }
 
-/* Collect the submitted GPU frame into the back buffer. After device loss
- * libsokol has moved to the CPU, which redraws the current scene. */
-static bool finish_submitted(presenter_t* p, const ssc_scene_t* scene, sdesk_frame_stats_t* stats) {
-    ssc_frame_view_t view;
-    uint32_t* dst = (uint32_t*)p->surf.pixels;
-    if (!ssc_acquire(g_sdesk, &view, stats)) return scene && ssc_render(g_sdesk, scene, dst, stats);
-    if (!stats->frame_reused || !p->shown) {
-        if (view.stride_pixels == view.width) {
-            memcpy(dst, view.pixels, (size_t)view.width * view.height * sizeof(*dst));
-        } else {
-            for (uint32_t y = 0; y < view.height; ++y)
-                memcpy(dst + (size_t)y * view.width, view.pixels + (size_t)y * view.stride_pixels,
-                       view.width * sizeof(*dst));
-        }
-    }
-    ssc_release(g_sdesk);
-    return true;
-}
-
 int main(int argc, char** argv) {
     if (argc < 7) {
         fprintf(stderr, "usage: desk-sokol3d <parent_win_id> <ctl_id> <x> <y> <w> <h> [backend]\n");
@@ -560,6 +548,20 @@ int main(int argc, char** argv) {
     if (underlay) {
         g_scene_id = 6;
         render_limit = 1280u;
+        /* V3D (Pi4 4.2 / Pi5 7.1) routes untextured draws through a
+         * one-workgroup-per-triangle GLES kernel with no backface culling:
+         * the underlay's ~92k submitted tris cost ~85ms/frame there (12fps).
+         * The SW NEON rasteriser culls to ~35k tris and draws in ~7ms, so
+         * default the underlay to SW at 640px on V3D. Boards with a fast
+         * pixel-owned GPU kernel (8gen3, m4, ...) keep AUTO. */
+        if (g_requested_backend == SDESK_BACKEND_AUTO) {
+            sdesk_hw_caps_t hc;
+            sdesk_probe_hardware(&hc);
+            if (hc.gpu_ver == 71u || hc.gpu_ver == 42u) {
+                g_requested_backend = SDESK_BACKEND_SW_NEON;
+                render_limit = 640u;
+            }
+        }
     }
 
     char cmd_path[128], status_path[128];
@@ -597,6 +599,9 @@ int main(int argc, char** argv) {
 
     ssc_scene_init(&g_scene);
     ssc_scene_init(&g_three_scene);
+#ifndef SDESK_SW_NO_DEFAULT_AA
+    if (underlay) g_three_scene.antialias = SSC_AA_EDGE;
+#endif
     for (uint32_t i = 0; i < EWOK_THREE_MAX_MESHES; ++i) ssc_mesh_init(&g_three_meshes[i]);
     smx_init(&g_matrix, 0x19990331u);
     rebuild_scene_geometry();
@@ -634,11 +639,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint32_t gpu_depth = ssc_set_pipeline_depth(g_sdesk, 2u);
     sdesk_backend_info_t binfo;
     sdesk_get_info(g_sdesk, &binfo);
-    klog("desk-sokol3d: attached subsurf=%d to win=%d backend=%s swapchain=%d depth=%u\n",
-         sub_id, parent_win_id, binfo.display_name, out.surf.back_shm_id > 0 ? 1 : 0, gpu_depth);
+    klog("desk-sokol3d: attached subsurf=%d to win=%d backend=%s swapchain=%d\n",
+         sub_id, parent_win_id, binfo.display_name, out.surf.back_shm_id > 0 ? 1 : 0);
 
     uint64_t next_frame_us = ewok_now_us();
     uint64_t last_tick_us = next_frame_us;
@@ -646,8 +650,7 @@ int main(int argc, char** argv) {
     uint64_t fps_t0_us = next_frame_us;
     uint32_t cur_fps = 0u, cur_reused = 0u;
     uint32_t last_seq = 0u, source_fps = 0u, pace_remainder = 0u;
-    const ssc_scene_t* ready = NULL; /* prepared while the GPU was drawing */
-    uint32_t pending = 0u;
+    const ssc_scene_t* ready = NULL; /* prepared while the compositor drains */
     sdesk_frame_stats_t last_stats;
     memset(&last_stats, 0, sizeof(last_stats));
     char cmd_buf[1024];
@@ -664,28 +667,23 @@ int main(int argc, char** argv) {
         uint64_t now_ms = now_us / 1000ull;
         poll_frame_done(&out, 0);
 
-        /* Commands and resize require an idle GPU pipeline: drain first. */
-        bool has_cmd = sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf));
-        bool need_resize = g_resize_pending && now_us >= g_resize_at_us;
-        if (pending > 0u && (has_cmd || need_resize || !g_visible)) {
-            while (pending > 0u) {
-                pending--;
-                bool drawn = finish_submitted(&out, active_scene(), &last_stats);
-                if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) {
-                    g_quit = true;
-                    break;
-                }
-            }
-            if (g_quit) break;
+        /* Quit once the parent process is gone (killed or exited without
+         * sending quit): an offscreen present never returns NOSUCH, so this
+         * liveness poll is the only orphan guard. */
+        static uint64_t next_parent_check_us = 0;
+        if (now_us >= next_parent_check_us) {
+            next_parent_check_us = now_us + 250000ull;
+            if (desk_sub_parent_gone()) break;
         }
 
-        if (has_cmd) {
+        /* Commands and resizes never race a pending frame: rendering is
+         * synchronous into the present target, like sokol3d-demo. */
+        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf))) {
             handle_cmd(conn, sub_id, cmd_buf);
-            gpu_depth = ssc_set_pipeline_depth(g_sdesk, 2u);
             if (ready != active_scene()) ready = NULL;
         }
 
-        if (need_resize) {
+        if (g_resize_pending && now_us >= g_resize_at_us) {
             g_resize_pending = false;
             uint32_t nw = g_surf_w, nh = g_surf_h;
             compute_render_size(g_rw, g_rh, &nw, &nh);
@@ -703,6 +701,9 @@ int main(int argc, char** argv) {
                     }
                     const ssc_scene_t* scene = active_scene();
                     if (scene == &g_three_scene) (void)sync_three_frame_to_scene();
+                    /* The old canvas is about to be destroyed: drop the
+                     * present target so no reuse copy lands in freed shm. */
+                    ssc_set_present_target(g_sdesk, NULL);
                     if (scene) {
                         (void)ssc_render(g_sdesk, scene, (uint32_t*)new_surf.pixels, &last_stats);
                     } else {
@@ -725,9 +726,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        /* Submit the next frame BEFORE acquiring the previous one when
-         * gpu_depth >= 2 so the GPU renders frame N+1 while frame N is read
-         * back, copied and committed to the compositor. */
         if (!g_visible) {
             out.in_flight = false;
             last_tick_us = now_us;
@@ -737,18 +735,9 @@ int main(int argc, char** argv) {
                 out.frames = out.reused = 0u;
                 fps_t0_us = now_us;
             }
-        } else if (pending < gpu_depth && (!out.in_flight || out.surf.bufs[1]) &&
-                   now_us >= next_frame_us && (ready || scene_ready())) {
+        } else if ((!out.in_flight || out.surf.bufs[1]) && now_us >= next_frame_us &&
+                   (ready || scene_ready())) {
             if (g_scene_id == 5) {
-                while (pending > 0u) {
-                    pending--;
-                    bool drawn = finish_submitted(&out, active_scene(), &last_stats);
-                    if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) {
-                        g_quit = true;
-                        break;
-                    }
-                }
-                if (g_quit) break;
                 smx_step(&g_matrix, tick_seconds(now_us, &last_tick_us));
                 smx_render(&g_matrix, (uint32_t*)out.surf.pixels, g_surf_w, g_surf_h, &last_stats);
                 int32_t cst = present(&out, true, false);
@@ -756,18 +745,21 @@ int main(int argc, char** argv) {
                 if (cst == DESK_ERR_NOSUCH) break;
             } else {
                 if (!ready) ready = prepare_scene(tick_seconds(now_us, &last_tick_us));
-                sdesk_backend_info_t info = {0};
-                sdesk_get_info(g_sdesk, &info);
-                bool did_submit = ready && info.gpu_accelerated && ssc_submit(g_sdesk, ready);
-                if (did_submit) {
-                    pending++;
-                } else if (pending == 0u) {
-                    uint32_t* dst = (uint32_t*)out.surf.pixels;
-                    bool drawn = ready && (out.shown
-                        ? ssc_render_if_changed(g_sdesk, ready, dst, &last_stats)
-                        : ssc_render(g_sdesk, ready, dst, &last_stats));
-                    if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) break;
-                }
+                /* Zero-copy present, same as sokol3d-demo: hand the surface
+                 * shm to libsokol so the backend publishes straight into it
+                 * (g2d blit or row copy) instead of paying a per-frame
+                 * glReadPixels + RGBA->ARGB convert over NOCACHE memory. */
+                ssc_present_target_t pt = {
+                    .base = (uint32_t*)out.surf.pixels,
+                    .shm_id = out.surf.shm_id,
+                    .canvas_w = g_surf_w, .canvas_h = g_surf_h,
+                    .off_x = 0, .off_y = 0,
+                    .w = g_surf_w, .h = g_surf_h,
+                    .valid = out.surf.shm_id > 0
+                };
+                ssc_set_present_target(g_sdesk, &pt);
+                bool drawn = ready && ssc_render(g_sdesk, ready, NULL, &last_stats);
+                if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) break;
                 ready = NULL;
             }
 
@@ -785,18 +777,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        /* Collect the oldest submitted frame immediately unless another frame
-         * is already ready to queue right now (depth 2 pipelining). This gives
-         * full 2-slot CPU/GPU/vsock overlap whenever the producer keeps up and
-         * zero artificial latency whenever the producer is slower. */
         now_us = ewok_now_us();
-        if (pending >= gpu_depth ||
-            (pending > 0u && !(g_visible && now_us >= next_frame_us && (ready || scene_ready())))) {
-            pending--;
-            bool drawn = finish_submitted(&out, active_scene(), &last_stats);
-            if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) break;
-            now_us = ewok_now_us();
-        }
         if (now_us - fps_t0_us >= 1000000ull) {
             uint64_t elapsed = now_us - fps_t0_us;
             uint32_t seq = g_three_shm ? __atomic_load_n(&g_three_shm->frame_seq, __ATOMIC_ACQUIRE) : 0;
@@ -848,7 +829,6 @@ int main(int argc, char** argv) {
             next_status_ms = now_ms + 320ull;
         }
 
-        if (pending > 0u) continue; /* a successor frame is ready to submit */
         if (!g_visible) {
             usleep(40000u);
         } else if (out.in_flight && (!out.surf.bufs[1] || next_frame_us > now_us + 1000ull)) {

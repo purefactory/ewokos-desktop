@@ -3,8 +3,8 @@
 #   drivers/       IPC device drivers (/drivers/* -> /dev/*):
 #                    deskd      - Compositor & minimal WM (/drivers/deskd -> /dev/desk)
 #                    xdeskd     - XWayland-style /dev/x -> /dev/desk zero-copy bridge
-#                    audiod     - Multi-stream audio mixer (/drivers/audiod -> /dev/audio)
 #                    fbdisplayd - Board framebuffer display driver (/drivers/virt/fbdisplayd)
+#   (audiod mixer now lives in the EwokOS base system: system/gui/drivers/audiod)
 #   sbin/          System daemons & boot supervisors (/sbin/*):
 #                    deskhold   - Boot hold & nsh-zygote supervisor (/sbin/deskhold)
 #                    deskvncd   - Native RFB/VNC server (/sbin/deskvncd)
@@ -576,9 +576,6 @@ $(EWOK_OUT)/taskmgr: $(call ewok_objs,bin/taskmgr) $(EWOK_OUT)/libdesk.a $(EWOK_
 $(EWOK_OUT)/xdeskd: $(call ewok_objs,drivers/xdeskd) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/audiod: $(call ewok_objs,drivers/audiod) | $(EWOK_OUT)
-	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_LIBC)
-
 $(EWOK_OUT)/desk-audio: $(EWOK_OBJ)/bin/media/desk_audio.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lminimp3 $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
@@ -667,7 +664,7 @@ rust-apps-ewokos: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/li
 		./scripts/build-rust-app.sh --target ewokos --mode sokol --package rust-sokol-ocean --out $(EWOK_OUT)/rust-sokol-ocean
 
 ACTIVE_BOARD_EXTRA_BINS = $(if $(filter 1,$(DESK_INSTALL_BOARD_DRIVERS)),$(BOARD_EXTRA_BINS),)
-EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d desk-sokol3d ewok tcc
+EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d desk-sokol3d ewok tcc
 ewokos: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_SOKOL_LIB) $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
 
 # ---------------------------------------------------------------------------
@@ -700,7 +697,7 @@ $(BASE_ROOTFS)/.stamp: $(BASE_RF_DEP)
 	@touch $@
 
 EWOK_CLI_ALIASES = app widget service skill window desktop pkg system
-EWOK_DRIVER_BINS = deskd xdeskd audiod
+EWOK_DRIVER_BINS = deskd xdeskd
 EWOK_SBIN_BINS   = deskhold deskvncd
 EWOK_BIN_BINS    = nsh taskmgr desk-audio desk-video desk-3d desk-sokol3d ewok tcc
 

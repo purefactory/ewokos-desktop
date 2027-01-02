@@ -280,7 +280,7 @@ int main(void) {
    （纯 CLI 不需要图形库时，只需 `$(EWOK_OUT)/libdesk.a` 或直接 `$(EWOK_LDLIB) $(EWOK_LIBC)`；需要网络或 zlib 时加 `-lsocket -lz`。）
 2. **加入 `EWOK_BINS`**：
    ```makefile
-   EWOK_BINS = fbdisplayd deskd xdeskd audiod nsh deskhold taskmgr hello_c ...
+   EWOK_BINS = fbdisplayd deskd xdeskd nsh deskhold taskmgr hello_c ...
    ```
 3. **在 `deploy-rootfs` 拷贝进 `$(OVERLAY)/bin/` 并 `chmod 755`**。
 4. **构建并重打包镜像**：
